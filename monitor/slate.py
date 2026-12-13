@@ -2600,7 +2600,13 @@ def switch_model(path):
         if bool(fetch(*upstream()[:2], "/health", 2.0)):
             plan["ok"] = True
         else:
-            plan["error"] = "эта модель уже прописана, но движок остановлен - нажмите «Запустить»"
+            # Движок остановлен: загрузка той же модели сама запускает его
+            # (отдельной кнопки запуска в UI нет). bat уже содержит эту модель.
+            start_res = restart_engine(dry_run=False)
+            plan["start"] = start_res
+            plan["ok"] = bool(start_res.get("ok"))
+            if not plan["ok"]:
+                plan["error"] = start_res.get("error") or "движок с этой моделью не ответил за 90 с"
         return plan
     new_values, has_profile = effective_model_values(target)
     plan["has_profile"] = has_profile
