@@ -2596,18 +2596,24 @@ def switch_model(path):
     vals = bat_values()
     plan["old_path"] = vals.get("model") or ""
     if engine_settings.profile_key(plan["old_path"]) == engine_settings.profile_key(target):
-        plan["already"] = True
         if bool(fetch(*upstream()[:2], "/health", 2.0)):
+            plan["already"] = True
             plan["ok"] = True
-        else:
-            # Движок остановлен: загрузка той же модели сама запускает его
-            # (отдельной кнопки запуска в UI нет). bat уже содержит эту модель.
+            return plan
+        # Движок остановлен: загрузка той же модели сама запускает его
+        # (отдельной кнопки запуска в UI нет). Быстрый путь допустим, только
+        # если источник запуска (draft -> bat) указывает именно на эту модель:
+        # черновик мог разойтись с bat («Сохранить черновик» bat не трогает).
+        if engine_settings.profile_key(launch_values().get("model")) == engine_settings.profile_key(target):
+            plan["already"] = True
             start_res = restart_engine(dry_run=False)
             plan["start"] = start_res
             plan["ok"] = bool(start_res.get("ok"))
             if not plan["ok"]:
                 plan["error"] = start_res.get("error") or "движок с этой моделью не ответил за 90 с"
-        return plan
+            return plan
+        # Источник запуска указывает на другую модель: полный switch ниже
+        # (apply_bat + draft/профиль), чтобы запустилась именно выбранная.
     new_values, has_profile = effective_model_values(target)
     plan["has_profile"] = has_profile
     _al = str(new_values.get("alias") or "").strip()

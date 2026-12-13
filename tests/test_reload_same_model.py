@@ -5,6 +5,7 @@
 тупиковую ошибку «нажмите «Запустить»» - этой кнопки в UI больше нет.
 Теперь загрузка той же модели сама запускает движок через restart_engine;
 если движок уже работает - остаётся быстрый путь already=True без запуска."""
+import json
 import os
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "monitor"))
 import slate  # noqa: E402
+import slate_settings as ss  # noqa: E402
 
 
 def _setup():
@@ -89,6 +91,46 @@ def test_reload_same_model_stopped_start_failure_propagates():
     assert res.get("already") is True, res
     assert res.get("error") == err, res
     assert "Запустить" not in str(res.get("error")), res
+
+
+def test_reload_same_model_stopped_diverged_draft_full_switch():
+    """bat указывает на target, но черновик (slate.settings.json) - на другую
+    модель: быстрый рестарт запустил бы НЕ ту модель. Должен отработать полный
+    switch (apply_bat + сохранение draft), и запуск получить именно target."""
+    model, conf = _setup()
+    slate.APP["conf"] = conf
+    other = os.path.join(conf["models_dir"], "OtherModel-Q4_K_M.gguf")
+    with open(other, "wb") as fh:
+        fh.write(b"gguf-dummy")
+    with open(conf["settings_file"], "w", encoding="utf-8") as fh:
+        json.dump({"values": {"model": other, "threads": "8", "ngl": "10"},
+                   "saved_at": 0}, fh)
+    launched = []
+
+    def fake_restart(dry_run=False):
+        # тот же источник, что читает настоящий restart_engine: draft -> bat
+        launched.append(slate.launch_values().get("model"))
+        return {"ok": True, "waited_s": 1}
+
+    orig = (slate.fetch, slate.engine_pids_on, slate.restart_engine, slate.machine_info)
+    slate.fetch = lambda *a, **k: None
+    slate.engine_pids_on = lambda port: []
+    slate.restart_engine = fake_restart
+    slate.machine_info = lambda: {"gpu_count": 1}
+    try:
+        res = slate.switch_model(model)
+    finally:
+        slate.fetch, slate.engine_pids_on, slate.restart_engine, slate.machine_info = orig
+    assert res["ok"] is True, res
+    assert not res.get("already"), res  # полный switch, не быстрый путь
+    assert len(launched) == 1, launched
+    assert ss.profile_key(launched[0]) == ss.profile_key(model), launched
+    # bat и черновик после switch указывают на выбранную модель
+    text, _c = ss.read_bat_text(conf["start_bat"])
+    assert os.path.basename(model) in text, text
+    with open(conf["settings_file"], encoding="utf-8") as fh:
+        saved = json.load(fh)["values"]["model"]
+    assert ss.profile_key(saved) == ss.profile_key(model), saved
 
 
 if __name__ == "__main__":
