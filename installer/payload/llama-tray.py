@@ -267,6 +267,19 @@ def set_autostart(on):
 def port_states():
     return port_open(LLAMA_PORT), port_open(SLATE_PORT)
 
+def provider_label():
+    try:
+        p = ROOT / "monitor" / "provider.json"
+        if p.exists():
+            import json
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if d.get("provider") == "strata":
+                return "Strata :%s" % (d.get("strata_port") or 8081)
+    except Exception:
+        pass
+    return "llama.cpp :%s" % LLAMA_PORT
+
+
 
 def any_up(item=None):
     return any(port_states())
@@ -286,9 +299,8 @@ def tooltip_text():
 
 def status_menu_text(item=None):
     llama_up, slate_up = port_states()
-    return ("llama :8082 %s · Slate :8090 %s"
-            % ("работает" if llama_up else "остановлен",
-               "работает" if slate_up else "остановлен"))
+    prov = provider_label()
+    return ("%s %s · Slate :8090 %s" % (prov, "OK" if llama_up else "down", "OK" if slate_up else "down"))
 
 
 def make_icon_image(state):

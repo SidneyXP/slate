@@ -313,8 +313,170 @@ $("#uimode").addEventListener("click", e => {
   setUiMode(b.dataset.uimode);
 });
 
+/* ---- provider (Strata / llama.cpp) ---- */
+let providerState = null;
+
+function openConfirm(title, text, yesLabel) {
+  $("#confirm-title").textContent = title;
+  $("#confirm-text").textContent = text;
+  $("#confirm-yes").textContent = yesLabel || "Подтвердить";
+  $("#confirm-msg").textContent = "";
+  const d = $("#confirm");
+  d.showModal();
+  return new Promise(res => { window.__confirmResolve = res; });
+}
+
+function bindConfirmDialog() {
+  const form = $("#confirm-form");
+  if (!form || form.__bound) return;
+  form.__bound = true;
+  form.addEventListener("submit", e => {
+    e.preventDefault();
+    $("#confirm").close();
+    window.__confirmResolve && window.__confirmResolve(true);
+    window.__confirmResolve = null;
+  });
+  $("#confirm-no").onclick = () => { $("#confirm").close(); window.__confirmResolve && window.__confirmResolve(false); window.__confirmResolve = null; };
+  $("#confirm").onclick = e => { if (e.target === e.currentTarget) { e.currentTarget.close(); window.__confirmResolve && window.__confirmResolve(false); window.__confirmResolve = null; } };
+}
+
+function provMsg(text, ok) {
+  const el = $("#prov-msg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.style.color = ok === false ? "var(--err)" : ok ? "var(--ok)" : "";
+}
+
+function renderProvider() {
+  const s = providerState || {};
+  const cfg = s.config || {};
+  const kind = cfg.provider || "llama.cpp";
+  const rL = $("#prov-llama"), rS = $("#prov-strata");
+  if (rL) rL.checked = kind === "llama.cpp";
+  if (rS) rS.checked = kind === "strata";
+  const setv = (id, v) => { const el = $(id); if (el && document.activeElement !== el) el.value = v == null ? "" : String(v); };
+  setv("#prov-exe", cfg.strata_exe || "");
+  setv("#prov-port", cfg.strata_port || 8081);
+  setv("#prov-args", (cfg.strata_args || []).join(" "));
+  const auto = $("#prov-autostart"); if (auto) auto.checked = !!cfg.autostart;
+  const fields = $("#prov-strata-fields");
+  if (fields) fields.style.opacity = kind === "strata" ? "1" : "0.55";
+  const st = $("#prov-status");
+  if (st) {
+    if (kind === "strata") {
+      const bits = [];
+      bits.push(s.installed ? ("установлен " + (s.version || "")) : "не установлен");
+      bits.push(s.running ? "запущен" : "не запущен");
+      if (s.model) bits.push("модель " + s.model);
+      if (s.port) bits.push("порт " + s.port);
+      st.textContent = bits.join(" · ");
+      st.style.color = s.running ? "var(--ok)" : "var(--fg-3)";
+    } else {
+      st.textContent = "активен llama.cpp (локальные GGUF)";
+      st.style.color = "var(--fg-3)";
+    }
+  }
+}
+
+async function loadProvider() {
+  try {
+    providerState = await apiJson("api/provider");
+    renderProvider();
+  } catch (e) {
+    provMsg("Не удалось загрузить статус провайдера: " + e.message, false);
+  }
+}
+
+function collectProviderPayload(confirm) {
+  const kind = $("#prov-strata") && $("#prov-strata").checked ? "strata" : "llama.cpp";
+  const args = String($("#prov-args") ? $("#prov-args").value : "").trim().split(/\s+/).filter(Boolean);
+  const port = parseInt($("#prov-port") ? $("#prov-port").value : "8081", 10) || 8081;
+  return {
+    confirm: !!confirm,
+    provider: kind,
+    strata_exe: $("#prov-exe") ? $("#prov-exe").value.trim() : "",
+    strata_port: port,
+    strata_args: args,
+    autostart: !!($("#prov-autostart") && $("#prov-autostart").checked),
+  };
+}
+
+async function saveProvider() {
+  const payload = collectProviderPayload(false);
+  const toStrata = payload.provider === "strata";
+  const title = toStrata ? "Переключить движок на Strata?" : "Переключить движок на llama.cpp?";
+  const text = toStrata
+    ? "Slate перестанет использовать локальный llama-server (8082) и будет проксировать запросы в Strata на выбранном порту. Моделями управляет сам Strata. Активные генерации llama.cpp будут остановлены только если вы отдельно остановите движок."
+    : "Slate вернётся к локальному llama-server (GGUF). Strata можно будет остановить отдельно.";
+  const ok = await openConfirm(title, text, "Сохранить");
+  if (!ok) return;
+  provMsg("Сохранение…");
+  try {
+    const r = await fetch("api/provider", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(collectProviderPayload(true)) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((d.error && d.error.message) || ("HTTP " + r.status));
+    provMsg("Сохранено. Перезагрузка…", true);
+    setTimeout(() => location.reload(), 400);
+  } catch (e) {
+    provMsg("Ошибка: " + e.message, false);
+  }
+}
+
+async function testProvider() {
+  provMsg("Проверка…");
+  try {
+    const r = await fetch("api/provider/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((d.error && d.error.message) || ("HTTP " + r.status));
+    const bits = [];
+    bits.push(d.reachable ? "запущен" : "не запущен");
+    if (d.version) bits.push("версия " + d.version);
+    if (d.model) bits.push("модель " + d.model);
+    if (d.error) bits.push(String(d.error));
+    provMsg(bits.join(" · "), d.reachable && !d.error);
+    await loadProvider();
+  } catch (e) {
+    provMsg("Ошибка: " + e.message, false);
+  }
+}
+
+async function installProvider() {
+  const ok = await openConfirm("Установить Strata?", "Slate скачает pinned-артефакт Strata и распакует его в tools/strata/. Это займёт время.", "Установить");
+  if (!ok) return;
+  provMsg("Установка запущена…");
+  try {
+    const r = await fetch("api/provider/install", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((d.error && d.error.message) || ("HTTP " + r.status));
+    const jid = d.job;
+    const poll = async () => {
+      const jr = await fetch("api/provider/install/" + encodeURIComponent(jid), { cache: "no-store" });
+      const job = await jr.json().catch(() => ({}));
+      if (job.status === "done") { provMsg("Strata установлена: " + (job.exe || ""), true); await loadProvider(); return; }
+      if (job.status === "failed") { provMsg("Установка не удалась: " + (job.error || "ошибка"), false); return; }
+      provMsg("Установка: " + (job.status || "..."));
+      setTimeout(poll, 1500);
+    };
+    poll();
+  } catch (e) {
+    provMsg("Ошибка: " + e.message, false);
+  }
+}
+
+function bindProviderUi() {
+  bindConfirmDialog();
+  const save = $("#prov-save"); if (save) save.onclick = saveProvider;
+  const test = $("#prov-test"); if (test) test.onclick = testProvider;
+  const inst = $("#prov-install"); if (inst) inst.onclick = installProvider;
+  for (const id of ["#prov-llama", "#prov-strata"]) {
+    const el = $(id); if (el) el.onchange = () => { const kind = $("#prov-strata") && $("#prov-strata").checked ? "strata" : "llama.cpp"; if (providerState) { providerState.config = providerState.config || {}; providerState.config.provider = kind; renderProvider(); } };
+  }
+}
+
 async function init() {
   try {
+    bindProviderUi();
+    loadProvider();
     const d = await apiJson("api/settings");
     schema = d.schema;
     batInfo = d.bat;

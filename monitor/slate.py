@@ -3808,6 +3808,19 @@ def main(argv):
     state = State(args, metrics, hw, reqs)
     load_state(reqs)
     bcast = Broadcaster()
+    # автозапуск внешнего провайдера Strata (если настроен)
+    if PROVIDER_CFG.get("provider") == "strata" and PROVIDER_CFG.get("strata_autostart"):
+        def _start_strata():
+            try:
+                prov = provider.Provider(cfg=PROVIDER_CFG)
+                if not prov.health():
+                    res = prov.start()
+                    print("[slate] Strata autostart: %s" % res)
+                else:
+                    print("[slate] Strata already running, skip autostart")
+            except Exception as e:
+                print("[slate] Strata autostart failed: %s" % e)
+        threading.Thread(target=_start_strata, daemon=True, name="strata-autostart").start()
     APP.update({"conf": args, "metrics": metrics, "hw": hw, "reqs": reqs, "logs": logs, "trans": trans,
                 "state": state, "bcast": bcast, "proxy": Proxy(args, reqs, trans),
                 "downloads": catalog.Downloads(args["models_dir"]),

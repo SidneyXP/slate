@@ -113,16 +113,19 @@ const DASH = (() => {
     const M = state();
     if (!M) return "";
     const live = M.live || {}, eng = M.engine || {}, srv = M.server || {};
+    const prov = M.provider || {};
+    const isStrata = prov.provider === "strata";
     const bits = [];
+    if (isStrata) bits.push(`<b>Strata</b> · порт ${prov.port || 8081}`);
     if (eng.model) bits.push(`<b>${eng.model}</b>`);
-    else if (dashLoadedPath) {
+    else if (!isStrata && dashLoadedPath) {
       const lm = dashModels.find(m => normP(m.first_path) === normP(dashLoadedPath));
-      bits.push(`<b>${lm ? lm.series : dashLoadedPath.split(/[\\/]/).pop()}</b> · загружена в роутере`);
-    } else if (dashRouter && live.state !== "offline") bits.push("роутер без модели");
+      bits.push(`<b>${lm ? lm.series : dashLoadedPath.split(/[\\\\/]/).pop()}</b>`);
+    } else if (!isStrata && dashRouter && live.state !== "offline") bits.push("Router");
     if (srv.upstream) bits.push(srv.upstream);
     if (live.tok_s) bits.push(`${live.tok_s} tok/s`);
-    if (live.state === "offline") bits.push("движок не отвечает");
-    if (busy) bits.push(ACT[busy].label.toLowerCase() + "…");
+    if (live.state === "offline") bits.push(isStrata ? "Strata не запущена" : "движок не отвечает");
+    if (busy) bits.push((ACT[busy] ? ACT[busy].label : busy) + "…");
     else if (note) bits.push(note);
     return bits.join(" · ");
   }
@@ -144,22 +147,33 @@ const DASH = (() => {
     const M = state();
     const live = (M && M.live) || {};
     const up = !!M && live.state !== "offline";
-    // остановка и перезапуск во время запроса оборвали бы его: гасим их, как апстрим гасит Unload
+    const prov = (M && M.provider) || {};
+    const isStrata = prov.provider === "strata";
+    // ��������� � ���������� �� ����� ������� �������� �� ���: ����� ��, ��� ������� ����� Unload
     const working = up && (live.state === "generating" || live.state === "reading" || live.queued > 0);
-    // запуск нужен только когда движка нет; остальное - когда он есть.
-    // «Загрузить модель» работает и офлайн: поднимет движок с выбранной моделью.
+    // ������ ����� ������ ����� ������ ���; ��������� - ����� �� ����.
+    // ���������� ������� �������� � ������: �������� ������ � ��������� �������.
     const off = a => a === "warm" ? working : ((a === "start" ? up : !up) || working);
-    const b = (a, extra) => {
+    const b = (a, extra, labelOverride) => {
       const dis = !!busy || off(a);
+      const label = labelOverride || ACT[a].label;
       return `<button type="button" data-act="${a}"${dis ? " disabled" : ""}`
         + `${busy === a ? ' data-busy="1"' : ""}${extra ? " " + extra : ""}>`
-        + `${busy === a ? ACT[a].label + "…" : ACT[a].label}</button>`;
+        + `${busy === a ? label + "�" : label}</button>`;
     };
+    if (isStrata) {
+      return {
+        eng: b("start", 'title="��������� Strata"') + b("restart", 'title="������������� Strata"')
+          + b("stop", 'title="���������� Strata"', "���������� Strata"),
+        warm: "",
+        unload: ""
+      };
+    }
     return {
-      eng: b("start", 'title="Запустить пустой роутер без модели (пресет из локальных моделей)"') + b("restart")
-        + b("stop", 'title="Остановить движок: VRAM и RAM освободятся"'),
-      warm: b("warm", 'title="Загрузить модель, выбранную в списке под кнопкой: текущая сначала выгружается, затем грузится выбранная"'),
-      unload: b("unload", 'title="Выгрузить модель: llama.cpp не умеет выгружать её из живого процесса, поэтому движок будет остановлен"')
+      eng: b("start", 'title="��������� ������ ������ ��� ������ (������ �� ��������� �������)"') + b("restart")
+        + b("stop", 'title="���������� ������: VRAM � RAM �����������"'),
+      warm: b("warm", 'title="��������� ������, ��������� � ������ ��� �������: ������� ������� �����������, ����� �������� ���������"'),
+      unload: b("unload", 'title="��������� ������: llama.cpp �� ����� ��������� � �� ������ ��������, ������� ������ ����� ����������"')
     };
   }
 
