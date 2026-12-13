@@ -1102,7 +1102,7 @@ class State:
             except Exception:
                 txt = h[1].decode("utf-8", "replace")[:80]
         self.loading = "loading" in txt.lower()
-        self.loaded = bool(self.props) and not self.loading
+        self.loaded = bool(self.reachable and self.props) and not self.loading
         if self.props.get("model_path") and str(self.props["model_path"]).lower() not in ("none",) \
                 and not str(self.props["model_path"]).lower().endswith(".exe") \
                 and (self.weights is None or not self.weights.ok
@@ -1144,6 +1144,16 @@ class State:
         if not path:
             return self.known.get("name") or ""
         return re.sub(r"(-\d+-of-\d+)?\.gguf$", "", os.path.basename(path), flags=re.I)
+
+    def active_path(self):
+        """Путь, который движок держит прямо сейчас. После stop/unload —
+        пусто, даже если props остались от прошлого запуска."""
+        if not self.reachable:
+            return ""
+        path = str((self.props or {}).get("model_path") or "")
+        if not path or path.lower() == "none" or path.lower().endswith(".exe"):
+            return ""
+        return path
 
     def remember(self):
         """Сохранить путь и имя модели, чтобы шапка не пустела во время загрузки."""
@@ -3089,7 +3099,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------- catalog API
     def api_catalog_local(self):
         st = APP["state"]
-        active = (st.props or {}).get("model_path") or ""
+        active = st.active_path()
         models = catalog.scan_local(APP["conf"]["models_dir"], Weights, active)
         return self._json({"models": models, "models_dir": APP["conf"]["models_dir"],
                            "machine": machine_info(), "active_path": active})
@@ -3392,33 +3402,26 @@ class Handler(BaseHTTPRequestHandler):
         obj = self._body_json(body)
         if obj is None or not obj.get("confirm"):
             return self._json({"error": {"message": "нужно явное подтверждение (confirm)"}}, 400)
-        base = os.path.normpath(APP["conf"]["models_dir"]).lower()
-        active = (APP["state"].props or {}).get("model_path") or ""
-        deleted, freed = [], 0
-        for raw in obj.get("paths") or []:
-            path = os.path.normpath(str(raw))
-            if not path.lower().startswith(base + os.sep) or not path.lower().endswith(".gguf"):
-                return self._json({"error": {"message": "путь вне models_dir: " + str(raw)}}, 400)
-            if active and os.path.normpath(active).lower() == path.lower():
-                return self._json({"error": {"message": "нельзя удалить активную модель: " + str(raw)}}, 400)
-            if active and os.path.dirname(path).lower() == os.path.dirname(os.path.normpath(active)).lower() \
-                    and catalog.series_of(os.path.basename(path)).lower() == catalog.series_of(os.path.basename(active)).lower():
-                return self._json({"error": {"message": "нельзя удалить серию активной модели"}}, 400)
-        for raw in obj.get("paths") or []:
-            path = os.path.normpath(str(raw))
-            if os.path.isfile(path):
-                freed += os.path.getsize(path)
-                os.remove(path)
-                deleted.append(path)
-        dropped_settings = 0
-        if deleted:
+        st = APP["state"]
+        st.refresh_meta()                       # не доверяем устаревшему props
+        res = catalog.delete_model_files(APP["conf"]["models_dir"], obj.get("paths") or [],
+                                         st.active_path())
+        dropped = 0
+        if res["deleted"]:
             try:
-                dropped_settings = engine_settings.drop_model_profiles(
-                    APP["conf"]["model_settings_file"], deleted)
+                dropped = engine_settings.drop_model_profiles(
+                    APP["conf"]["model_settings_file"], res["deleted"])
             except Exception:
                 pass
-        return self._json({"ok": True, "deleted": deleted, "freed_bytes": freed,
-                           "dropped_model_settings": dropped_settings})
+        out = {"ok": not (res["blocked"] or res["errors"]),
+               "deleted": res["deleted"], "freed_bytes": res["freed_bytes"],
+               "dropped_model_settings": dropped,
+               "blocked": res["blocked"], "errors": res["errors"]}
+        if not out["ok"]:
+            first = (res["blocked"] or res["errors"])[0]
+            out["error"] = {"message": first["error"] + ": " + os.path.basename(first["path"])}
+            return self._json(out, 409)
+        return self._json(out)
 
     # ------------------------------------------------------------------ SSE handlers
     def stream_state(self):

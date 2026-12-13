@@ -313,6 +313,55 @@ def root_same(a, b):
     return bool(a) and bool(b) and os.path.normpath(a).lower() == os.path.normpath(b).lower()
 
 
+def delete_model_files(models_dir, paths, active=""):
+    """Удалить файлы моделей внутри models_dir.
+
+    Активный файл и остальные части его серии не трогаем. Любой другой файл
+    (gguf, strata, mmproj) удаляем; занятый — сообщаем, что он занят.
+    """
+    base = os.path.normpath(models_dir)
+    act = os.path.normpath(active).lower() if active else ""
+    res = {"deleted": [], "freed_bytes": 0, "errors": [], "blocked": []}
+    targets = []
+    for raw in paths or []:
+        path = os.path.normpath(str(raw))
+        low = path.lower()
+        if not low.startswith(base.lower() + os.sep):
+            res["errors"].append({"path": str(raw), "error": "путь вне models_dir"})
+            continue
+        if not os.path.isfile(path):
+            res["errors"].append({"path": str(raw), "error": "файл не найден"})
+            continue
+        if act and low == act:
+            res["blocked"].append({"path": path, "error": "модель сейчас загружена в движок"})
+            continue
+        if act and os.path.dirname(low) == os.path.dirname(act) \
+                and series_of(os.path.basename(low)) == series_of(os.path.basename(act)):
+            res["blocked"].append({"path": path, "error": "часть серии активной модели"})
+            continue
+        targets.append(path)
+    for path in targets:
+        try:
+            size = os.path.getsize(path)
+            os.remove(path)
+        except PermissionError:
+            res["errors"].append({"path": path, "error": "файл занят: остановите движок"})
+            continue
+        except OSError as exc:
+            res["errors"].append({"path": path, "error": str(exc)})
+            continue
+        res["deleted"].append(path)
+        res["freed_bytes"] += size
+        parent = os.path.dirname(path)
+        while parent.lower().startswith(base.lower() + os.sep):
+            try:
+                os.rmdir(parent)           # только пустой
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+    return res
+
+
 def disk_free(path):
     try:
         import shutil
