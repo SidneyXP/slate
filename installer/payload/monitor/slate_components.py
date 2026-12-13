@@ -456,7 +456,7 @@ def probe_packages(home=None):
 
 def probe_slate(home=None):
     home = home or HOME
-    if os.path.isdir(os.path.join(home, ".git")):
+    if os.path.exists(os.path.join(home, ".git")):
         rc, text = _cmd(["git", "-C", home, "rev-parse", "--short", "HEAD"], 10)
         sha = (text or "").strip().splitlines()[0].strip() if rc == 0 and text.strip() else ""
         return {"installed": True, "version": ("git " + sha) if sha else "git"}

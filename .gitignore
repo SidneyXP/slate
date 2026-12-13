@@ -44,6 +44,7 @@ __pycache__/
 /installer/payload/monitor/*.state.json
 /installer/payload/monitor/*.settings.json
 /installer/payload/monitor/*.log
+/installer/payload/monitor/components-state.json
 
 
 # superpowers workspace

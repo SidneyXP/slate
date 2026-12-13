@@ -18,6 +18,7 @@ STAGE = ROOT / "installer" / "stage"
 EXCLUDE_NAMES = {
     "slate.settings.json", "slate.state.json", "model-settings.json",
     "provider.json", "models-preset.ini", "router-engine.bat", "api.key",
+    "components-state.json",
 }
 EXCLUDE_EXT = {".out", ".log", ".err", ".pid", ".jsonl", ".bak"}
 EXCLUDE_DIRS = {"__pycache__", "logs", "shots"}
