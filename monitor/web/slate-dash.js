@@ -11,7 +11,7 @@
    Выгрузка модели = остановка движка: в llama.cpp b13146 нет ни /load, ни /unload
    (проверено на живом сервере - оба 404), модель живёт вместе с процессом.
 
-   Все POST идут на /api/engine/control; остановка и перезапуск требуют confirm
+   Warm/unload use /api/engine/control (compat). Model load uses /api/models/load.
    и на странице, и на сервере. */
 
 "use strict";
@@ -29,23 +29,15 @@ const DASH = (() => {
   let note = null;          // результат последнего действия, гаснет сам
 
   const ACT = {
-    start: { label: "Запустить", ok: "движок запущен" },
-    restart: { label: "Перезапустить", ok: "движок перезапущен" },
     switch: { label: "Смена модели", ok: "модель сменена" },
-    "start-router": { label: "Пустой роутер", ok: "роутер запущен без модели" },
     load: { label: "Загрузка модели", ok: "модель загружена" },
-    stop: { label: "Остановить", ok: "движок остановлен" },
     warm: { label: "Загрузить модель", ok: "модель в VRAM" },
     unload: { label: "Выгрузить модель", ok: "модель выгружена, VRAM свободна" }
   };
 
   // что спросить перед опасным действием: без confirm сервер откажет
   const ASK = {
-    stop: "Остановить движок llama-server?\n\nSlate продолжит работать и покажет offline; "
-        + "VRAM и RAM освободятся, следующий запуск снова загрузит модель.",
-    restart: "Перезапустить движок?\n\nТекущий запрос оборвётся, модель загрузится заново (~10-30 с).",
     unload: "Выгрузить модель?\n\nllama.cpp не умеет выгружать модель из живого процесса, "
-          + "поэтому движок будет остановлен. VRAM и RAM освободятся, Slate останется на месте."
   };
 
   function card(k, v, sub, opts) {
@@ -149,31 +141,22 @@ const DASH = (() => {
     const up = !!M && live.state !== "offline";
     const prov = (M && M.provider) || {};
     const isStrata = prov.provider === "strata";
-    // ��������� � ���������� �� ����� ������� �������� �� ���: ����� ��, ��� ������� ����� Unload
     const working = up && (live.state === "generating" || live.state === "reading" || live.queued > 0);
-    // ������ ����� ������ ����� ������ ���; ��������� - ����� �� ����.
-    // ���������� ������� �������� � ������: �������� ������ � ��������� �������.
-    const off = a => a === "warm" ? working : ((a === "start" ? up : !up) || working);
+    const off = a => a === "warm" ? working : (!up || working);
     const b = (a, extra, labelOverride) => {
       const dis = !!busy || off(a);
-      const label = labelOverride || ACT[a].label;
+      const label = labelOverride || (ACT[a] && ACT[a].label) || a;
       return `<button type="button" data-act="${a}"${dis ? " disabled" : ""}`
         + `${busy === a ? ' data-busy="1"' : ""}${extra ? " " + extra : ""}>`
-        + `${busy === a ? label + "�" : label}</button>`;
+        + `${busy === a ? label + "?" : label}</button>`;
     };
     if (isStrata) {
-      return {
-        eng: b("start", 'title="��������� Strata"') + b("restart", 'title="������������� Strata"')
-          + b("stop", 'title="���������� Strata"', "���������� Strata"),
-        warm: "",
-        unload: ""
-      };
+      return { eng: "", warm: "", unload: "" };
     }
     return {
-      eng: b("start", 'title="��������� ������ ������ ��� ������ (������ �� ��������� �������)"') + b("restart")
-        + b("stop", 'title="���������� ������: VRAM � RAM �����������"'),
-      warm: b("warm", 'title="��������� ������, ��������� � ������ ��� �������: ������� ������� �����������, ����� �������� ���������"'),
-      unload: b("unload", 'title="��������� ������: llama.cpp �� ����� ��������� � �� ������ ��������, ������� ������ ����� ����������"')
+      eng: "",
+      warm: b("warm", 'title="????????? ??????, ????????? ? ?????? ??? ???????: ??????? ??????? ???????????, ????? ???????? ?????????"'),
+      unload: b("unload", 'title="????????? ??????: llama.cpp ?? ????? ????????? ? ?? ?????? ????????, ??????? ?????? ????? ??????????"')
     };
   }
 
@@ -201,136 +184,20 @@ const DASH = (() => {
     if (busy) return;
     busy = action; note = null; render();
     try {
-      const r = await fetch("api/engine/control", {
+      const r = await fetch("api/models/load", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, confirm: !!ASK[action] })
+        body: JSON.stringify({ path, confirm: true })
       });
       const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
-      if (j.error) note = `${ACT[action].label}: ${j.error}`;
-      else if (j.state === "failed") note = `${ACT[action].label}: не удалось`;
-      else note = ACT[action].ok;
-    } catch (e) {
-      note = `${ACT[action].label}: ${e.message}`;
-    } finally {
-      busy = null;
-      render();
-      setTimeout(() => { note = null; render(); }, 8000);
-    }
-  }
-
-  /* ---- селектор загруженных моделей: switch = выгрузка, затем загрузка ---- */
-  let dashModels = [], dashBatPath = "", dashProfileKeys = new Set(), dashPendingPath = "", dashLoadedPath = "", dashRouter = false;
-  const normP = p => String(p || "").replace(/\//g, "\\").replace(/[\\]+$/, "").toLowerCase();
-  const baseP = p => String(p || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
-  const gbDash = n => (!n && n !== 0) ? "" : `${(Number(n) / 1073741824).toFixed(1)} ГиБ`;
-  const isDraftModel = m => !!m.draft || !!m.aux || /dflash|-mtp|mtp[-_.]|eagle|draft|vocab|mmproj|refusal/i.test(String(m.series || "") + " " + String(m.first_path || ""));
-  const escDash = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-
-  function currentDashPath() {
-    if (dashLoadedPath) return dashLoadedPath;
-    const eng = ((state() || {}).engine || {}).model || "";
-    if (eng) {
-      const hit = dashModels.find(m => normP(m.first_path) === normP(eng) || baseP(m.first_path) === baseP(eng));
-      if (hit) return hit.first_path;
-    }
-    const act = dashModels.find(m => m.active);
-    return (act && act.first_path) || dashBatPath || "";
-  }
-
-  async function loadDashModels() {
-    const sel = el("dash-model-sel");
-    if (!sel) return;
-    let models = [], batPath = "", profiles = {};
-    try {
-      const d = await (await fetch("api/catalog/local", { cache: "no-store" })).json();
-      models = d.models || [];
-    } catch (_) {}
-    try {
-      const s = await (await fetch("api/settings", { cache: "no-store" })).json();
-      batPath = (s.bat && s.bat.values && s.bat.values.model) || "";
-      profiles = (s.model_meta && s.model_meta.profiles) || {};
-    } catch (_) {}
-    try {
-      const rs = await (await fetch("api/engine/router-state")).json();
-      dashLoadedPath = (rs.loaded && rs.loaded[0] && rs.loaded[0].path) || "";
-      dashRouter = !!rs.router;
-    } catch (_) { dashLoadedPath = ""; dashRouter = false; }
-    dashModels = models.filter(m => !isDraftModel(m));
-    dashBatPath = batPath;
-    dashProfileKeys = new Set(Object.keys(profiles).map(normP));
-    sel.innerHTML = dashModels.length
-      ? dashModels.map(m => {
-          const label = `${m.series}${m.quant ? " · " + m.quant : ""} · ${gbDash(m.total_size)}`
-            + (m.active ? " — загружена" : "")
-            + (dashProfileKeys.has(normP(m.first_path)) ? " · есть настройки" : "");
-          return `<option value="${escDash(m.first_path)}">${escDash(label)}</option>`;
-        }).join("")
-      : `<option value="">— нет загруженных моделей —</option>`;
-    const cur = currentDashPath();
-    const want = (dashPendingPath && dashModels.some(m => normP(m.first_path) === normP(dashPendingPath)))
-      ? dashPendingPath : cur;
-    if (want && dashModels.some(m => normP(m.first_path) === normP(want))) sel.value = want;
-    render();
-  }
-
-  function syncDashModelSel() {
-    const sel = el("dash-model-sel");
-    if (!sel) return;
-    const s = state() || {};
-    const live = s.live || {};
-    const working = live.state === "generating" || live.state === "reading" || live.queued > 0;
-    sel.disabled = !!busy || working;
-    if (document.activeElement === sel || busy === "switch") return;
-    const want = dashPendingPath || currentDashPath();
-    if (want && sel.value !== want && [...sel.options].some(o => normP(o.value) === normP(want))) sel.value = want;
-  }
-
-  async function switchDashModel(path) {
-    const sel = el("dash-model-sel"), noteEl = el("dash-model-note");
-    const cur = currentDashPath();
-    const st0 = state() || {};
-    const up0 = st0.live && st0.live.state !== "offline";
-    if (!path) {
-      if (noteEl) noteEl.textContent = "Сначала выберите модель в списке под кнопкой.";
-      return;
-    }
-    if (up0 && normP(path) === normP(cur)) {
-      if (noteEl) noteEl.textContent = dashLoadedPath ? "Модель уже загружена." : "Модель уже работает — прогреваю…";
-      if (!dashLoadedPath && !dashRouter) post("warm");
-      if (!dashLoadedPath && dashRouter) { /* пустой роутер: грузим через load ниже */ }
-      else return;
-    }
-    const opt = sel && sel.querySelector(`option[value="${CSS.escape(path)}"]`);
-    const label = opt ? opt.textContent : path;
-    const qtext = (up0 && cur && normP(path) !== normP(cur))
-      ? `Загрузить модель:\n${label}\n\nТекущая модель сначала будет выгружена, и только после этого загрузится выбранная (~10-90 с).`
-      : (up0 && dashRouter && !dashLoadedPath)
-        ? `Загрузить модель:\n${label}\n\nРоутер уже запущен без модели — выбранная модель загрузится в него (~10-90 с).`
-        : `Загрузить модель:\n${label}\n\nДвижок запустится (пустой роутер) и загрузит выбранную модель (~10-90 с).`;
-    if (!window.confirm(qtext)) {
-      if (sel) sel.value = path;
-      return;
-    }
-    busy = "load";
-    if (noteEl) {
-      const st = state() || {};
-      noteEl.textContent = (st.live && st.live.state !== "offline") ? "Выгружаем текущую модель…" : "Загружаем выбранную модель…";
-    }
-    render();
-    try {
-      const r = await fetch("api/engine/control", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "load", path, confirm: true })
-      });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
-      if (j.error) throw new Error(j.error);
+      const errMsg = (j.error && (j.error.message || (typeof j.error === "string" ? j.error : JSON.stringify(j.error))))
+        || (!r.ok ? `HTTP ${r.status}` : "")
+        || (j.ok === false ? "load failed" : "");
+      if (errMsg) throw new Error(errMsg);
       if (noteEl) noteEl.textContent = (j.unloaded && j.unloaded.length)
         ? `Выгружено: ${j.unloaded.join(", ")}. Загружено: ${j.id || "выбранная модель"}.`
         : `Выбранная модель загружена${j.id ? " (" + j.id + ")" : ""}.`;
     } catch (e) {
-      if (noteEl) noteEl.textContent = "Смена модели: " + e.message;
+      if (noteEl) noteEl.textContent = "Смена модели: " + (e && e.message ? e.message : String(e));
     } finally {
       busy = null;
       dashPendingPath = "";
@@ -374,28 +241,6 @@ const DASH = (() => {
     switchDashModel(path);
   }
 
-  async function startRouterDash() {
-    if (ASK.start && !window.confirm(ASK.start)) return;
-    const noteEl = el("dash-model-note");
-    busy = "start-router";
-    if (noteEl) noteEl.textContent = "Поднимаем роутер без модели…";
-    render();
-    try {
-      const r = await fetch("api/engine/control", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "start-router", confirm: true })
-      });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error((j.error && j.error.message) || (typeof j.error === "string" && j.error) || `HTTP ${r.status}`);
-      if (noteEl) noteEl.textContent = "Роутер запущен без модели. Выберите модель и нажмите «Загрузить модель».";
-      await loadDashModels();
-    } catch (e) {
-      if (noteEl) noteEl.textContent = "Запуск роутера: " + e.message;
-    } finally {
-      busy = null;
-      render();
-    }
-  }
 
   function wire() {
     const a = el("dash-actions");
@@ -404,7 +249,6 @@ const DASH = (() => {
       const b = ev.target.closest("button[data-act]");
       if (!b || b.disabled) return;
       const act = b.dataset.act;
-      if (act === "start") { startRouterDash(); return; }
       if (act === "warm") { loadBtnDashModel(); return; }
       if (ASK[act] && !window.confirm(ASK[act])) return;
       post(act);

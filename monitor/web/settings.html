@@ -131,7 +131,6 @@
             <button type="button" class="btn ghost" id="load-draft" hidden>Загрузить черновик</button>
             <button type="button" class="btn ghost" id="reset-all">Вернуть базовый конфиг</button>
             <button type="button" class="btn solid" id="apply">Применить к start-engine.bat…</button>
-            <button type="button" class="btn danger" id="restart">Перезапустить движок</button>
           </div>
           <p class="note" style="margin-top:10px">«Применить» сначала покажет дифф, потом запишет файл и оставит
           бэкап <code>start-engine.bat.YYYYMMDD-HHMMSS</code>. Рестарт останавливает только llama-server
@@ -158,17 +157,6 @@
   </form>
 </dialog>
 
-<dialog id="restart-dlg" class="price wide">
-  <form method="dialog" id="restart-form">
-    <div class="price-head"><h3>Перезапустить llama-server?</h3>
-    <p>Текущий процесс движка будет остановлен и поднят заново из start-engine.bat. На время загрузки (обычно 10–60 с)
-    запросы через Slate получат 502, а первый запрос после старта заплатит прогревом модели. Активные генерации прервутся.
-    Сам Slate не перезапускается.</p></div>
-    <div class="price-foot"><span class="price-msg" id="restart-msg"></span><span class="grow"></span>
-      <button type="button" class="price-ghost" id="restart-no">Отмена</button>
-      <button type="submit" class="price-save" id="restart-yes">Перезапустить движок</button></div>
-  </form>
-</dialog>
 
 <dialog id="confirm" class="price wide">
   <form method="dialog" id="confirm-form">

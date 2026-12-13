@@ -668,33 +668,7 @@ $("#apply-form").addEventListener("submit", async e => {
   }
 });
 
-/* ---- Restart движка ---- */
-$("#restart").onclick = () => { $("#restart-msg").textContent = ""; $("#restart-dlg").showModal(); };
-$("#restart-no").onclick = () => $("#restart-dlg").close();
-$("#restart-dlg").onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
-$("#restart-form").addEventListener("submit", async e => {
-  e.preventDefault();
-  const msg = $("#restart-msg");
-  const btn = $("#restart-yes");
-  btn.disabled = true;
-  msg.textContent = "Останавливаем и поднимаем движок из start-engine.bat… (до ~90 с)";
-  try {
-    const d = await apiJson("api/settings/restart", postJson({ confirm: true }));
-    if (d.error) {
-      msg.textContent = "Рестарт не выполнен: " + d.error;
-      foot(d.error, false);
-    } else if (d.ok) {
-      msg.textContent = `Движок отвечает (${d.health}), подождали ${Math.round(d.waited_s)} с. Следите за прогревом на панели.`;
-      foot("Движок перезапущен и отвечает.", true);
-    } else {
-      msg.textContent = "Стартовый скрипт запущен, но /health пока не ответил — смотрите вкладку «Журналы» на главной странице.";
-      foot("Движок не ответил за 90 с — проверьте журнал движка.", false);
-    }
-  } catch (err) {
-    msg.textContent = "Ошибка рестарта: " + err.message;
-  }
-  btn.disabled = false;
-});
+
 
 $("#host").textContent = location.host;
 init();

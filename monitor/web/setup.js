@@ -468,7 +468,6 @@ async function computeRecommend() {
     </div>
     <pre class="cmd-box">${esc(cmdFrag || rec.command)}</pre>`;
   $("#apply-rec").disabled = !!(rec.errors || []).length;
-  $("#restart-rec").hidden = true;
 }
 
 $("#copy-rec").onclick = async () => {
@@ -517,24 +516,6 @@ $("#apply-form").addEventListener("submit", async e => {
 });
 $("#apply-no").onclick = () => $("#apply-dlg").close();
 $("#apply-dlg").onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
-$("#restart-rec").onclick = () => { $("#restart-msg").textContent = ""; $("#restart-dlg").showModal(); };
-$("#restart-no").onclick = () => $("#restart-dlg").close();
-$("#restart-dlg").onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
-$("#restart-form").addEventListener("submit", async e => {
-  e.preventDefault();
-  const msg = $("#restart-msg");
-  msg.textContent = "Останавливаем и поднимаем движок с новыми настройками… (до ~90 с)";
-  try {
-    const d = await apiJson("api/settings/restart", postJson({ confirm: true }));
-    if (d.error) { msg.textContent = "Рестарт не выполнен: " + d.error; foot(d.error, false); return; }
-    msg.textContent = d.ok
-      ? `Движок отвечает (${d.health}), подождали ${Math.round(d.waited_s)} с.`
-      : "Скрипт запущен, но /health пока не ответил — смотрите вкладку «Журналы» на главной странице.";
-    foot(d.ok ? "Движок перезапущен с новыми настройками." : "Движок не ответил за 90 с — проверьте журнал движка.", d.ok);
-  } catch (err) {
-    msg.textContent = "Ошибка рестарта: " + err.message;
-  }
-});
 
 $("#host").textContent = location.host;
 
