@@ -55,13 +55,16 @@ CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 _HIDDEN_FLAGS = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
+# Tray manages Slate (control plane). Engine lifecycle is owned by Slate/model-load;
+# tray must NOT start llama engine separately as main path.
 SERVICES = {
-    "llama": {"port": LLAMA_PORT, "bat": LLAMA_BAT, "cwd": LLAMA_DIR},
     "slate": {"port": SLATE_PORT, "bat": SLATE_BAT, "cwd": SLATE_DIR},
 }
+# Engine info kept for read-only status and best-effort stop (no start path).
+ENGINE = {"name": "llama", "port": LLAMA_PORT, "bat": LLAMA_BAT, "cwd": LLAMA_DIR}
 
 _op_lock = threading.RLock()
-_spawned = {"llama": None, "slate": None}   # pid cmd-обёртки, запущенной нами
+_spawned = {"slate": None}   # pid of cmd wrapper launched by tray
 _stop_event = threading.Event()
 _icon = None
 _mutex_handle = None
@@ -207,21 +210,32 @@ def stop_service(name):
         wait_port(cfg["port"], False, timeout=5.0)
 
 
+def stop_engine():
+    """Best-effort stop of engine process by port. Never starts engine."""
+    with _op_lock:
+        owner = pid_by_port(ENGINE["port"])
+        logging.info("stop engine: owner pid=%s", owner)
+        if owner:
+            kill_pid_tree(owner)
+        wait_port(ENGINE["port"], False, timeout=10.0)
+
+
 def start_stack():
-    start_service("llama")
+    # Control-plane only: start Slate. Engine is started by Slate on model load.
     start_service("slate")
 
 
 def stop_stack():
-    stop_service("llama")
+    # Stop control plane; also best-effort stop engine so "stop everything" works.
+    stop_engine()
     stop_service("slate")
 
 
 def restart_stack():
-    stop_stack()
-    wait_port(LLAMA_PORT, False, timeout=10.0)
+    # Restart control plane only. Does not start engine directly.
+    stop_service("slate")
     wait_port(SLATE_PORT, False, timeout=10.0)
-    start_stack()
+    start_service("slate")
 
 
 def restart_slate():
@@ -269,7 +283,7 @@ def port_states():
 
 def provider_label():
     try:
-        p = ROOT / "monitor" / "provider.json"
+        p = BASE / "monitor" / "provider.json"
         if p.exists():
             import json
             d = json.loads(p.read_text(encoding="utf-8"))
@@ -291,16 +305,22 @@ def all_up(item=None):
 
 def tooltip_text():
     llama_up, slate_up = port_states()
-    return ("Llama.cpp + Slate\n"
-            "llama :8082 - %s\nSlate :8090 - %s"
-            % ("OK" if llama_up else "остановлен",
-               "OK" if slate_up else "остановлен"))
+    return ("Slate (control plane)\n"
+            "Slate :8090 - %s\nEngine :%s - %s (model-load)"
+            % ("OK" if slate_up else "stopped",
+               LLAMA_PORT,
+               "OK" if llama_up else "stopped"))
+
 
 
 def status_menu_text(item=None):
     llama_up, slate_up = port_states()
     prov = provider_label()
-    return ("%s %s · Slate :8090 %s" % (prov, "OK" if llama_up else "down", "OK" if slate_up else "down"))
+    return ("Slate :8090 %s | %s %s" % (
+        "OK" if slate_up else "down",
+        prov,
+        "OK" if llama_up else "down"))
+
 
 
 def make_icon_image(state):
@@ -321,12 +341,15 @@ def make_icon_image(state):
 
 
 def state_key():
-    llama_up, slate_up = port_states()
-    if llama_up and slate_up:
+    engine_up, slate_up = port_states()
+    if slate_up and engine_up:
         return "ok"
-    if llama_up or slate_up:
+    if slate_up:
+        return "part"  # control plane up, engine not loaded (normal idle)
+    if engine_up:
         return "part"
     return "down"
+
 
 
 def refresh_loop(icon):
@@ -360,22 +383,23 @@ def act_open_slate(icon, item):
 
 def act_start(icon, item):
     start_stack()
-    notify("Стек запущен в фоне. Модель грузится - статус в подсказке иконки.")
+    notify("Slate started. Load a model in Slate to start the engine.")
 
 
 def act_restart(icon, item):
     restart_stack()
-    notify("Стек перезапущен скрыто. Модель грузится заново...")
+    notify("Slate restarted. Load a model in Slate to start the engine.")
 
 
 def act_restart_slate(icon, item):
     restart_slate()
-    notify("Slate перезапущен.")
+    notify("Slate restarted.")
 
 
 def act_stop(icon, item):
     stop_stack()
-    notify("Стек остановлен. Иконка трея осталась - запуск из меню.")
+    notify("Slate and engine stopped.")
+
 
 
 def act_open_file(path):
@@ -417,26 +441,25 @@ def build_menu():
     sep = pystray.Menu.SEPARATOR
     return pystray.Menu(
         pystray.MenuItem(status_menu_text, None, enabled=False),
-        pystray.MenuItem("Открыть панель Slate (http://127.0.0.1:8090)",
+        pystray.MenuItem("Open Slate (http://127.0.0.1:8090)",
                         act_open_slate, default=True),
         sep,
-        pystray.MenuItem("Запустить стек (скрыто)", act_start,
-                         enabled=lambda item: not all_up()),
-        pystray.MenuItem("Перезапустить стек (скрыто)", act_restart,
-                         enabled=lambda item: any_up()),
-        pystray.MenuItem("Перезапустить Slate", act_restart_slate,
+        pystray.MenuItem("Start Slate", act_start,
+                         enabled=lambda item: not port_states()[1]),
+        pystray.MenuItem("Restart Slate", act_restart_slate,
                          enabled=lambda item: port_states()[1]),
-        pystray.MenuItem("Остановить стек", act_stop,
+        pystray.MenuItem("Stop Slate + engine", act_stop,
                          enabled=lambda item: any_up()),
         sep,
-        pystray.MenuItem("Лог llama-server", act_open_file(LLAMA_LOG)),
-        pystray.MenuItem("Лог Slate", act_open_file(SLATE_LOG)),
-        pystray.MenuItem("Автозапуск при входе в Windows",
+        pystray.MenuItem("Open llama-server log", act_open_file(LLAMA_LOG)),
+        pystray.MenuItem("Open Slate log", act_open_file(SLATE_LOG)),
+        pystray.MenuItem("Autostart with Windows",
                          act_toggle_autostart,
                          checked=lambda item: autostart_enabled()),
         sep,
-        pystray.MenuItem("Выход из трея (серверы продолжат работу)", act_quit),
+        pystray.MenuItem("Exit tray (services keep running)", act_quit),
     )
+
 
 
 def on_setup(icon):
