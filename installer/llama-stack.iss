@@ -59,6 +59,7 @@ Source: "payload\stack-up.ps1"; DestDir: "{tmp}\llamapayload"; Flags: deleteafte
 Source: "payload\slate-restart.ps1"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "payload\fetch-runtime.ps1"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "payload\start-engine.bat.tpl"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
+Source: "payload\slate-run.bat.tpl"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "payload\uninstall.ps1"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "pins.json"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "install-core.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion

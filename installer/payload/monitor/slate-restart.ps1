@@ -4,14 +4,19 @@
 # (CREATE_NO_WINDOW), поэтому новое окно Windows Terminal не появляется.
 $ErrorActionPreference = "Stop"
 
+# каталог установки: скрипт лежит в корне InstallDir или в monitor\ -
+# определяем по наличию llama-tray.py (InstallDir может быть любым)
+$homeDir = $PSScriptRoot
+if (-not (Test-Path (Join-Path $homeDir 'llama-tray.py'))) { $homeDir = Split-Path $homeDir -Parent }
+
 $oldOwner = (Get-NetTCPConnection -State Listen -LocalPort 8090 -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess
 if ($oldOwner) { Write-Output ("stop slate pid " + $oldOwner + " (через tray --restart-slate)") }
 
 $pythonw = $env:LLAMA_PYTHONW
 if (-not $pythonw -or -not (Test-Path $pythonw)) {
   $pythonw = $null
-  # python.path пишет установщик: <InstallDir>\python.path (slate-restart лежит в monitor\)
-  $pp = Join-Path (Split-Path $PSScriptRoot -Parent) 'python.path'
+  # python.path пишет установщик: <InstallDir>\python.path
+  $pp = Join-Path $homeDir 'python.path'
   if (Test-Path $pp) {
     $fromFile = (Get-Content -LiteralPath $pp -Raw).Trim()
     if ($fromFile -and (Test-Path $fromFile)) { $pythonw = $fromFile }
@@ -29,9 +34,9 @@ if (-not $pythonw -or -not (Test-Path $pythonw)) {
   }
 }
 if (-not $pythonw) { throw 'pythonw.exe не найден: установите Python 3.12+ с python.org или задайте LLAMA_PYTHONW=<путь>' }
-$cmdline = '"{0}" C:\llama\llama-tray.py --restart-slate' -f $pythonw
+$cmdline = '"{0}" "{1}" --restart-slate' -f $pythonw, (Join-Path $homeDir 'llama-tray.py')
 $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-  CommandLine = $cmdline; CurrentDirectory = 'C:\llama'
+  CommandLine = $cmdline; CurrentDirectory = $homeDir
 }
 if ($r.ReturnValue -ne 0) { throw "не удалось запустить перезапуск Slate (ReturnValue=$($r.ReturnValue))" }
 Write-Output ("start: ReturnValue=" + $r.ReturnValue + " pythonw pid=" + $r.ProcessId)

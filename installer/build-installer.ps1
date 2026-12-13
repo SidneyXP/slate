@@ -69,7 +69,9 @@ if (-not (Test-Path -LiteralPath $slateSrc)) { throw "нет каноничес�
 if (Test-Path -LiteralPath $slateDst) { Remove-Item -LiteralPath $slateDst -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $slateDst | Out-Null
 $excludedDirs = @('__pycache__', 'shots')
-$excludedNames = @('slate.out', 'api.key', 'slate.settings.json', 'model-settings.json')
+# slate-run.bat: канонический портативный fallback лежит в payload\monitor
+# (живой может хардкодить C:\llama - синхронизация его не перезаписывает)
+$excludedNames = @('slate.out', 'api.key', 'slate.settings.json', 'model-settings.json', 'slate-run.bat')
 $slateFiles = @(Get-ChildItem -LiteralPath $slateSrc -Recurse -File -Force | Where-Object {
   $_.Name -notlike '*.bak' -and $_.Name -notlike '*-bak' -and
   $excludedNames -notcontains $_.Name -and

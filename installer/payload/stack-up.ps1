@@ -9,6 +9,9 @@
 # (Старый путь "WMI -> cmd.exe" плодил видимые окна Windows Terminal.)
 $ErrorActionPreference = "Stop"
 
+# каталог установки - папка этого скрипта (InstallDir может быть любым)
+$trayScript = Join-Path $PSScriptRoot 'llama-tray.py'
+
 function Test-Port([int]$port) {
   (Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue) -ne $null
 }
@@ -35,14 +38,14 @@ function Start-TrayHidden {
   # --no-autostart-stack: трей только обеспечивает иконку; старт стека делает
   # отдельный --start-stack ниже. Иначе при уже запущенном трее вторая копия
   # выходит по mutex, а при новом трее оба процесса могли бы стартовать стек.
-  $cmdline = '"{0}" C:\llama\llama-tray.py --no-autostart-stack' -f (Resolve-PythonW)
-  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdline; CurrentDirectory = 'C:\llama' }
+  $cmdline = '"{0}" "{1}" --no-autostart-stack' -f (Resolve-PythonW), $trayScript
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdline; CurrentDirectory = $PSScriptRoot }
   if ($r.ReturnValue -ne 0) { throw "не удалось запустить трей '$cmdline' (ReturnValue=$($r.ReturnValue))" }
   return $r.ProcessId
 }
 function Start-StackHidden {
-  $cmdline = '"{0}" C:\llama\llama-tray.py --start-stack' -f (Resolve-PythonW)
-  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdline; CurrentDirectory = 'C:\llama' }
+  $cmdline = '"{0}" "{1}" --start-stack' -f (Resolve-PythonW), $trayScript
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdline; CurrentDirectory = $PSScriptRoot }
   if ($r.ReturnValue -ne 0) { throw "не удалось запустить стек '$cmdline' (ReturnValue=$($r.ReturnValue))" }
   return $r.ProcessId
 }
@@ -67,7 +70,7 @@ for ($i = 1; $i -le 90; $i++) {
   } catch { }
   if ($i -lt 90) { Start-Sleep -Seconds 4 }
 }
-if ($ok) { Write-Host "движок готов (8082)" -ForegroundColor Green } else { Write-Host "движок не поднялся - смотри C:\llama\logs\server.log и tray.log" -ForegroundColor Red }
+if ($ok) { Write-Host "движок готов (8082)" -ForegroundColor Green } else { Write-Host "движок не поднялся - смотри $(Join-Path $PSScriptRoot 'logs\server.log') и tray.log" -ForegroundColor Red }
 
 # --- ждём Slate ---
 for ($i = 1; $i -le 20; $i++) {

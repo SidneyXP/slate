@@ -112,6 +112,41 @@ def test_pip_step():
         "орфанный payload/install-packages.ps1 (голый pip из PATH) должен быть удалён или подключён"
 
 
+def test_slate_run_portable():
+    """7f: slate-run.bat без C:\\llama (%~dp0 + python.path) и генерация из шаблона."""
+    bat = _text(PAY / "monitor" / "slate-run.bat")
+    assert "C:\\llama" not in bat, "slate-run.bat: хардкод C:\\llama"
+    assert "%~dp0" in bat, "slate-run.bat: нет %~dp0-относительных путей"
+    assert "python.path" in bat, "slate-run.bat: не использует python.path установщика"
+    tpl = PAY / "slate-run.bat.tpl"
+    assert tpl.is_file(), "нет шаблона payload/slate-run.bat.tpl"
+    t = _text(tpl)
+    keys = set(re.findall(r"\{\{([A-Z_]+)\}\}", t))
+    assert keys == {"PYTHON", "SLATE_PORT", "ENGINE_PORT"}, f"slate-run.bat.tpl: плейсхолдеры {keys}"
+    assert "--port {{SLATE_PORT}}" in t and "--upstream 127.0.0.1:{{ENGINE_PORT}}" in t, \
+        "slate-run.bat.tpl: порты должны передаваться в slate.py через CLI"
+    core = _text(CORE)
+    assert "'slate-run.bat.tpl'" in core, "install-core: slate-run.bat.tpl не в списке обязательных"
+    assert "slate-run.bat" in core and "$slateRunVars" in core, \
+        "install-core: нет генерации monitor\\slate-run.bat из шаблона"
+    assert '"payload\\slate-run.bat.tpl"; DestDir: "{tmp}\\llamapayload"' in _text(ISS), \
+        ".iss: шаблон slate-run.bat не едет в payload мастера"
+
+
+def test_launch_scripts_portable():
+    """7f: stack-up/slate-restart работают при любом InstallDir (без C:\\llama)."""
+    for rel in ("stack-up.ps1", "slate-restart.ps1", "monitor\\slate-restart.ps1"):
+        t = _text(PAY / rel)
+        assert "C:\\llama" not in t, f"payload/{rel}: хардкод C:\\llama"
+    # payload-копии синхронны с worktree-аналогами (drift guard + корневой stack-up)
+    assert _text(PAY / "stack-up.ps1") == _text(ROOT / "stack-up.ps1"), \
+        "stack-up.ps1: payload разошёлся с корнем worktree"
+    assert _text(PAY / "monitor\\slate-restart.ps1") == _text(ROOT / "monitor" / "slate-restart.ps1"), \
+        "slate-restart.ps1: payload/monitor разошёлся с monitor worktree"
+    assert _text(PAY / "slate-restart.ps1") == _text(PAY / "monitor\\slate-restart.ps1"), \
+        "slate-restart.ps1: корневая и monitor-копии должны быть идентичны (build-installer копирует monitor -> корень)"
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):

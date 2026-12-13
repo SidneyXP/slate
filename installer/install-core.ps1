@@ -308,6 +308,7 @@ try {
   Write-Host "[5/7] Файлы и скрипты"
   $required = @(
     'start-engine.bat.tpl',
+    'slate-run.bat.tpl',
     'stack-up.ps1',
     'slate-restart.ps1',
     'llama-tray.py',
@@ -345,6 +346,7 @@ try {
   $excludeExt = @('.log','.out','.err','.pid','.jsonl')
   Get-ChildItem -LiteralPath $monitorSrc -Recurse -File | ForEach-Object {
     $rel = $_.FullName.Substring($monitorSrc.Length).TrimStart('\')
+    if ($_.Name -eq 'slate-run.bat') { return }  # генерируется из slate-run.bat.tpl ниже
     if ($excludeNames -contains $_.Name) { return }
     if ($excludeExt -contains $_.Extension.ToLowerInvariant()) { return }
     if ($rel -match '(^|\\)(logs|__pycache__)(\\|$)') { return }
@@ -353,6 +355,22 @@ try {
     if ($WhatIf) { Write-Host "  будет скопирован: monitor\$rel"; $result.copied += "monitor\$rel"; return }
     if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
     if (Copy-WithBackup $_.FullName $dst) { $result.copied += "monitor\$rel" }
+  }
+
+  # slate-run.bat: генерируем из шаблона с выбранными python/портами (slate.py
+  # получает порты через CLI --port/--upstream, CONF не патчим). Портативный
+  # fallback из payload (%~dp0 + python.path) работает и без генерации.
+  $slateRunBat = Join-Path $InstallDir 'monitor\slate-run.bat'
+  $slateRunVars = @{ PYTHON = $py.Path; SLATE_PORT = "$SlatePort"; ENGINE_PORT = "$EnginePort" }
+  if ($WhatIf) {
+    Write-Host "  будет создан: monitor\slate-run.bat (python: $($py.Path), порты $SlatePort/$EnginePort)"
+    $result.copied += 'monitor\slate-run.bat'
+  } else {
+    $tmpBat = Join-Path $env:TEMP ('slate-run-' + [guid]::NewGuid().ToString('n') + '.bat')
+    Write-StartBat $tmpBat (Join-Path $PayloadDir 'slate-run.bat.tpl') $slateRunVars
+    if (Copy-WithBackup $tmpBat $slateRunBat) { $result.copied += 'monitor\slate-run.bat'; Write-Host "  создан: monitor\slate-run.bat" }
+    else { Write-Host "  без изменений: monitor\slate-run.bat" }
+    Remove-Item -LiteralPath $tmpBat -Force
   }
 
   # выбранные порты - в скопированные файлы (как legacy install.ps1:480-484).
