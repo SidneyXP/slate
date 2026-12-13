@@ -2475,6 +2475,44 @@ def load_model(path, confirm=False):
     return result
 
 
+def _terminate_pid(pid):
+    """Остановить процесс: psutil, без него - taskkill (Windows) / SIGTERM.
+
+    Возвращает способ ('psutil' / 'taskkill' / 'sigterm' / 'gone' / '' при неудаче).
+    Без psutil не падаем: мастер до установки зависимостей тоже должен работать.
+    """
+    try:
+        import psutil
+    except Exception:
+        psutil = None
+    if psutil is not None:
+        try:
+            proc = psutil.Process(pid)
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except Exception:
+                proc.kill()
+            return "psutil"
+        except psutil.NoSuchProcess:
+            return "gone"
+        except Exception:
+            pass  # процесс недоступен/упал - пробуем системный способ ниже
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=15, creationflags=0x08000000)
+            return "taskkill"
+        except Exception:
+            return ""
+    try:
+        import signal
+        os.kill(pid, signal.SIGTERM)
+        return "sigterm"
+    except Exception:
+        return ""
+
+
 def restart_engine(dry_run=False):
     """Запуск/перезапуск llama-server из сохранённых настроек Slate.
 
@@ -2518,13 +2556,7 @@ def restart_engine(dry_run=False):
         plan["ok"] = True
         return plan
     if cur and cur.get("pid"):
-        import psutil
-        proc = psutil.Process(cur["pid"])
-        proc.terminate()
-        try:
-            proc.wait(timeout=8)
-        except Exception:
-            proc.kill()
+        plan["terminated_via"] = _terminate_pid(cur["pid"])
     popen_kwargs = {
         "cwd": HOME,
         "stdout": subprocess.DEVNULL,
@@ -2585,8 +2617,15 @@ def stop_engine(dry_run=False):
     ни /unload (README проекта, проверено на живом сервере - 404), поэтому «выгрузить
     модель» и «остановить движок» - одна и та же операция."""
     port = APP["conf"]["upstream_port"]
+    try:
+        import psutil  # noqa: F401
+        psutil_ok = True
+    except Exception:
+        psutil_ok = False
     pids = engine_pids_on(port)
     plan = {"port": port, "pids": pids, "dry_run": bool(dry_run), "stopped": False}
+    if not psutil_ok:
+        plan["warning"] = "psutil недоступен: поиск/остановка движка пропущены (pip install psutil)"
     if dry_run or not pids:
         return plan
     import psutil

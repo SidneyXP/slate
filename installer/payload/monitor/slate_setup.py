@@ -84,18 +84,31 @@ def measure_profile(models_dir=MODELS_DIR):
             pass
     except Exception:
         pass
-    import psutil
-    vm = psutil.virtual_memory()
-    return {"cpu_name": _cpu_name(), "cpu_logical": psutil.cpu_count(logical=True) or 0,
-            "cpu_physical": psutil.cpu_count(logical=False) or 0,
-            "ram_bytes": float(vm.total), "ram_available": float(vm.available),
-            "gpus": gpus, "gpu_count": len(gpus),
-            "vram_max": max([g["vram_bytes"] for g in gpus], default=0.0),
-            "vram_total": sum(g["vram_bytes"] for g in gpus),
-            "vram_free_max": max([g.get("vram_free_bytes", 0.0) for g in gpus], default=0.0),
-            "engine_running": engine_running(),
-            "driver": driver, "cuda": cuda, "disk": catalog.disk_free(models_dir),
-            "models_dir": models_dir}
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        cpu_logical = psutil.cpu_count(logical=True) or 0
+        cpu_physical = psutil.cpu_count(logical=False) or 0
+        ram_bytes, ram_available = float(vm.total), float(vm.available)
+        note = ""
+    except Exception:
+        # без psutil замер CPU/RAM пропускаем, а не валим подбор модели
+        cpu_logical = cpu_physical = 0
+        ram_bytes = ram_available = 0.0
+        note = "psutil недоступен: CPU/RAM не замерены (pip install psutil)"
+    out = {"cpu_name": _cpu_name(), "cpu_logical": cpu_logical,
+           "cpu_physical": cpu_physical,
+           "ram_bytes": ram_bytes, "ram_available": ram_available,
+           "gpus": gpus, "gpu_count": len(gpus),
+           "vram_max": max([g["vram_bytes"] for g in gpus], default=0.0),
+           "vram_total": sum(g["vram_bytes"] for g in gpus),
+           "vram_free_max": max([g.get("vram_free_bytes", 0.0) for g in gpus], default=0.0),
+           "engine_running": engine_running(),
+           "driver": driver, "cuda": cuda, "disk": catalog.disk_free(models_dir),
+           "models_dir": models_dir}
+    if note:
+        out["note"] = note
+    return out
 
 
 def scan_models(models_dir=MODELS_DIR, active=""):
