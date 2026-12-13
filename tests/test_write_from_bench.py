@@ -1,0 +1,32 @@
+import sys, os, shutil, tempfile, argparse, json
+sys.path.insert(0, r"C:\llama\monitor")
+import slate_setup as SS
+import slate_bench as BENCH
+
+tmp = tempfile.mkdtemp(prefix="slate-fb-")
+bat_copy = os.path.join(tmp, "start-engine.bat")
+shutil.copy(r"C:\llama\start-engine.bat", bat_copy)
+# в копии заведомо расходимся с рекомендацией: без этого шага bat уже совпадает с замером
+raw = open(bat_copy, "rb").read().replace(b"--n-gpu-layers 42", b"--n-gpu-layers 1")
+open(bat_copy, "wb").write(raw)
+orig = open(bat_copy, "rb").read()
+
+SS.BAT = bat_copy                       # пишем только в копию
+sel = json.load(open(BENCH.SELECTION, encoding="utf-8"))
+chosen = sel["chosen"]
+vals = sel["values"][chosen]
+print("chosen:", chosen, "| ngl", vals.get("ngl"), "ncmoe", vals.get("n_cpu_moe"), "cache", vals.get("moe_cache_mib"), "fit", vals.get("fit"))
+
+args = argparse.Namespace(yes=True, models_dir=SS.MODELS_DIR)
+rc = SS.write_from_bench(args)
+assert rc == 0, rc
+new = open(bat_copy, "rb").read()
+assert new != orig
+text = new.decode("utf-8", "replace")
+assert "--n-gpu-layers %s" % vals["ngl"] in text, "ngl not written"
+assert "--n-cpu-moe %s" % vals["n_cpu_moe"] in text, "ncmoe not written"
+assert "--fit off" in text, "fit not written"
+bak = [f for f in os.listdir(tmp) if f.startswith("start-engine.bat.")]
+assert bak, "backup missing"
+assert open(os.path.join(tmp, bak[0]), "rb").read() == orig, "backup content differs"
+print("WRITE-FROM-BENCH OK (бэкап: %s)" % bak[0])

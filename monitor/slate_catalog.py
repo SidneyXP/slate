@@ -1,0 +1,462 @@
+﻿#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""slate_catalog.py - каталог моделей для раздела Models в Slate.
+
+Источники:
+  * локально: скан models_dir (*.gguf, сплиты группируются в одну модель);
+  * удалённо: Hugging Face Hub API - самый большой открытый реестр GGUF-моделей
+    (официальные ggml-org и сообщества unsloth / bartowski / MaziyarPanahi и др.
+    публикуют здесь квантованные варианты почти каждой открытой модели).
+    Поиск идёт с filter=gguf, страница отдаётся курсорной пагинацией Link rel=next.
+
+Загрузки идут серверным воркером в models_dir/<author>__<model>/ через .part3
+файл с переименованием по завершении; сплит-шард качается всей серией.
+"""
+
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HF_API = "https://huggingface.co/api"
+HF_WEB = "https://huggingface.co"
+UA = {"User-Agent": "slate-catalog/0.1 (llama.cpp dashboard; python urllib)"}
+
+REPO_RE = re.compile(r"^[A-Za-z0-9_][\w.\-]*/[A-Za-z0-9_][\w.\-]*$")
+
+# 429 от HF: запоминаем, до какого времени нас тормозят, чтобы не долбить сервер
+COOLDOWN = {"until": 0.0}
+
+
+def cooldown_left():
+    return max(0.0, COOLDOWN["until"] - time.time())
+
+
+def valid_repo(repo):
+    if not repo or not REPO_RE.match(repo):
+        return False
+    return all(seg not in (".", "..") for seg in repo.split("/"))
+SHARD_RE = re.compile(r"-(\d+)-of-(\d+)\.gguf$", re.I)
+QUANT_RE = re.compile(r"(IQ\d(?:_[A-Z0-9]+)*XXS|IQ\d(?:_[A-Z0-9]+)*_XS|IQ\d(?:_[A-Z0-9]+)*|Q\d(?:_[A-Z0-9]+)*|MXFP\d+|NVFP4|F16|BF16|F32)", re.I)
+
+
+def _headers():
+    h = dict(UA)
+    tok = os.environ.get("HF_TOKEN")
+    if tok:
+        h["Authorization"] = "Bearer " + tok.strip()
+    return h
+
+
+def _get_json(url, timeout=20):
+    left = cooldown_left()
+    if left > 0:
+        raise RuntimeError("Hugging Face ограничил запросы: подождите ещё %d с." % int(left + 0.9))
+    req = urllib.request.Request(url, headers=_headers())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return json.load(resp), hdrs
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            # HF: 500 запросов за 5 минут на анонимного клиента; Retry-After говорит, сколько ждать
+            wait = exc.headers.get("Retry-After") or "300"
+            try:
+                COOLDOWN["until"] = time.time() + float(wait)
+            except ValueError:
+                COOLDOWN["until"] = time.time() + 300.0
+            raise RuntimeError("Hugging Face ограничил запросы (500 за 5 минут). "
+                               "Повторите через ~%s с." % wait) from None
+        raise
+
+
+def _link_next(hdrs):
+    link = hdrs.get("link") or ""
+    m = re.search(r'<([^>]+)>;\s*rel="next"', link)
+    if not m:
+        return ""
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(m.group(1)).query)
+    return (q.get("cursor") or [""])[0]
+
+
+def _license(tags):
+    for t in tags or []:
+        if t.startswith("license:"):
+            return t[8:]
+    return ""
+
+
+def _row(m):
+    return {"id": m.get("id") or m.get("modelId") or "", "author": m.get("author") or "",
+            "downloads": m.get("downloads") or 0, "likes": m.get("likes") or 0,
+            "trending": m.get("trendingScore") or 0,
+            "last_modified": m.get("lastModified") or "", "created_at": m.get("createdAt") or "",
+            "pipeline": m.get("pipeline_tag") or "", "license": _license(m.get("tags")),
+            "gated": bool(m.get("gated")), "private": bool(m.get("private")),
+            "library": m.get("library_name") or "",
+            "tags": [t for t in (m.get("tags") or []) if not t.startswith(("license:", "base_model", "region:"))][:12]}
+
+
+def search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=True):
+    params = {"limit": str(int(limit)), "sort": sort or "downloads", "direction": "-1", "full": "false"}
+    if q:
+        params["search"] = q
+    if pipeline:
+        params["pipeline_tag"] = pipeline
+    if gguf_only:
+        params["filter"] = "gguf"
+    if cursor:
+        params["cursor"] = cursor
+    url = HF_API + "/models?" + urllib.parse.urlencode(params)
+    data, hdrs = _get_json(url)
+    return {"items": [_row(m) for m in data], "next_cursor": _link_next(hdrs)}
+
+
+def quant_of(filename):
+    m = QUANT_RE.search(filename or "")
+    return m.group(1).upper() if m else ""
+
+
+def series_of(filename):
+    """Имя серии сплита: X-00001-of-00003.gguf -> X-of-N.gguf; обычный файл -> как есть."""
+    return SHARD_RE.sub("-of-N.gguf", filename or "")
+
+
+DRAFT_RE = re.compile(r"(dflash|-mtp|mtp[-_.]|eagle|[-_/]draft[-_.]|[._-]draft$)")
+
+
+def is_draft(name):
+    """Draft-голова для speculative decoding (не основная модель: нет токенайзера).
+
+    Детект по полному пути/имени: подпапка DFlash2/ тоже ловится.
+    """
+    low = str(name or "").lower().replace("\\", "/")
+    return bool(DRAFT_RE.search(low))
+
+
+AUX_RE = re.compile(r"(mmproj|vocab|refusal|tokenizer|projector)")
+
+
+def is_aux(name):
+    base = str(name or "").lower().replace("\\", "/").rsplit("/", 1)[-1]
+    return bool(AUX_RE.search(base))
+
+
+def detail(repo):
+    if not valid_repo(repo):
+        raise ValueError("Неверный id репозитория: %r" % (repo,))
+    url = HF_API + "/models/" + repo + "?blobs=true"   # repo уже провалидирован: только [\w.\-/]
+    m, _hdrs = _get_json(url, timeout=30)
+    files = []
+    for s in m.get("siblings") or []:
+        name = s.get("rfilename") or ""
+        if not name.lower().endswith(".gguf"):
+            continue
+        files.append({"name": name, "size": s.get("size") or 0, "quant": quant_of(name),
+                      "series": series_of(name), "mmproj": "mmproj" in name.lower(),
+                      "draft": is_draft(name), "aux": is_aux(name)})
+    groups = {}
+    for f in files:
+        if f["mmproj"] or f["aux"] or f["draft"]:
+            continue
+        g = groups.setdefault(f["series"], {"series": f["series"], "quant": f["quant"],
+                                             "files": [], "total_size": 0, "draft": False})
+        if f["quant"] and not g["quant"]:
+            g["quant"] = f["quant"]
+        g["draft"] = g["draft"] or f["draft"]
+        if f["quant"] and not g["quant"]:
+            g["quant"] = f["quant"]
+        g["files"].append({"name": f["name"], "size": f["size"]})
+        g["total_size"] += f["size"]
+    for g in groups.values():
+        g["files"].sort(key=lambda f: f["name"])   # первый файл группы = шард 00001
+    gg = m.get("gguf") or {}
+    row = _row(m)
+    row.update({"sha": m.get("sha") or "", "arch": gg.get("architecture") or "",
+                "context_length": gg.get("context_length") or 0,
+                "gguf_total": gg.get("total") or 0,
+                "groups": sorted(groups.values(), key=lambda g: -g["total_size"]),
+                "mmproj_files": [{"name": f["name"], "size": f["size"]} for f in files if f["mmproj"]],
+                "url": HF_WEB + "/" + repo})
+    return row
+
+
+def fit_hint(size, vram, ram, kv_est=0):
+    """Оценка «влезет ли квант на эту машину». Возвращает (ключ, подпись, тон).
+
+    kv_est - оценка KV-кэша на целевом контексте (для локальных считается по
+    заголовку GGUF в slate.py; для удалённых - эвристика в api_catalog_model)."""
+    size = size or 0
+    need = size + (kv_est or 0)
+    if vram and size and need <= vram * 0.92:
+        return ("vram", "Полностью в VRAM", "ok")
+    if ram and size and need <= ram * 0.80:
+        return ("ram", "Частично на GPU, остальное - RAM", "warn")
+    if ram and size and need <= ram * 1.6:
+        return ("mmap", "Больше RAM: только mmap-стриминг, медленно", "warn")
+    return ("big", "Слишком велика для этой машины", "err")
+
+
+def kv_estimate(size, ctx=32768):
+    """Грубая оценка KV (q8_0) по размеру весов для удалённых моделей: ~1.8e-6 байт/токен/байт."""
+    return (size or 0) * 1.8e-6 * (ctx or 0)
+
+
+# ---------------------------------------------------------------- локальные
+
+def scan_local(models_dir, weights_cls=None, active_path=""):
+    """Сканирование models_dir: *.gguf группируются по серии, сплит считается одной моделью.
+
+    weights_cls - класс Weights из slate.py (разбор заголовка GGUF), чтобы не дублировать парсер.
+    """
+    out = {}
+    active_series = series_of(os.path.basename(active_path)) if active_path else ""
+    active_dir = os.path.dirname(active_path) if active_path else ""
+    for root, dirs, names in os.walk(models_dir or ""):
+        dirs[:] = [d for d in dirs if d != ".cache"]
+        for name in names:
+            if not name.lower().endswith(".gguf") or "mmproj" in name.lower():
+                continue
+            path = os.path.join(root, name)
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            key = (root.lower(), series_of(name).lower())
+            rel = os.path.relpath(path, models_dir) if models_dir else name
+            g = out.setdefault(key, {"series": series_of(name), "dir": root, "files": [],
+                                     "total_size": 0, "quant": quant_of(name), "header": None,
+                                     "draft": is_draft(rel), "aux": is_aux(rel)})
+            g["draft"] = g["draft"] or is_draft(rel)
+            g["files"].append({"name": name, "path": path, "size": size})
+            g["total_size"] += size
+            if not g["quant"]:
+                g["quant"] = quant_of(name)
+    rows = []
+    for g in out.values():
+        g["files"].sort(key=lambda f: f["name"])
+        g["shards"] = len(g["files"])
+        g["first_path"] = g["files"][0]["path"]
+        g["active"] = bool(active_path) and (g["first_path"].lower() == active_path.lower()
+                                             or (root_same(g["dir"], active_dir) and active_series
+                                                 and g["series"].lower() == active_series.lower()))
+        if weights_cls is not None:
+            try:
+                w = weights_cls(g["first_path"])
+                if w.ok:
+                    arch = w.arch if w.arch not in ("quantize", "") else ""
+                    g["header"] = {"name": w.name, "arch": arch, "n_layer": w.n_layer,
+                                   "expert_count": w.expert_count, "moe_layers": w.moe_layers,
+                                   "has_mtp": bool(getattr(w, "has_mtp", False)),
+                                   "reasoning_template": bool(getattr(w, "reasoning_template", False))}
+            except Exception:
+                pass
+        rows.append(g)
+    return sorted(rows, key=lambda r: -r["total_size"])
+
+
+def root_same(a, b):
+    return bool(a) and bool(b) and os.path.normpath(a).lower() == os.path.normpath(b).lower()
+
+
+def disk_free(path):
+    try:
+        import shutil
+        u = shutil.disk_usage(path or ".")
+        return {"total": u.total, "free": u.free}
+    except Exception:
+        return {"total": 0, "free": 0}
+
+
+# ----------------------------------------------------------------- загрузки
+
+def _dest_dir(models_dir, repo):
+    safe = re.sub(r"[^\w.\-]+", "_", repo.replace("/", "__"))
+    return os.path.join(models_dir, safe)
+
+
+_BAD_SEG = set('<>:"|?*')
+_DRAFT_RE = re.compile(r"(dflash|-mtp|mtp[-_.]|eagle|[-_/]draft[-_.]|[._-]draft$)")
+
+
+def _looks_draft(name):
+    """Draft-голова (DFlash/MTP/EAGLE): не основная модель, токенайзера в файле нет."""
+    return bool(_DRAFT_RE.search(str(name or "").lower().replace("\\", "/")))
+
+
+def _safe_rel(name):
+    """Путь файла внутри HF-репозитория. Подпапки (a/b.gguf) разрешены, но только
+    относительные; absolutes, '..', пустые сегменты и символы Windows - нет.
+    Возвращает путь через '/' или '' - если имя недопустимо."""
+    rel = str(name or "").replace("\\", "/").strip()
+    if not rel or rel.startswith("/") or ":" in rel:
+        return ""
+    parts = []
+    for seg in rel.split("/"):
+        if seg in ("", ".", "..") or seg.rstrip(" .") != seg:
+            return ""
+        if any(ch in _BAD_SEG or ord(ch) < 32 for ch in seg):
+            return ""
+        if re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", seg, re.I):
+            return ""
+        parts.append(seg)
+    if not parts[-1].lower().endswith(".gguf"):
+        return ""
+    return "/".join(parts)
+
+
+class Downloads:
+    """Очередь загрузок GGUF с Hugging Face: один воркер, .part3 -> rename, отмена по чанкам."""
+
+    def __init__(self, models_dir):
+        self.models_dir = models_dir
+        self.lock = threading.Lock()
+        self.jobs = {}
+        self.queue = []
+        self.seq = 0
+        self.worker = None
+
+    def start(self, repo, files):
+        """files: [{'name': 'x.gguf', 'size': 123}] или список имён. Возвращает job."""
+        if not valid_repo(repo):
+            raise ValueError("Неверный id репозитория: %r" % (repo,))
+        norm = []
+        for f in files or []:
+            if isinstance(f, dict):
+                name, size = f.get("name") or "", int(f.get("size") or 0)
+            else:
+                name, size = str(f), 0
+            clean = _safe_rel(name)
+            if not clean:
+                raise ValueError("Недопустимое имя файла: %r" % (name,))
+            norm.append({"name": clean, "size": size})
+        if not norm:
+            raise ValueError("Не выбран ни одного файла")
+        need = sum(f["size"] for f in norm)
+        free = disk_free(self.models_dir)["free"]
+        if need and free and need > free * 0.95:
+            raise ValueError("Не хватает места на диске: нужно %.1f ГиБ, свободно %.1f ГиБ"
+                             % (need / 1024 ** 3, free / 1024 ** 3))
+        with self.lock:
+            self.seq += 1
+            job = {"id": "dl_%03d" % self.seq, "repo": repo, "files": norm,
+                   "dest_dir": _dest_dir(self.models_dir, repo),
+                   "total": sum(f["size"] for f in norm), "done": 0,
+                   "status": "queued", "current": "", "error": "",
+                   "started": time.time(), "finished": None, "_cancel": False}
+            self.jobs[job["id"]] = job
+            self.queue.append(job["id"])
+            if self.worker is None or not self.worker.is_alive():
+                self.worker = threading.Thread(target=self._run, daemon=True, name="slate-dl")
+                self.worker.start()
+            return self._pub(job)
+
+    def list(self):
+        with self.lock:
+            jobs = sorted(self.jobs.values(), key=lambda j: -j["started"])[:12]
+            return [self._pub(j) for j in jobs]
+
+    def cancel(self, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id or "")
+            if job and job["status"] in ("queued", "running"):
+                job["_cancel"] = True
+                if job["status"] == "queued":
+                    job["status"] = "cancelled"
+                    job["finished"] = time.time()
+                return True
+            return False
+
+    @staticmethod
+    def _pub(job):
+        total, done = job["total"], job["done"]
+        return {"id": job["id"], "repo": job["repo"], "status": job["status"],
+                "files": [f["name"] for f in job["files"]], "dest_dir": job["dest_dir"],
+                "total": total, "done": done,
+                "percent": round(done * 100.0 / total, 1) if total else None,
+                "current": job["current"], "error": job["error"],
+                "started": job["started"], "finished": job["finished"]}
+
+    def _run(self):
+        while True:
+            with self.lock:
+                if not self.queue:
+                    # снимаем ссылку на себя ПОД тем же локом, под которым start()
+                    # решает поднимать нового воркера: иначе задание могло попасть
+                    # в очередь уже умирающему потоку и зависнуть в queued
+                    self.worker = None
+                    return
+                job = self.jobs.get(self.queue.pop(0))
+            if job is None or job["status"] == "cancelled":
+                continue
+            self._fetch(job)
+
+    def _fetch(self, job):
+        os.makedirs(job["dest_dir"], exist_ok=True)
+        with self.lock:
+            job["status"] = "running"
+        try:
+            for f in job["files"]:
+                if job.get("_cancel"):
+                    raise InterruptedError("отменено пользователем")
+                name = f["name"]
+                with self.lock:
+                    job["current"] = name
+                url = (HF_WEB + "/" + job["repo"] + "/resolve/main/"
+                       + urllib.parse.quote(name))
+                rel_path = name.replace("/", os.sep)
+                part_path = os.path.join(job["dest_dir"], rel_path + ".part-slate")
+                final_path = os.path.join(job["dest_dir"], rel_path)
+                os.makedirs(os.path.dirname(part_path), exist_ok=True)
+                expected = f["size"] or 0
+                have = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+                if expected and have == expected:
+                    os.replace(part_path, final_path)
+                    with self.lock:
+                        job["done"] += have
+                    continue
+                resume_from = have if (expected and 0 < have < expected) else 0
+                hdrs = _headers()
+                if resume_from:
+                    hdrs["Range"] = "bytes=%d-" % resume_from
+                req = urllib.request.Request(url, headers=hdrs)
+                resp = urllib.request.urlopen(req, timeout=60)
+                append = bool(resume_from) and resp.getcode() == 206
+                if append:
+                    with self.lock:
+                        job["done"] += resume_from
+                with resp, open(part_path, "ab" if append else "wb") as fh:
+                    while True:
+                        if job.get("_cancel"):
+                            raise InterruptedError("отменено пользователем")
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        with self.lock:
+                            job["done"] += len(chunk)
+                got = os.path.getsize(part_path)
+                if f["size"] and got != f["size"]:
+                    raise IOError("%s: ожидалось %d байт, получено %d (обрыв?)"
+                                  % (name, f["size"], got))
+                os.replace(part_path, final_path)
+            with self.lock:
+                job["status"] = "done"
+                job["finished"] = time.time()
+                job["current"] = ""
+        except InterruptedError as exc:
+            with self.lock:
+                job["status"] = "cancelled"
+                job["error"] = str(exc)
+                job["finished"] = time.time()
+                job["current"] = ""
+        except Exception as exc:
+            with self.lock:
+                job["status"] = "error"
+                job["error"] = "%s: %s" % (exc.__class__.__name__, exc)
+                job["finished"] = time.time()
+                job["current"] = ""

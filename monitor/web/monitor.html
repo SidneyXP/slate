@@ -1,0 +1,76 @@
+﻿<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Запросы Slate</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
+<link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/slate-ui.css">
+<link rel="stylesheet" href="web/slate-palette.css">
+<script defer src="web/i18n.js"></script>
+<script defer src="web/monitor.js"></script>
+<script defer src="web/slate.js"></script>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Slate</span></div>
+  <div class="crumb">
+    <span class="crumb-sep" aria-hidden="true">/</span>
+    <span class="model">Запросы</span>
+  </div>
+  <span class="grow"></span>
+  <span class="where" id="host"></span>
+  <button type="button" class="unload quiet" id="clear">Очистить всё</button>
+  <button type="button" class="theme" id="theme" title="Палитра">aA</button>
+  
+</header>
+
+<form class="auth" id="auth" hidden>
+  <label for="key">Ключ API</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Требуется этим сервером">
+  <button>Подключиться</button>
+</form>
+
+<main>
+  <div class="mon">
+    <section class="mon-idx" aria-label="Запросы">
+      <input id="search" type="search" autocomplete="off" aria-label="Фильтр запросов" placeholder="Фильтр по id, пути или модели">
+      <div class="tog" id="mfilter" role="group" aria-label="Показать">
+        <button type="button" data-f="all" aria-pressed="true">Все <em id="n-all"></em></button><span aria-hidden="true">·</span><button type="button" data-f="active" aria-pressed="false">Активные <em id="n-active"></em></button><span aria-hidden="true">·</span><button type="button" data-f="error" aria-pressed="false">Ошибки <em id="n-error"></em></button>
+      </div>
+      <div class="mon-list" id="rows" role="listbox" aria-label="Запросы"></div>
+    </section>
+
+    <article class="mon-read" id="read" aria-label="Запрос">
+      <div class="mon-none" id="empty"></div>
+      <div class="mon-page" id="sel" hidden>
+        <div class="mon-col">
+          <button type="button" class="mon-back" id="back">Запросы</button>
+          <div class="mon-kick" id="d-kick"></div>
+          <nav class="tabs" aria-label="Содержание запроса">
+            <div id="mtabs" role="tablist"></div>
+            <span class="grow"></span>
+            <button type="button" class="jump" id="copy">Копировать</button>
+          </nav>
+          <div id="d-body"></div>
+          <p class="mon-colo" id="d-colo"></p>
+        </div>
+        <dl class="mon-side" id="d-side"></dl>
+      </div>
+    </article>
+  </div>
+</main>
+
+<footer class="tail">
+  <span class="grow" id="foot">Подключение…</span>
+  <span class="tot mon-keys"><b>j</b> <b>k</b> перемещение · <b>1</b>–<b>4</b> вкладки · <b>c</b> копирование</span>
+</footer>
+
+</body>
+</html>

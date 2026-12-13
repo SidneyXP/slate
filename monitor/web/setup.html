@@ -1,0 +1,175 @@
+﻿<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Slate · Мастер настройки</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
+<link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/slate-ui.css">
+<link rel="stylesheet" href="web/slate-palette.css">
+<link rel="stylesheet" href="web/slate-pages.css">
+<script defer src="web/i18n.js"></script>
+<script defer src="web/slate.js"></script>
+<script defer src="web/setup.js"></script>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Slate</span></div>
+  <div class="crumb">
+    <span class="crumb-sep" aria-hidden="true">/</span>
+    <span class="model">Мастер настройки</span>
+  </div>
+  <span class="grow"></span>
+  <button type="button" class="theme" id="theme" title="Палитра">aA</button>
+  <span class="where" id="host"></span>
+</header>
+
+<main>
+  <div class="page">
+    <div class="page-head">
+      <h1>Установка: подбор под ваш компьютер</h1>
+      <p>Мастер анализирует ТТХ машины (CPU, RAM, GPU/VRAM, диск), предлагает режим и модель
+      под вашу память и собирает флаги движка под выбранную связку. Ничего не применяется без
+      вашего подтверждения: финальный шаг показывает расчёт, дифф и только потом пишет файл.</p>
+    </div>
+
+    <ol class="steps" id="steps">
+      <li data-step="1" data-state="now"><span class="n">1</span>Анализ компьютера</li>
+      <li data-step="2"><span class="n">2</span>Модель</li>
+      <li data-step="3"><span class="n">3</span>Режим</li>
+      <li data-step="4"><span class="n">4</span>Настройки и применение</li>
+    </ol>
+
+    <section class="card wiz" id="wiz-1">
+      <h3>Шаг 1 · Анализ компьютера</h3>
+      <p class="note" style="margin-bottom:12px">Замеры Slate: NVML (GPU/VRAM/драйвер), psutil (CPU/RAM), свободное место на диске моделей и состояние текущего движка.</p>
+      <div class="spec-grid" id="profile-grid"><p class="note">Измеряем…</p></div>
+      <p class="note" id="profile-note" style="margin-top:12px"></p>
+      <div class="wiz-nav" style="margin-top:14px">
+        <button type="button" class="btn ghost" id="reprofile">Перепроверить</button>
+        <span class="grow"></span>
+        <button type="button" class="btn solid" data-next="2">Далее: модель</button>
+      </div>
+    </section>
+
+    <section class="card wiz" id="wiz-3" hidden>
+      <h3>Шаг 3 · Режим работы</h3>
+      <p class="note" style="margin-bottom:12px">Режим задаёт бюджет VRAM, лимит контекста, тип KV-кэша и запас под CUDA-графы. Точные флаги посчитает шаг 4 по выбранной модели.</p>
+      <div class="mode-cards" id="mode-cards">
+        <button type="button" class="mode-card" data-mode="balanced" aria-pressed="true">
+          <span class="mt">Сбалансированный</span>
+          <span class="md">Дефолт для агентной работы: контекст до 32k, KV q8_0, запас ~12% VRAM. Скорость и качество без крайностей.</span>
+        </button>
+        <button type="button" class="mode-card" data-mode="speed" aria-pressed="false">
+          <span class="mt">Скорость</span>
+          <span class="md">Контекст 16k и большой кэш экспертов: максимальный decode. Запас VRAM минимальный — выше риск OOM при чужой нагрузке на GPU.</span>
+        </button>
+        <button type="button" class="mode-card" data-mode="quality" aria-pressed="false">
+          <span class="mt">Качество</span>
+          <span class="md">KV в f16 и контекст до 64k: минимум потерь на длинных диалогах. Платите VRAM и скоростью prefill.</span>
+        </button>
+      </div>
+      <div class="wiz-nav" style="margin-top:14px">
+        <button type="button" class="btn ghost" data-back="2">Назад</button>
+        <span class="grow"></span>
+        <button type="button" class="btn solid" data-next="4">Далее: настройки</button>
+      </div>
+    </section>
+
+    <section class="card wiz" id="wiz-2" hidden>
+      <h3>Шаг 2 · Модель</h3>
+      <p class="note" style="margin-bottom:12px">Локальная уже на диске — подберём флаги по её заголовку GGUF точно. Для модели с Hugging Face выберите репозиторий и квант: мастер отметит квант, который влезает в память вашей машины; режим выберете следующим шагом.</p>
+      <div class="tabs-seg" role="tablist" aria-label="Источник модели" style="margin-bottom:12px">
+        <button type="button" role="tab" data-tab="remote" aria-selected="true">Hugging Face</button>
+        <button type="button" role="tab" data-tab="local" aria-selected="false">Локально</button>
+      </div>
+      <div id="pane-local3" hidden><div class="pick-list" id="local-picks"><p class="note">Сканируем папку моделей…</p></div></div>
+      <div id="pane-remote3">
+        <div class="toolbar" style="margin-bottom:10px">
+          <input class="inp grow-inp" id="rq" type="search" autocomplete="off" placeholder="Поиск репозитория: nemotron, gemma, llama…" aria-label="Поиск репозитория">
+          <button type="button" class="btn" id="rsearch">Найти</button>
+        </div>
+        <div class="rfilters" id="rfilters" role="group" aria-label="Что показывать по памяти">
+          <label class="rchk"><input type="checkbox" data-fit="vram" checked> влезает в VRAM</label>
+          <label class="rchk"><input type="checkbox" data-fit="fit" checked> влезает (VRAM+RAM)</label>
+          <label class="rchk"><input type="checkbox" data-fit="mmap" checked> только mmap</label>
+          <label class="rchk"><input type="checkbox" data-fit="big"> не влезает</label>
+        </div>
+        <div class="rfilters" role="group" aria-label="Сортировка и страницы">
+          <label class="rsort">Сортировка
+            <select id="rsort">
+              <option value="trend">тренды (новые за 30 дней)</option>
+              <option value="downloads">популярность</option>
+              <option value="new">новизна</option>
+              <option value="size">размер кванта</option>
+            </select>
+          </label>
+          <button type="button" class="btn ghost rdir" id="rdir" title="направление сортировки">↓</button>
+          <label class="rsort">На странице
+            <select id="rpage">
+              <option value="10" selected>10</option>
+              <option value="100">100</option>
+            </select>
+          </label>
+          <span class="rpage-info" id="rpage-info"></span>
+          <button type="button" class="btn ghost" id="rprev" title="предыдущая страница">‹</button>
+          <button type="button" class="btn ghost" id="rnext" title="следующая страница">›</button>
+        </div>
+        <div class="pick-list" id="remote-repos"></div>
+
+      </div>
+      <div class="wiz-nav" style="margin-top:14px">
+        <button type="button" class="btn ghost" data-back="1">Назад</button>
+        <span class="grow"></span>
+        <button type="button" class="btn solid" id="next-model" data-next="3" disabled>Далее: режим</button>
+      </div>
+    </section>
+
+    <section class="card wiz" id="wiz-4" hidden>
+      <h3>Шаг 4 · Настройки и применение</h3>
+      <div id="rec-body"><p class="note">Считаем подбор под вашу машину и модель…</p></div>
+      <div class="wiz-nav" style="margin-top:14px;flex-wrap:wrap">
+        <button type="button" class="btn ghost" data-back="3">Назад</button>
+        <span class="grow"></span>
+        <button type="button" class="btn ghost" id="copy-rec">Копировать команду</button>
+        <button type="button" class="btn solid" id="apply-rec">Скачать и настроить</button>
+        <button type="button" class="btn danger" id="restart-rec" hidden>Перезапустить движок</button>
+      </div>
+    </section>
+  </div>
+</main>
+
+<footer class="tail">
+  <span class="grow" id="foot">Slate · мастер настройки</span>
+  <span class="tot dim">подбор — slate_settings.recommend() по ТТХ и заголовку GGUF</span>
+</footer>
+
+<dialog id="apply-dlg" class="price wide">
+  <form method="dialog" id="apply-form">
+    <div class="price-head"><h3>Сохранить настройки?</h3></div>
+    <pre class="diff" id="apply-diff"></pre>
+    <div class="price-foot"><span class="price-msg" id="apply-msg"></span><span class="grow"></span>
+      <button type="button" class="price-ghost" id="apply-no">Отмена</button>
+      <button type="submit" class="price-save" id="apply-yes">Скачать и настроить</button></div>
+  </form>
+</dialog>
+
+<dialog id="restart-dlg" class="price wide">
+  <form method="dialog" id="restart-form">
+    <div class="price-head"><h3>Перезапустить llama-server?</h3>
+    <p>Движок будет остановлен и поднят с новыми флагами. На время загрузки запросы через Slate получат 502, активные генерации прервутся. Сам Slate не перезапускается.</p></div>
+    <div class="price-foot"><span class="price-msg" id="restart-msg"></span><span class="grow"></span>
+      <button type="button" class="price-ghost" id="restart-no">Отмена</button>
+      <button type="submit" class="price-save">Перезапустить движок</button></div>
+  </form>
+</dialog>
+
+</body>
+</html>
+

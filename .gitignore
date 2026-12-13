@@ -1,0 +1,46 @@
+# --- runtime / binaries (не коммитим) ---
+/bin/
+/models/
+/logs/
+/runtime/
+/tools/
+/api.key
+/python.path
+/start-engine.bat
+/llama-tray.vbs
+
+# --- пользовательские настройки и состояние Slate ---
+/monitor/slate.settings.json
+/monitor/model-settings.json
+/monitor/slate.state.json
+/monitor/models-preset.ini
+/monitor/router-engine.bat
+/monitor/*.bat
+/monitor/*.log
+/monitor/*.jsonl
+
+# --- сборка установщика ---
+/installer/dist/
+/installer/Output/
+/installer/*.zip
+/installer/build.log
+/installer/build_test.log
+/installer/*.exe
+/unins000.*
+**/*.bak
+**/*.2026*-refactor-bak
+**/*.2026121*
+/monitor/shots/
+/monitor/NEXT-PROMPT.md
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# payload: состояние и пользовательские настройки
+/installer/payload/monitor/*.state.json
+/installer/payload/monitor/*.settings.json
+/installer/payload/monitor/*.log
+

@@ -1,0 +1,147 @@
+﻿/* slate-palette.css - три палитры Slate в одном файле.
+
+   Все три живут рядом и выбираются атрибутом data-theme на <html> (aA в шапке
+   или клавиша P). Апстримовый app.css не правится вообще: цвета меняются только
+   здесь, через те же переменные.
+
+   calm    - терракота: спокойная основная палитра (по умолчанию)
+   ember   - яркий оранжевый: классика Basalt, максимальная насыщенность
+   ice     - лёд: холодная, но насыщенная - циан/небо
+   lime    - лайм: зелёная, салатовая - четвёртое настроение
+
+   Почему убрали старые steel и neon: steel был выцветшим (серо-голубым), а neon
+   повторял оранжевый calm - две оранжевые темы не нужны. Осталось: тёплая
+   (calm), яркая (ember), холодная (ice) и зелёная (lime) - четыре разных настроения.
+
+   Контрасты посчитаны по WCAG на --bg каждой темы:
+     calm   : --fg 12.9:1, --accent 5.5:1
+     ember  : --fg 16.0:1, --accent (#FF7A3D) 7.3:1
+     ice    : --fg 14.8:1, --accent (#38BDF8) 8.9:1
+     lime   : --fg 13.5:1, --accent (#A3E635) 10.1:1
+   t-cpu (слой RAM на карте) к --surface: calm 3.7:1, ember 3.2:1, ice 3.4:1, lime 3.3:1.
+*/
+
+/* ---------- calm: терракота (основная) ---------- */
+html[data-theme="calm"] {
+  --basalt-950: #14181C; --basalt-900: #1A2127; --basalt-800: #222A31;
+  --basalt-700: #2D3840; --basalt-500: #5C6873; --basalt-300: #97A1AA;
+
+  --ember: #C97C4E; --ember-hot: #DCA971; --ember-deep: #8C5836;
+  --olivine: #93A85C; --sulfur: #CBA44F; --garnet: #CB6478; --glass: #79A0C2;
+  --heat: linear-gradient(90deg, #2D3840 0%, #4A3D35 30%, #6B4A38 48%,
+          #8C5836 64%, #C97C4E 82%, #DCA971 100%);
+
+  --bg: var(--basalt-950); --surface: var(--basalt-900); --raised: var(--basalt-700);
+  --line: #293239; --line-soft: #1F262C;
+
+  --fg: #D6DCE2; --fg-2: #9FA9B2; --fg-3: #7A858F;
+
+  --accent: #C97C4E; --accent-line: rgba(201, 124, 78, .40);
+  --warn: var(--sulfur); --err: var(--garnet); --ok: var(--olivine);
+
+  --t-vram: #B6BEC5; --t-peer: var(--glass); --t-cpu: #6E7A87;
+}
+
+html[data-theme="calm"] .price-in:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px rgba(201, 124, 78, .14); }
+html[data-theme="calm"] .price-save:hover { filter: none; background: rgba(201, 124, 78, .10); }
+html[data-theme="calm"] .support-link:hover { border-color: var(--accent-line); background: rgba(201, 124, 78, .06); }
+html[data-theme="calm"] ::selection { background: rgba(201, 124, 78, .26); }
+
+/* ---------- ember: яркий оранжевый (классика Basalt) ---------- */
+html[data-theme="ember"] {
+  --basalt-950: #0E1114; --basalt-900: #151A1F; --basalt-800: #1D242B;
+  --basalt-700: #2A333C; --basalt-500: #56616C; --basalt-300: #9AA4AD;
+
+  --ember: #F2662B; --ember-hot: #FFB547; --ember-deep: #B8401A;
+  --olivine: #A3B84B; --sulfur: #E9C341; --garnet: #D93A5B; --glass: #6E9CC9;
+  --heat: linear-gradient(90deg, #2A333C 0%, #5A2A1E 30%, #B8401A 48%,
+          #F2662B 64%, #FFB547 82%, #FFE0B2 100%);
+
+  --bg: var(--basalt-950); --surface: var(--basalt-900); --raised: var(--basalt-700);
+  --line: #262E36; --line-soft: #1C2329;
+
+  --fg: #E9ECEE; --fg-2: #A7B0B8; --fg-3: #7E8993;
+
+  --accent: #FF7A3D; --accent-line: rgba(255, 122, 61, .50);
+  --warn: var(--sulfur); --err: var(--garnet); --ok: var(--olivine);
+
+  --t-vram: #C2CAD0; --t-peer: var(--glass); --t-cpu: #5E6A75;
+}
+
+html[data-theme="ember"] .price-in:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px rgba(255, 122, 61, .18); }
+html[data-theme="ember"] .price-save:hover { filter: none; background: rgba(255, 122, 61, .14); }
+html[data-theme="ember"] .support-link:hover { border-color: var(--accent-line); background: rgba(255, 122, 61, .08); }
+html[data-theme="ember"] ::selection { background: rgba(255, 122, 61, .30); }
+/* ---------- ice: лёд и небо ---------- */
+html[data-theme="ice"] {
+  --basalt-950: #0A1018; --basalt-900: #101A26; --basalt-800: #1A2635;
+  --basalt-700: #1B2836; --basalt-500: #3E5568; --basalt-300: #8FA6BA;
+
+  --ember: #38BDF8; --ember-hot: #7DD3FC; --ember-deep: #0369A1;
+  --olivine: #4ADE80; --sulfur: #FBBF24; --garnet: #FB7185; --glass: #60A5FA;
+  --heat: linear-gradient(90deg, #1B2836 0%, #0E4F6B 30%, #0E7490 48%,
+          #0891B2 64%, #22D3EE 82%, #A5F3FC 100%);
+
+  --bg: var(--basalt-950); --surface: var(--basalt-900); --raised: var(--basalt-700);
+  --line: #22303F; --line-soft: #18222E;
+
+  --fg: #E3EDF7; --fg-2: #A6B6C8; --fg-3: #7E8EA3;
+
+  --accent: #38BDF8; --accent-line: rgba(56, 189, 248, .42);
+  --warn: var(--sulfur); --err: var(--garnet); --ok: var(--olivine);
+
+  --t-vram: #C7D8E8; --t-peer: var(--glass); --t-cpu: #46586B;
+}
+
+html[data-theme="ice"] .price-in:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px rgba(56, 189, 248, .16); }
+html[data-theme="ice"] .price-save:hover { filter: none; background: rgba(56, 189, 248, .12); }
+html[data-theme="ice"] .support-link:hover { border-color: var(--accent-line); background: rgba(56, 189, 248, .07); }
+html[data-theme="ice"] ::selection { background: rgba(56, 189, 248, .28); }
+
+/* ---------- lime: лайм и зелень ---------- */
+html[data-theme="lime"] {
+  --basalt-950: #0A1210; --basalt-900: #101A17; --basalt-800: #1A2822;
+  --basalt-700: #1A2822; --basalt-500: #3E5A4C; --basalt-300: #8FAE9C;
+
+  --ember: #A3E635; --ember-hot: #D9F99D; --ember-deep: #4D7C0F;
+  --olivine: #4ADE80; --sulfur: #FBBF24; --garnet: #FB7185; --glass: #38BDF8;
+  --heat: linear-gradient(90deg, #1A2822 0%, #365314 30%, #4D7C0F 48%,
+          #65A30D 64%, #A3E635 82%, #ECFCCB 100%);
+
+  --bg: var(--basalt-950); --surface: var(--basalt-900); --raised: var(--basalt-700);
+  --line: #22332C; --line-soft: #17231E;
+
+  --fg: #E4F2EA; --fg-2: #A8C0B4; --fg-3: #7E958A;
+
+  --accent: #A3E635; --accent-line: rgba(163, 230, 53, .42);
+  --warn: var(--sulfur); --err: var(--garnet); --ok: var(--olivine);
+
+  --t-vram: #CFE4CE; --t-peer: var(--glass); --t-cpu: #4A5F55;
+}
+
+html[data-theme="lime"] .price-in:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px rgba(163, 230, 53, .16); }
+html[data-theme="lime"] .price-save:hover { filter: none; background: rgba(163, 230, 53, .12); }
+html[data-theme="lime"] .support-link:hover { border-color: var(--accent-line); background: rgba(163, 230, 53, .07); }
+html[data-theme="lime"] ::selection { background: rgba(163, 230, 53, .28); }
+/* ---------- общее для всех четырёх ---------- */
+html[data-theme="calm"] .unload:hover:not(:disabled), html[data-theme="ice"] .unload:hover:not(:disabled),
+html[data-theme="lime"] .unload:hover:not(:disabled),
+html[data-theme="calm"] .jump:hover, html[data-theme="ice"] .jump:hover,
+html[data-theme="lime"] .jump:hover { filter: none; }
+
+/* счётчики вкладок: app.css красит .tabs em.hot акцентом, а .warn — цветом
+   предупреждения. В этом билде app.js навешивает только warn, поэтому правило
+   ниже - на будущее апстрима */
+html[data-theme="calm"] .tabs em.hot, html[data-theme="ice"] .tabs em.hot,
+html[data-theme="lime"] .tabs em.hot { color: var(--fg-2); }
+
+/* крупная цифра в простое - приглушённая, а не белая */
+html[data-theme="calm"] .v.idle, html[data-theme="ice"] .v.idle,
+html[data-theme="lime"] .v.idle { color: var(--fg-2); }
+
+/* каретка «печатает» в транскриптах и обводка промахов на карте - полупрозрачные */
+html[data-theme="calm"] .mon-caret, html[data-theme="ice"] .mon-caret,
+html[data-theme="lime"] .mon-caret { opacity: .55; }
+html[data-theme="calm"] .map polygon.miss { stroke: rgba(201, 124, 78, .75); }
+html[data-theme="ice"] .map polygon.miss { stroke: rgba(56, 189, 248, .75); }
+html[data-theme="lime"] .map polygon.miss { stroke: rgba(217, 70, 239, .75); }

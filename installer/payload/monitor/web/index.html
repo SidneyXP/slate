@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Slate</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
+<link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/slate-ui.css">
+<link rel="stylesheet" href="web/slate-palette.css">
+<link rel="stylesheet" href="web/slate-dash.css">
+<script defer src="web/i18n.js"></script>
+<script defer src="web/logs.js"></script>
+<script defer src="web/app.js"></script>
+<script defer src="web/slate.js"></script>
+<script defer src="web/slate-dash.js"></script>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Slate</span></div>
+  <div class="crumb">
+    <span class="crumb-sep" aria-hidden="true">/</span>
+    <span class="model" id="model"></span>
+    <div class="ms" id="models" hidden></div>
+    <button type="button" class="unload" id="unload" hidden>Выгрузить</button>
+  </div>
+  <span class="grow"></span>
+  <button type="button" class="theme" id="theme" title="Палитра">aA</button>
+  <span class="sp">
+    <span class="lab"><span class="state" id="state" data-s="offline">Подключение…</span><span class="state" id="pct" data-s="loading" hidden></span></span>
+    <span class="pbar" id="pbar" hidden><i></i></span>
+  </span>
+  <span class="where" id="host"></span>
+  <span class="where" id="keyed" hidden>Ключ API</span>
+</header>
+
+<form class="auth" id="auth" hidden>
+  <label for="key">Ключ API</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Требуется этим сервером">
+  <button>Подключиться</button>
+</form>
+
+<main>
+  <!-- полоса состояния: датчики и кнопки движка/модели; живёт в slate-dash.js -->
+  <section class="dash" aria-label="Состояние и управление">
+    <div class="dash-top">
+      <span class="dash-dot" id="dash-dot" data-s="offline" aria-hidden="true"></span>
+      <span class="dash-state" id="dash-state">Подключение…</span>
+      <span class="dash-detail" id="dash-detail"></span>
+      <span class="grow"></span>
+    <div class="dash-right">
+      <div class="dash-actions" id="dash-actions" role="group" aria-label="Движок и модель">
+        <span class="dash-eng" id="dash-actions-engine"></span>
+        <span class="sep" aria-hidden="true"></span>
+        <span class="dash-loadcol">
+          <span id="dash-warm-slot"></span>
+          <div class="dash-model">
+            <label class="mmeta" for="dash-model-sel">Модель</label>
+            <select id="dash-model-sel" class="inp" aria-label="Загруженные модели">
+              <option value="">— нет загруженных моделей —</option>
+            </select>
+            <span class="mmeta" id="dash-model-note"></span>
+          </div>
+        </span>
+        <span id="dash-unload-slot"></span>
+      </div>
+    </div>
+    </div>
+    <div class="dash-cards" id="dash-cards"></div>
+  </section>
+
+  <!-- decode, prefill and where the experts are; with no model, the screen saver -->
+  <section class="hero" aria-label="Скорость и где живут эксперты">
+    <div class="col dec">
+      <div class="hd"><div class="k" id="dec-k">Генерация</div><div class="v big" id="dec-v">-</div><div class="sub" id="dec-sub"></div></div>
+      <div class="ch big" id="dec-chart"></div>
+    </div>
+    <div class="col pc">
+      <div class="hd"><div class="k" id="pre-k">Чтение промпта</div><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div></div>
+      <div class="ch big" id="pre-chart"></div>
+    </div>
+    <div class="none" id="none" hidden></div>
+    <div class="col exp">
+      <div class="k" id="exp-h">Эксперты</div>
+      <div class="leg" id="exp-leg"></div>
+      <div class="map" id="exp-map"></div>
+      <div class="key" id="exp-key"></div>
+    </div>
+  </section>
+
+  <!-- everything else: a panel of fixed height under the hero; tables and the log scroll inside it -->
+  <section class="panel" aria-label="Подробности">
+    <nav class="tabs" aria-label="Подробности">
+      <div id="tabs" role="tablist"></div>
+      <span class="grow"></span>
+      <button type="button" class="jump" id="jump" hidden>К последним</button>
+    </nav>
+    <div class="body">
+      <section class="pane" id="p-req" role="tabpanel" hidden></section>
+      <section class="pane" id="p-slots" role="tabpanel" hidden></section>
+      <section class="pane" id="p-hw" role="tabpanel" hidden></section>
+      <section class="pane logs" id="p-logs" role="tabpanel" hidden>
+        <div class="lstat" id="log-status">Подключение…</div>
+        <div class="ltools">
+          <input id="lq" type="search" aria-label="Фильтр строк журнала" placeholder="Фильтр: src:eng lvl:err area:common слово" autocomplete="off" spellcheck="false">
+          <div class="tog" id="lsrc" role="group" aria-label="Источник журнала">
+            <button type="button" data-f="all" aria-pressed="true">Все</button><span aria-hidden="true">·</span><button type="button" data-f="eng">Движок</button><span aria-hidden="true">·</span><button type="button" data-f="srv">Сервер</button>
+          </div>
+          <div class="tog" id="llvl" role="group" aria-label="Уровень журнала">
+            <button type="button" data-f="all" aria-pressed="true">Все</button><span aria-hidden="true">·</span><button type="button" data-f="warn">Предупреждения+</button><span aria-hidden="true">·</span><button type="button" data-f="err">Ошибки</button>
+          </div>
+          <span class="lcount" id="lcount"></span>
+        </div>
+        <div class="lareas" id="lareas" hidden></div>
+        <div id="log" role="log" aria-live="off" tabindex="0"></div>
+      </section>
+    </div>
+  </section>
+
+</main>
+
+<!-- always on screen: the newest log line (opens Logs) and the session totals -->
+<footer class="tail">
+  <button type="button" class="ticker" id="ticker" title="Открыть журналы (L)"><span id="ticker-t"></span></button>
+  <button type="button" class="tot" id="totals" title="Цены и итоги"></button>
+  <a class="tot" id="monitor" href="api-monitor" title="Каждый запрос с вводом, ответом и рассуждением">Запросы</a>
+  <button type="button" class="heart" id="support" title="О программе Slate" aria-label="О программе Slate"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 14s-5.5-3.4-5.5-7.4A3 3 0 0 1 8 4.6a3 3 0 0 1 5.5 2c0 4-5.5 7.4-5.5 7.4z" fill="currentColor"/></svg></button>
+</footer>
+
+</body>
+</html>

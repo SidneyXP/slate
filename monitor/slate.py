@@ -1,0 +1,3568 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Slate - панель статистики для llama.cpp на интерфейсе Basalt.
+
+Форк веб-интерфейса jesdga95/basalt (MIT): статика лежит в web/, а вместо движка
+Basalt к ней подключен llama-server.  Slate слушает 127.0.0.1:8090 и работает
+обратным прокси к llama-server на 127.0.0.1:8082, попутно собираяsnapshot для
+/api/state/stream:
+
+  * /metrics  llama-server  - счётчики токенов и секунд, очередь, MTP-драфт;
+  * /slots    llama-server  - состояние слотов, prefix cache;
+  * /props    llama-server  - модель, контекст, билд;
+  * сам прокси              - журнал запросов (id, endpoint, токены, скорость);
+  * NVML (nvidia-ml-py)     - загрузка GPU, мощность, температура, VRAM, частоты;
+  * psutil                  - CPU, RAM, диск;
+  * --log-file              - живой лог во вкладке Logs.
+
+llama.cpp не отдаёт телеметрию по отдельным экспертам, поэтому шестиугольная карта
+показывает размещение весов по байтам: заголовок GGUF (включая разделённые файлы) даёт
+размеры expert / dense / embedding-тензоров, NVML - сколько реально занято в VRAM.
+"""
+
+import glob
+import http.client
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import warnings
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import slate_catalog as catalog          # noqa: E402
+import slate_settings as engine_settings  # noqa: E402
+
+# ---------------------------------------------------------------- конфигурация
+
+CONF = {
+    "listen_host": "127.0.0.1",
+    "listen_port": 8090,
+    "upstream_host": "127.0.0.1",
+    "upstream_port": 8082,
+    "log_file": r"C:\llama\logs\server.log",
+    "web_dir": os.path.join(os.path.dirname(os.path.abspath(__file__)), "web"),
+    "state_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "slate.state.json"),
+    # llama-server запущен с --api-key-file: без этого ключа он отвечает 401.
+    # Slate подставляет его в свои запросы (/props, /slots, /metrics, /health) и в
+    # проксируемые, если клиент не прислал свой Authorization.
+    "api_key_file": r"C:\llama\api.key",
+    # страницы Models / Settings: каталог GGUF, загрузка и боевой .bat движка
+    "models_dir": r"C:\llama\models",
+    "start_bat": r"C:\llama\start-engine.bat",
+    "engine_exe": r"C:\llama\bin\llama-server.exe",
+    "settings_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "slate.settings.json"),
+    # общие настройки + per-модель профили (метаданные моделей; удаляются с моделью)
+    "model_settings_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "model-settings.json"),
+    # пустой роутер: preset из локальных моделей + сгенерированный router-bat
+    "models_preset_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "models-preset.ini"),
+    "router_bat": os.path.join(os.path.dirname(os.path.abspath(__file__)), "router-engine.bat"),
+}
+
+_API_KEY = {"value": None, "read": False, "mtime": None}
+
+
+def api_key():
+    """Ключ доступа к движку из файла (никогда не попадает в /api/state и логи).
+    Файл перечитывается при смене mtime: выпуск нового ключа в настройках Slate
+    подхватывает сразу, а llama-server применит его только после своего рестарта."""
+    try:
+        mtime = os.path.getmtime(CONF["api_key_file"])
+    except OSError:
+        mtime = None
+    if not _API_KEY["read"] or mtime != _API_KEY["mtime"]:
+        _API_KEY["read"], _API_KEY["mtime"] = True, mtime
+        try:
+            with open(CONF["api_key_file"], encoding="utf-8") as fh:
+                key = fh.read().strip().splitlines()[0].strip()
+            _API_KEY["value"] = key or None
+        except Exception:
+            _API_KEY["value"] = None
+    return _API_KEY["value"]
+
+
+def set_api_key(value):
+    """Записать ключ в api.key (атомарно через .tmp) и обновить кэш api_key()."""
+    path = CONF["api_key_file"]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(value + "\n")
+    os.replace(tmp, path)
+    _API_KEY["value"] = value or None
+    _API_KEY["read"] = True
+    try:
+        _API_KEY["mtime"] = os.path.getmtime(path)
+    except OSError:
+        _API_KEY["mtime"] = None
+
+
+def new_api_key():
+    return os.urandom(32).hex()
+
+
+HIST = 60                 # окно графиков, секунд (столько же ждёт app.js)
+REQ_KEEP = 200            # сколько запросов хранить в таблице Recent
+LOG_KEEP = 2000           # строк буфера журнала (столько же держит Basalt)
+METRICS_EVERY = 0.25      # опрос /metrics, c
+SLOTS_EVERY = 0.5         # опрос /slots, c
+HW_EVERY = 1.0            # опрос NVML/psutil, c
+
+EXPERT_RE = re.compile(r"(ffn_\w+_exps|ffn_\w+_shexp|\bexperts?\b)", re.I)
+EMB_RE = re.compile(r"^(token_embd|output)\.weight$|(^|\.)ple(_|\.)|(per_layer_token_embd| embedding)", re.I)
+
+num = lambda v: v if isinstance(v, (int, float)) and v == v and abs(v) != float("inf") else None
+
+_warned = {}
+
+
+def warn_once(key, text, every=60.0):
+    """Печатать редкие повторные ошибки не чаще раза в every секунд (иначе лог забивается)."""
+    now = time.time()
+    if _warned.get(key, 0) + every > now:
+        return
+    _warned[key] = now
+    print(text, flush=True)
+
+
+# ------------------------------------------------------------------ GGUF
+
+class Weights:
+    """Разбор заголовка GGUF: сколько байт весов и что это за веса.
+
+    Берём только метаданные и список тензоров - первые мегабайты файла, сами веса
+    не читаем.  Размер тензора = разница выровненных смещений; у разделённого
+    GGUF (...-00001-of-00002.gguf) данные продолжают смещения в следующих частях.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.ok = False
+        self.error = ""
+        self.total = 0
+        self.expert = 0
+        self.emb = 0
+        self.dense = 0
+        self.attn_layers = 0
+        self.moe_layers = 0
+        self.n_layer = 0
+        self.align = 32
+        self.ftype = ""
+        self.name = ""
+        self.arch = ""
+        self.has_mtp = False
+        self.reasoning_template = False
+        self.chat_template = ""
+        self.expert_count = 0
+        self.n_kv_heads = self.n_heads = 0
+        self.head_dim = self.v_dim = 0
+        self.experts_per_layer = 0
+        self.file_bytes = 0
+        self.data_start = 0
+        try:
+            self._read()
+        except Exception as exc:                      # файл мог уехать/не читаться
+            self.error = "%s: %s" % (exc.__class__.__name__, exc)
+
+    def _parts(self):
+        """Разделённый GGUF (...-00001-of-00002.gguf): метаданные в первой части, данные - по частям."""
+        m = re.search(r"-(\d+)-of-(\d+)\.gguf$", self.path, re.I)
+        if not m:
+            return [self.path]
+        total_n = int(m.group(2))
+        out = []
+        for i in range(1, total_n + 1):
+            p = self.path[:m.start()] + "-%05d-of-%05d.gguf" % (i, total_n)
+            if os.path.exists(p):
+                out.append(p)
+        return out or [self.path]
+
+    def _read(self):
+        types = {0: ("B", 1), 1: ("b", 1), 2: ("H", 2), 3: ("h", 2), 4: ("I", 4), 5: ("i", 4),
+                 6: ("f", 4), 7: ("?", 1), 10: ("Q", 8), 11: ("q", 8), 12: ("d", 8)}
+        with open(self.path, "rb") as fh:
+            if fh.read(4) != b"GGUF":
+                return
+            version, n_tensors, n_kv = struct.unpack("<IQQ", fh.read(4 + 8 + 8))
+            self.version = version
+            n_tensors, n_kv = int(n_tensors), int(n_kv)
+            if n_tensors < 0 or n_tensors > 5_000_000 or n_kv > 200_000:
+                return
+            kv = {}
+            for _ in range(n_kv):
+                k = self._str(fh)
+                t = struct.unpack("<I", fh.read(4))[0]
+                kv[k] = self._val(fh, t, types)
+            offs, names = [], []
+            for _ in range(n_tensors):
+                names.append(self._str(fh))
+                nd = struct.unpack("<I", fh.read(4))[0]
+                fh.read(8 * nd)
+                fh.read(4)                            # dtype
+                offs.append(struct.unpack("<Q", fh.read(8))[0])
+            hdr_end = fh.tell()
+        self.align = int(kv.get("general.alignment", 32) or 32)
+        self.ftype = str(kv.get("general.file_type", ""))
+        self.name = str(kv.get("general.name", "") or "")
+        # Возможности модели - по содержимому GGUF, без привязки к семействам:
+        # MTP-тензоры (*.nextn.*) и reasoning-маркеры в chat-шаблоне из метаданных.
+        self.has_mtp = any("nextn" in n.lower() for n in names)
+        self.chat_template = str(kv.get("tokenizer.chat_template") or "")
+        _tt = self.chat_template.lower()
+        self.reasoning_template = ("<think" in _tt or "</think" in _tt
+                                     or "reasoning_content" in _tt)
+        archs = {k.split(".", 1)[0] for k in kv if "." in k and not k.startswith("general.")
+                 and not k.startswith("tokenizer.") and not k.startswith("local.")}
+        self.arch = sorted(archs)[0] if archs else ""
+        for k, v in kv.items():
+            if k.endswith(".block_count"):
+                self.n_layer = int(v or 0)
+            elif k.endswith(".expert_count"):
+                self.expert_count = int(v or 0)
+        if not offs:
+            return
+        parts = self._parts()
+        self.data_start = (hdr_end + self.align - 1) // self.align * self.align
+        total_data = os.path.getsize(parts[0]) - self.data_start
+        for p in parts[1:]:
+            total_data += os.path.getsize(p)
+        offs_sorted = sorted(offs)
+        sizes = [offs_sorted[i + 1] - offs_sorted[i] for i in range(len(offs_sorted) - 1)]
+        sizes.append(max(0, total_data - offs_sorted[-1]))
+        pairs = sorted(zip(offs, names, sizes), key=lambda x: x[0])
+        self.total = sum(sizes)
+        self.file_bytes = total_data
+        layers, attn = set(), set()
+        self.groups = {}
+        for off, name, size in pairs:
+            key = re.sub(r"^blk\.\d+\.", "blk.N.", name)
+            g = self.groups.setdefault(key, [0, 0])
+            g[0] += 1
+            g[1] += size
+            m = re.search(r"blk\.(\d+)\.", name)
+            if EXPERT_RE.search(name):
+                self.expert += size
+                if m:
+                    layers.add(int(m.group(1)))
+            elif EMB_RE.search(name):
+                self.emb += size                       # эмбеддинги: llama.cpp держит их в RAM
+            else:
+                self.dense += size
+                if m and re.search(r"attn_(q|k|v)", name):
+                    attn.add(int(m.group(1)))
+        self.moe_layers = len(layers)
+        self.attn_layers = len(attn) or self.n_layer
+        if not self.n_layer:
+            self.n_layer = (max(layers) + 1) if layers else 0
+        for k, v in kv.items():
+            if k.endswith(".attention.head_count_kv"):
+                self.n_kv_heads = int(v[0] if isinstance(v, list) else v)
+            elif k.endswith(".attention.head_count"):
+                self.n_heads = int(v[0] if isinstance(v, list) else v)
+            elif k.endswith(".attention.key_length"):
+                self.head_dim = int(v)
+            elif k.endswith(".attention.value_length"):
+                self.v_dim = int(v)
+        self.ok = self.total > 0
+
+    def kv_bytes(self, n_ctx):
+        """KV-кэш: attention-слои x n_ctx x головы x (K+V) x ~1.06 байта (q8_0)."""
+        n = self.attn_layers or self.n_layer
+        if not (n and n_ctx):
+            return 0.0
+        heads = self.n_kv_heads or self.n_heads or 1
+        dk = self.head_dim or 128
+        dv = self.v_dim or dk
+        return float(n * n_ctx * (dk + dv) * heads * 1.06)
+
+    def measured_split(self, vram_used, kv_est, overhead=0.30 * 1024 ** 3):
+        """Куда реально легли веса: llama.cpp набивает VRAM по тензорам, эмбеддинги держит в RAM.
+
+        Считаем от измеренного NVML: в VRAM помещается vram_used минус KV минус служебное,
+        из этого сначала плотные веса, затем столько экспертов, сколько влезло.
+        """
+        if not self.ok:
+            return None
+        if not vram_used or vram_used < 1.0e9:
+            return None                                # модель сейчас выгружена - показывать нечего
+        avail = max(0.0, (vram_used or 0) - (kv_est or 0) - overhead)
+        vram_w = min(self.total - self.emb, avail)
+        exp_vram = max(0.0, vram_w - self.dense)
+        exp_vram = min(exp_vram, self.expert)
+        ram_w = max(0.0, self.total - vram_w - exp_vram * 0)
+        return {"vram": vram_w + 0.0, "ram": self.total - vram_w, "expert_vram": exp_vram,
+                "expert_ram": max(0.0, self.expert - exp_vram), "emb": self.emb, "dense": self.dense,
+                "kv": kv_est, "total": self.total, "measured": bool(vram_used)}
+
+    @staticmethod
+    def _str(fh):
+        n = struct.unpack("<Q", fh.read(8))[0]
+        return fh.read(n).decode("utf-8", "replace")
+
+    def _val(self, fh, t, types):
+        if t == 8:                                    # string
+            return self._str(fh)
+        if t == 9:                                    # array
+            el = struct.unpack("<I", fh.read(4))[0]
+            n = struct.unpack("<Q", fh.read(8))[0]
+            return [self._val(fh, el, types) for _ in range(n)]
+        if t in types:
+            fmt, size = types[t]
+            return struct.unpack("<" + fmt, fh.read(size))[0]
+        raise ValueError("GGUF type %s" % t)
+
+
+# --------------------------------------------------------------- upstream + metrics
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+LOG_RE = re.compile(r"^\s*([\d:.]+)\s+([IWED])\s+(\w+)\s*[:\s](.*)$")
+LVL = {"I": "info", "W": "warn", "E": "err", "D": "debug"}
+SRC = {"srv": "srv", "cmn": "eng", "grpc": "eng"}
+AREA_RE = re.compile(r"^([A-Za-z_][\w.-]{0,30}):\s")   # the module a llama line names: "common_param: ..."
+
+
+def fetch(host, port, path, timeout=2.0):
+    """Короткий запрос к llama-server: (status, bytes). None - если сервер не отвечает."""
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        headers = {"Accept": "*/*", "Connection": "close"}
+        key = api_key()
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return resp.status, body
+    except Exception:
+        return None
+
+
+def parse_prom(text):
+    """Prometheus-текст -> {имя: сумма} и {имя: [(labels, value)]}. Метка сохраняется
+    только у второго вида - по ней считаем acccept по позиции драфта."""
+    sums, series = {}, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([A-Za-z_:][\w:]*)(?:\{(.*?)\})?\s+([-\d.eE+naNfF]+)$", line)
+        if not m:
+            continue
+        name, labels, val = m.group(1), m.group(2) or "", float(m.group(3))
+        sums[name] = sums.get(name, 0.0) + val
+        series.setdefault(name, []).append((labels, val))
+    return sums, series
+
+
+def pick(sums, *cands):
+    """Первый существующий счётчик из кандидатов (имена в llama.cpp меняются между билдами)."""
+    for c in cands:
+        if c in sums:
+            return sums[c]
+    for c in cands:                                  # мягкий поиск по подстроке
+        for name in sums:
+            if c.strip(":").replace("_total", "") in name:
+                return sums[name]
+    return None
+
+
+class Metrics:
+    """Опрос /metrics и /slots; по разнице счётчиков - живые скорости decode/prefill."""
+
+    PROMPT_TOK = ("llamacpp:prompt_tokens_total",)               # новые прочитанные токены (без кэша)
+    PRED_TOK = ("llamacpp:tokens_predicted_total", "llamacpp:predicted_tokens_total")
+    PROMPT_SEC = ("llamacpp:prompt_seconds_total",)
+    PRED_SEC = ("llamacpp:tokens_predicted_seconds_total", "llamacpp:predicted_seconds_total")
+    DRAFT = ("llamacpp:spec_decode_num_draft_tokens_total",)
+    ACC = ("llamacpp:spec_decode_num_accepted_tokens_total",)
+    STEPS = ("llamacpp:spec_decode_num_drafts_total",)
+    CACHE = ("llamacpp:prompt_tokens_cached_total",)
+    QUEUE = ("llamacpp:requests_deferred",)
+    PROCESSING = ("llamacpp:requests_processing",)
+    NMAX = ("llamacpp:n_tokens_max",)
+    KV = ("llamacpp:kv_cache_usage", "llamacpp:kv_cache_cells")
+
+    def __init__(self, conf):
+        self.conf = conf
+        self.lock = threading.Lock()
+        self.sums = {}
+        self.series = {}
+        self.slots = []
+        self.props = {}
+        self.samples = deque(maxlen=8)               # (t, prompt_tok, pred_tok, prompt_sec, pred_sec)
+        self.dec_tps = None
+        self.pref_tps = None
+        self.d_dec = self.d_pref = 0.0
+        self.active = False
+        self.queue = 0
+        self.kv = None
+        self.drafts = 0.0
+        self.accepted = 0.0
+        self.steps = 0.0
+        self.processing = 0
+        self.nmax = 0.0
+        self.cache_hit = 0.0
+        self.last_err = None
+        self._child_port = None
+        self._child_t = 0.0
+
+    def poll(self):
+        got = False
+        m = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/metrics", 1.5)
+        if m and m[0] == 200:
+            s, ser = parse_prom(m[1].decode("utf-8", "replace"))
+            with self.lock:
+                self.sums, self.series = s, ser
+            got = True
+        sl = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/slots", 1.5)
+        if sl and sl[0] == 200:
+            try:
+                with self.lock:
+                    self.slots = json.loads(sl[1].decode("utf-8", "replace"))
+            except Exception:
+                pass
+        else:
+            # router-режим: /slots на роутере требует имя модели (400) -
+            # берём слоты/метрики напрямую у child-процесса загруженной модели
+            now0 = time.time()
+            if not self._child_port or now0 - self._child_t > 5:
+                self._child_port = router_child_port()
+                self._child_t = now0
+            if self._child_port:
+                csl = fetch(self.conf["upstream_host"], str(self._child_port), "/slots", 1.5)
+                if csl and csl[0] == 200:
+                    try:
+                        with self.lock:
+                            self.slots = json.loads(csl[1].decode("utf-8", "replace"))
+                    except Exception:
+                        pass
+                cm = fetch(self.conf["upstream_host"], str(self._child_port), "/metrics", 1.5)
+                if cm and cm[0] == 200:
+                    s, ser = parse_prom(cm[1].decode("utf-8", "replace"))
+                    with self.lock:
+                        self.sums, self.series = s, ser
+                    got = True
+        if not got:
+            self.last_err = (sl[1][:120].decode("utf-8", "replace") if sl and sl[0] != 200 else "unreachable")
+
+    def thread(self):
+        while True:
+            self.poll()
+            self._rates()
+            time.sleep(METRICS_EVERY)
+
+    def _rates(self):
+        with self.lock:
+            s = self.sums
+            pt, dt = pick(s, *self.PROMPT_TOK), pick(s, *self.PRED_TOK)
+            ps, ds = pick(s, *self.PROMPT_SEC), pick(s, *self.PRED_SEC)
+            self.queue = int(pick(s, *self.QUEUE) or 0)
+            self.processing = int(pick(s, *self.PROCESSING) or 0)
+            self.nmax = pick(s, *self.NMAX) or 0.0
+            self.kv = pick(s, *self.KV)
+            self.drafts = pick(s, *self.DRAFT) or 0.0
+            self.accepted = pick(s, *self.ACC) or 0.0
+            self.steps = pick(s, *self.STEPS) or 0.0
+            self.cache_hit = pick(s, *self.CACHE) or 0.0
+        if pt is None or dt is None:
+            return
+        now = time.time()
+        self.samples.append((now, pt, dt, ps or 0.0, ds or 0.0))
+        base = None
+        for row in self.samples:                    # окно ~1 с, но не меньше пары миллисекунд
+            if now - row[0] >= 0.9:
+                base = row
+        if base is None and len(self.samples) > 1:
+            base = self.samples[0]
+        if base is None:
+            return
+        dt_wall = max(1e-3, now - base[0])
+        d_pt, d_dt = pt - base[1], dt - base[2]
+        d_ps, d_ds = (ps or 0.0) - base[3], (ds or 0.0) - base[4]
+        self.dec_tps = d_dt / d_ds if d_ds > 0.05 else d_dt / dt_wall
+        self.pref_tps = d_pt / d_ps if d_ps > 0.05 else d_pt / dt_wall
+        self.d_dec, self.d_pref = d_dt, d_pt
+        self.active = (d_dt > 0) or (d_pt > 0)
+
+
+# ------------------------------------------------------------------- hardware
+
+THROTTLE = {1: "простой", 2: "лимит часов приложения", 4: "лимит мощности (программный)", 8: "аппаратное замедление", 16: "синхронизация с GPU",
+            32: "тепловой троттлинг (программный)", 64: "тепловой троттлинг (аппаратный)", 128: "power brake (питание)", 256: "лимит часов дисплея", 512: "лимит платы", 1024: "политика надёжности"}
+
+
+class Hardware:
+    """NVML + psutil: то же, что telemetry.py у Basalt, только без второй видеокарты."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.gpus = []
+        self.hist = []
+        self.static = {"gpus": [], "cpu_name": "", "driver": "", "cuda": ""}
+        self.ram_used = self.ram_total = 0
+        self.cpu = 0.0
+        self.disk_read_mb = 0.0
+        self.disk_hist = []
+        self.ram_parts = None
+        self.weights = None                          # объект Weights для разнесения по tier'ам
+        self.proc_rss = 0
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)   # pynvml vs nvidia-ml-py
+                import pynvml as nv
+                nv.nvmlInit()
+            self.nv = nv
+            self.nv_ok = True
+        except Exception:
+            self.nv, self.nv_ok = None, False
+        try:
+            import psutil
+            self.ps = psutil
+        except Exception:
+            self.ps = None
+        self.prev_io = None
+        self.prev_t = time.time()
+        self.split = None
+        self.kv_bytes = 0.0
+        self._init_gpus()
+
+    def _init_gpus(self):
+        if not self.nv_ok:
+            return
+        nv = self.nv
+        try:
+            n = nv.nvmlDeviceGetCount()
+        except Exception:
+            self.nv_ok = False
+            return
+        self.static["driver"] = str(nv.nvmlSystemGetDriverVersion())
+        try:
+            cv = nv.nvmlSystemGetCudaDriverVersion_v2()
+            self.static["cuda"] = "%d.%d" % (cv // 1000, cv % 1000)
+        except Exception:
+            pass
+        cpu_name = ""
+        for i in range(n):
+            h = nv.nvmlDeviceGetHandleByIndex(i)
+            self.static["gpus"].append({"index": i, "name": str(nv.nvmlDeviceGetName(h))})
+            self.hist.append({"index": i, "util": [None] * HIST, "power": [None] * HIST, "temp": [None] * HIST,
+                              "mem_used": [None] * HIST, "pcie_rx_mb": [None] * HIST, "pcie_tx_mb": [None] * HIST})
+        if self.ps:
+            cpu_name = self._cpu_name()
+        self.static["cpu_name"] = cpu_name
+
+    @staticmethod
+    def _cpu_name():
+        try:
+            out = subprocess.run(["reg", "query", r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                                  "/v", "ProcessorNameString"], capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"ProcessorNameString\s+REG_SZ\s+(.+)", out)
+            if m:
+                return m.group(1).strip()
+        except Exception:
+            pass
+        return ""
+
+    def _push(self, row, key, val):
+        row[key] = (row[key] + [val])[-HIST:]
+
+    def sample(self):
+        now = time.time()
+        gpus = []
+        with self.lock:
+            if self.nv_ok:
+                nv = self.nv
+                for i, meta in enumerate(self.static["gpus"]):
+                    h = nv.nvmlDeviceGetHandleByIndex(i)
+                    g = {"index": i}
+                    try:
+                        g["util"] = float(nv.nvmlDeviceGetUtilizationRates(h).gpu)
+                    except Exception:
+                        pass
+                    try:
+                        g["temp"] = float(nv.nvmlDeviceGetTemperature(h, nv.NVML_TEMPERATURE_GPU))
+                    except Exception:
+                        pass
+                    try:
+                        g["power"] = nv.nvmlDeviceGetPowerUsage(h) / 1000.0
+                        g["power_limit"] = nv.nvmlDeviceGetEnforcedPowerLimit(h) / 1000.0
+                    except Exception:
+                        pass
+                    try:
+                        mi = nv.nvmlDeviceGetMemoryInfo(h)
+                        g["mem_used"], g["mem_total"] = float(mi.used), float(mi.total)
+                    except Exception:
+                        pass
+                    for key, const in (("sm_clock", "NVML_CLOCK_SM"), ("mem_clock", "NVML_CLOCK_MEM")):
+                        try:
+                            g[key] = float(nv.nvmlDeviceGetClockInfo(h, getattr(nv, const)))
+                        except Exception:
+                            pass
+                    try:
+                        bits = nv.nvmlDeviceGetCurrentClocksThrottleReasons(h)
+                        _parts = [v for b, v in THROTTLE.items() if bits & b]
+                        _rest = bits & ~sum(THROTTLE)
+                        if _rest:
+                            _parts.append("0x%x" % _rest)
+                        g["throttle"] = " + ".join(_parts)
+                    except Exception:
+                        pass
+                    try:
+                        g["pcie_gen"] = nv.nvmlDeviceGetCurrPcieLinkGeneration(h)
+                        g["pcie_width"] = nv.nvmlDeviceGetCurrPcieLinkWidth(h)
+                    except Exception:
+                        pass
+                    for key, which in (("pcie_rx_mb", "NVML_PCIE_UTIL_RX_BYTES"), ("pcie_tx_mb", "NVML_PCIE_UTIL_TX_BYTES")):
+                        try:
+                            g[key] = nv.nvmlDeviceGetPcieThroughput(h, getattr(nv, which)) / 1024.0
+                        except Exception:
+                            g[key] = None
+                    g["vram_parts"] = self._vram_parts(g)
+                    row = self.hist[i]
+                    for key in ("util", "power", "temp", "mem_used", "pcie_rx_mb", "pcie_tx_mb"):
+                        self._push(row, key, g.get(key))
+                    gpus.append(g)
+            self.gpus = gpus
+            if self.weights and self.weights.ok and gpus:
+                used = sum(g.get("mem_used") or 0 for g in gpus)
+                self.split = self.weights.measured_split(used, self.kv_bytes)
+            if self.ps:
+                self.cpu = self.ps.cpu_percent()
+                vm = self.ps.virtual_memory()
+                self.ram_total, self.ram_used = float(vm.total), float(vm.total - vm.available)
+                io = self.ps.disk_io_counters()
+                if io is not None:
+                    if self.prev_io is not None:
+                        d = (io.read_bytes - self.prev_io.read_bytes) / max(0.2, now - self.prev_t) / 1024 ** 2
+                        self.disk_read_mb = max(0.0, d)
+                    self.prev_io, self.prev_t = io, now
+                    self.disk_hist = (self.disk_hist + [self.disk_read_mb])[-HIST:]
+                self.proc_rss = self._server_rss()
+                self.ram_parts = self._ram_parts()
+
+    def _server_rss(self):
+        if not self.ps:
+            return 0
+        for p in self.ps.process_iter(["name"]):
+            try:
+                if (p.info["name"] or "").lower().startswith("llama-server"):
+                    return p.memory_info().rss
+            except Exception:
+                pass
+        return 0
+
+    def _vram_parts(self, g):
+        """Experts / KV / Other в VRAM: эксперты - из GGUF, KV - по n_ctx и форме модели."""
+        w, sp = self.weights, self.split
+        if not w or not w.ok or not sp or not g.get("mem_used"):
+            return None
+        used = g["mem_used"]
+        experts = min(sp["expert_vram"], used)
+        kv = min(self.kv_bytes, max(0.0, used - experts))
+        return {"experts": experts, "kv": kv, "other": max(0.0, used - experts - kv)}
+
+    def _ram_parts(self):
+        w = self.weights
+        if not w or not w.ok:
+            return None
+        sp = self.split
+        exp = sp["expert_ram"] if sp else 0
+        return {"experts": exp, "other": max(0.0, self.ram_used - exp), "page_cache": self.proc_rss}
+
+    def set_weights(self, weights, n_ctx=0):
+        self.weights = weights
+        self.kv_bytes = weights.kv_bytes(n_ctx) if weights.ok else 0.0
+        self.split = None
+
+    def thread(self):
+        while True:
+            try:
+                self.sample()
+            except Exception as exc:
+                warn_once("hw", "hardware: %s: %s" % (exc.__class__.__name__, exc))
+            time.sleep(HW_EVERY)
+
+
+# ----------------------------------------------------------------------- logs
+
+class Logs:
+    """Хвост --log-file от llama-server + SSE-раздача с курсором, как /api/logs у Basalt."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.buf = deque(maxlen=LOG_KEEP)
+        self.next_id = 1
+        self.instance = "%016x" % (int(time.time() * 1000) & 0xFFFFFFFFFFFFFFFF)
+        self.offset = 0
+        self.partial = ""
+        self.reset = True
+        self.dropped = False
+
+    def _emit(self, raw):
+        raw = ANSI.sub("", raw).strip()
+        if not raw:
+            return
+        m = LOG_RE.match(raw)
+        if m:
+            lvl, src, msg = LVL.get(m.group(2), "info"), SRC.get(m.group(3), m.group(3)), m.group(4)
+            ts_rel = m.group(1)
+        else:
+            lvl, src, msg, ts_rel = "info", "srv", raw, ""
+        am = AREA_RE.match(msg.lstrip())
+        area = am.group(1) if am else ""
+        with self.lock:
+            if len(self.buf) == LOG_KEEP:
+                self.dropped = True
+            self.buf.append({"id": self.next_id, "t": time.time(), "ts_rel": ts_rel,
+                             "src": src, "lvl": lvl, "msg": msg, "area": area})
+            self.next_id += 1
+
+    def tail(self, first=False):
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            return
+        with self.lock:
+            if size < self.offset:                       # ротация или перезапуск сервера
+                self.offset, self.partial, self.reset = 0, "", True
+            start = self.offset
+            if first and size > 400_000:
+                start = size - 400_000
+            if size == start:
+                return
+            self.offset = start
+        with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(self.offset)
+            data = fh.read(size - self.offset)
+        cut = data.rfind("\n")
+        if cut < 0:
+            self.partial += data
+            self.offset = size
+            return
+        self.partial += data[:cut]
+        lines = self.partial.split("\n")
+        self.partial = data[cut + 1:]
+        self.offset = size - len(self.partial.encode("utf-8", "replace"))
+        for line in lines:
+            self._emit(line)
+
+    def since(self, after):
+        with self.lock:
+            lines = [x for x in self.buf if x["id"] > (after or 0)]
+            reset, self.reset = self.reset, False
+            dropped, self.dropped = self.dropped, False
+            return {"instance_id": self.instance, "lines": lines, "next": self.next_id - 1,
+                    "reset": reset, "dropped": dropped}
+
+    def thread(self):
+        self.tail(first=True)
+        while True:
+            try:
+                self.tail()
+            except Exception as exc:
+                warn_once("logs", "logs: %s: %s (файл %s)" % (exc.__class__.__name__, exc, self.path))
+            time.sleep(0.2)
+
+
+# ------------------------------------------------------------------ requests
+
+class Requests:
+    """Журнал запросов через прокси: id, endpoint, токены, скорость, длительность, причина конца."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.log = []
+        self.running = {}
+        self.seq = 0
+        self.started = time.time()
+        self.t = {"requests": 0, "prompt": 0.0, "reused": 0.0, "written": 0.0, "prompt_ms": 0.0, "decode_ms": 0.0}
+        self.best_dec = None
+        self.best_pre = None
+        self.cost = {}
+
+    def begin(self, path, api, slot, prompt_est):
+        with self.lock:
+            self.seq += 1
+            rid = "r_%04d" % self.seq
+            self.running[rid] = {"id": rid, "path": path, "api": api, "slot": slot, "t0": time.time(),
+                                 "prompt": prompt_est, "first": None, "last": None, "chunks": 0}
+            return rid
+
+    def touch(self, rid, tokens=1):
+        with self.lock:
+            info = self.running.get(rid)
+            if not info:
+                return
+            now = time.time()
+            info["last"] = now
+            info["chunks"] += tokens
+            if info["first"] is None:
+                info["first"] = now
+
+    def finish(self, rid, usage=None, timings=None, finish=None, error=None):
+        """usage/timings - из тела ответа llama-server; для stream их может не быть -
+        тогда токены считаем по чанкам, а время по стенклоку прокси."""
+        with self.lock:
+            info = self.running.pop(rid, None)
+            if not info:
+                return None
+            now = time.time()
+            usage, timings = usage or {}, timings or {}
+            prompt = usage.get("prompt_tokens") or info["prompt"] or timings.get("prompt_n") or 0
+            reused = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+            written = usage.get("completion_tokens") or info["chunks"] or timings.get("predicted_n") or 0
+            ttft = timings.get("ttft_ms") or ((info["first"] - info["t0"]) * 1000 if info["first"] else None)
+            dec_ms = timings.get("predicted_ms") or \
+                ((info["last"] - (info["first"] or info["t0"])) * 1000 if info["last"] else 0)
+            pr_ms = timings.get("prompt_ms")
+            rate = timings.get("predicted_per_second")
+            if not rate and dec_ms and written:
+                rate = written / (dec_ms / 1000.0)
+            pre_rate = timings.get("prompt_per_second")
+            if not pre_rate and pr_ms and prompt - reused > 0:
+                pre_rate = (prompt - reused) / (pr_ms / 1000.0)
+            row = {"id": rid, "time": info["t0"], "slot": info["slot"], "path": info["path"], "api": info["api"],
+                   "prompt_tokens": prompt, "reused": reused, "prompt_ms": pr_ms, "output_tokens": written,
+                   "decode_tok_s": rate, "prefill_tok_s": pre_rate, "duration_s": now - info["t0"],
+                   "ttft_s": ttft / 1000.0 if ttft else None, "finish": finish or ("error" if error else "stop"),
+                   "draft_len": None, "drafts_accepted": timings.get("draft_n_accepted"),
+                   "drafts_offered": timings.get("draft_n")}
+            self.log.insert(0, row)
+            del self.log[REQ_KEEP:]
+            self.t["requests"] += 1
+            self.t["prompt"] += prompt
+            self.t["reused"] += min(reused, prompt)
+            self.t["written"] += written
+            self.t["prompt_ms"] += pr_ms or 0
+            self.t["decode_ms"] += dec_ms or 0
+            if rate and (not self.best_dec or rate > self.best_dec["tok_s"]):
+                self.best_dec = {"tok_s": rate, "id": rid, "output_tokens": written, "time": info["t0"]}
+            if pre_rate and (not self.best_pre or pre_rate > self.best_pre["tok_s"]):
+                self.best_pre = {"tok_s": pre_rate, "id": rid, "read_tokens": prompt - reused, "time": info["t0"]}
+            return row
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.log[:60]), dict(self.t), dict(self.best_dec or {}), dict(self.best_pre or {}), \
+                len(self.running), dict(self.cost), self.started, [dict(v) for v in self.running.values()]
+
+
+    def live(self):
+        """Живые скорость и фаза по незакрытым запросам прокси.
+
+        Нужно потому, что llama.cpp обновляет llamacpp:* счётчики только по завершении
+        задачи, а героем вкладки должен быть текущий tok/s. Токены считаем по SSE-чанкам,
+        prompt - оценка по длине тела (4 символа на токен), поэтому prefill во время
+        чтения приблизительный.
+        """
+        with self.lock:
+            infos = [dict(v) for v in self.running.values()]
+        now = time.time()
+        # протухшие записи: поток прокси мог зависнуть на мёртвом клиенте/апстриме,
+        # а запись осталась - без токенов и без активности дольше 10 мин она не живая:
+        # иначе состояние навсегда "reading/generating" и кнопки управления мертвы
+        infos = [i for i in infos if now - max(i["t0"], i["last"] or 0) <= 600]
+        if not infos:
+            return None
+        dec = pre = None
+        gen = 0
+        state = "reading"
+        for i in infos:
+            toks, t0, first = i["chunks"], i["t0"], i["first"]
+            gen += toks
+            if first:
+                state = "generating"
+                d = toks / max(0.15, now - first)
+                dec = d if dec is None else max(dec, d)
+                p = (i["prompt"] or 0) / max(0.05, first - t0)
+                pre = p if pre is None else max(pre, p)
+        return {"dec": dec, "pre": pre, "state": state, "generated": gen,
+                "elapsed": now - min(i["t0"] for i in infos)}
+
+
+# ------------------------------------------------------------------- monitor
+
+
+class Transcripts:
+    """Записи для страницы /api-monitor: что модель получила, что подумала и что ответила.
+
+    Формат совпадает с /api/monitor у Basalt (monitor.js читает те же поля). Тексты
+    обрезаются на CAP символов на поле, хранится последних KEEP записей.
+    """
+
+    KEEP = 30
+    CAP = 40_000
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rec = {}
+        self.order = deque(maxlen=self.KEEP)
+
+    # ------------------------------------------------------------- запись
+    def begin(self, rid, path, api, body, model, stream, fmt):
+        if not model:
+            model = (APP.get("state").display_name() if APP.get("state") else "") or "llama.cpp"
+        raw = ""
+        tools = []
+        try:
+            obj = json.loads(body.decode("utf-8", "replace"))
+            raw = json.dumps(obj, ensure_ascii=False)
+            for t in obj.get("tools") or []:
+                fn = t.get("function") or t
+                params = []
+                props = ((fn.get("parameters") or {}).get("properties")) or {}
+                need = set((fn.get("parameters") or {}).get("required") or [])
+                for name, spec in props.items():
+                    params.append({"name": name, "type": (spec or {}).get("type", ""),
+                                   "required": name in need, "description": (spec or {}).get("description", "")})
+                tools.append({"name": fn.get("name", ""), "description": fn.get("description", ""), "params": params})
+        except Exception:
+            raw = (body or b"")[:self.CAP].decode("utf-8", "replace")
+        rec = {"id": rid, "path": path, "api": api, "model": model, "state": "queued", "started_at": time.time(),
+               "stream": bool(stream), "response_format": fmt, "tools": tools, "wallclock_s": None,
+               "input": raw[:self.CAP], "input_truncated": len(raw) > self.CAP,
+               "output": "", "reasoning": "", "calls": {}, "http_status": None, "usage": None, "timings": None,
+               "first_token_s": None, "response": None, "response_truncated": False, "error": None}
+        with self.lock:
+            self.rec[rid] = rec
+            self.order.append(rid)
+            while len(self.rec) > self.KEEP:
+                self.rec.pop(self.order.popleft(), None)
+        return rec
+
+    def note(self, rid, content=None, reasoning=None, calls=None, tokens=1):
+        with self.lock:
+            rec = self.rec.get(rid)
+            if not rec:
+                return
+            if rec["state"] == "queued":
+                rec["state"] = "generating"
+                if rec["first_token_s"] is None:
+                    rec["first_token_s"] = time.time() - rec["started_at"]
+            if content:
+                rec["output"] = (rec["output"] + content)[:self.CAP * 2]
+            if reasoning:
+                rec["reasoning"] = (rec["reasoning"] + reasoning)[:self.CAP * 2]
+            for c in calls or []:
+                i = c.get("index", 0)
+                tgt = rec["calls"].setdefault(i, {"id": "", "name": "", "arguments": ""})
+                if c.get("id"):
+                    tgt["id"] = c["id"]
+                fn = c.get("function") or {}
+                if fn.get("name"):
+                    tgt["name"] += fn["name"]
+                if fn.get("arguments"):
+                    tgt["arguments"] += fn["arguments"]
+
+    def status(self, rid, code):
+        with self.lock:
+            if rid in self.rec:
+                self.rec[rid]["http_status"] = code
+
+    def finish(self, rid, usage=None, timings=None, error=None, response=None, first=None, status=None):
+        with self.lock:
+            rec = self.rec.get(rid)
+            if not rec:
+                return
+            rec["usage"] = usage or rec["usage"]
+            rec["timings"] = timings or rec["timings"]
+            if status is not None:
+                rec["http_status"] = status
+            if first is not None and rec["first_token_s"] is None:
+                rec["first_token_s"] = first
+            if response is not None:
+                rec["response"] = response[:self.CAP]
+                rec["response_truncated"] = len(response) > self.CAP
+            if error:
+                rec["state"] = "error"
+                rec["error"] = error if isinstance(error, dict) else {"message": str(error)}
+            else:
+                rec["state"] = "completed"
+            rec["wallclock_s"] = time.time() - rec["started_at"]
+
+    # ------------------------------------------------------------- выдача
+    @staticmethod
+    def _row(rec, now):
+        return {k: rec.get(k) for k in ("id", "path", "api", "model", "state", "started_at", "first_token_s",
+                                         "http_status", "stream", "usage", "timings", "response_format")} | {
+            "wallclock_s": rec.get("wallclock_s", now - rec["started_at"])}
+
+    def list(self):
+        now = time.time()
+        with self.lock:
+            rows = [self._row(self.rec[r], now) for r in reversed(self.order) if r in self.rec]
+            return {"requests": rows, "capacity": self.KEEP,
+                    "in_flight": sum(1 for x in rows if x["state"] in ("queued", "generating"))}
+
+    def get(self, rid):
+        now = time.time()
+        with self.lock:
+            rec = self.rec.get(rid)
+            if not rec:
+                return None
+            d = dict(rec)
+            d["tool_calls"] = [v for _, v in sorted(d.pop("calls", {}).items())]
+            d["response_truncated"] = (rec.get("response") or "") != "" and len(rec["response"]) >= self.CAP
+            d["output_truncated"] = len(d["output"]) > self.CAP
+            d["reasoning_truncated"] = len(d["reasoning"]) > self.CAP
+            d["output"] = d["output"][:self.CAP]
+            d["reasoning"] = d["reasoning"][:self.CAP]
+            for c in d["tool_calls"]:
+                c["arguments"] = c["arguments"][:self.CAP]
+            d["tool_calls_truncated"] = any(len(c["arguments"]) >= self.CAP for c in d["tool_calls"])
+            d["wallclock_s"] = d.get("wallclock_s", now - d["started_at"])
+            return d
+
+    def clear(self):
+        with self.lock:
+            keep = [r for r, v in self.rec.items() if v["state"] in ("queued", "generating")]
+            self.rec = {r: self.rec[r] for r in keep}
+            self.order = deque(keep, maxlen=self.KEEP)
+
+
+# ------------------------------------------------------------------- state
+
+def state_read(path):
+    """slate.state.json: то, что переживает перезапуск Slate (итоги, цены, имя модели)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def state_write(path, patch):
+    data = state_read(path)
+    data.update(patch)
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+class State:
+    """Собирает один snapshot вида, который ждёт app.js из /api/state/stream."""
+
+    def __init__(self, conf, metrics, hw, reqs):
+        self.conf, self.m, self.hw, self.r = conf, metrics, hw, reqs
+        self.dec_hist = [None] * HIST
+        self.pre_hist = [None] * HIST
+        self.slot_hist = [[None] * HIST]
+        self.weights = None
+        self.props = {}
+        self.props_t = 0.0
+        self.server_start = time.time()
+        self.live_dec = None
+        self.loaded = False
+        self.loading = False
+        self.reachable = False
+        self.known = state_read(conf["state_file"]).get("model", {}) or {}
+
+    def refresh_meta(self):
+        now = time.time()
+        if now - self.props_t < 5:
+            return
+        self.props_t = now
+        got = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/props", 1.5)
+        if got and got[0] == 200:
+            try:
+                self.props = json.loads(got[1].decode("utf-8", "replace"))
+                self.reachable = True
+            except Exception:
+                self.props = {}
+            mp = str(self.props.get("model_path") or "")
+            if not mp or mp.lower() == "none" or mp.lower().endswith(".exe"):
+                # router /props не знает модель: спрашиваем child загруженной
+                cp = router_child_port()
+                if cp:
+                    cg = fetch(self.conf["upstream_host"], str(cp), "/props", 1.5)
+                    if cg and cg[0] == 200:
+                        try:
+                            self.props = json.loads(cg[1].decode("utf-8", "replace"))
+                        except Exception:
+                            pass
+        else:
+            # прошлые /props остаются в памяти - но выводить их как нынешние нельзя:
+            # шапка рисует "Answering" по устаревшим данным, когда движок уже лёг
+            self.reachable = False
+        h = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/health", 1.5)
+        txt = ""
+        if h:
+            try:
+                txt = json.loads(h[1].decode("utf-8", "replace")).get("status", "")
+            except Exception:
+                txt = h[1].decode("utf-8", "replace")[:80]
+        self.loading = "loading" in txt.lower()
+        self.loaded = bool(self.props) and not self.loading
+        if self.props.get("model_path") and str(self.props["model_path"]).lower() not in ("none",) \
+                and not str(self.props["model_path"]).lower().endswith(".exe") \
+                and (self.weights is None or not self.weights.ok
+                     or self.weights.path != self.props["model_path"]):
+            path = self.props["model_path"]
+            if os.path.exists(path):
+                self.weights = Weights(path)
+                n_ctx = int(self.props.get("n_ctx") or (self.props.get("default_generation_settings") or {})
+                            .get("n_ctx") or 0)
+                self.hw.set_weights(self.weights, n_ctx)
+        self.remember()
+
+    def display_name(self):
+        """Короткое имя модели для шапки: general.name из GGUF, иначе alias, иначе имя файла.
+
+        Пока движок ещё не отвечает /props (первый запрос после старта или при
+        --lazy-mode), берём имя из slate.state.json - там то, что Slate запомнил.
+        """
+        if self.weights and self.weights.name:
+            return self.weights.name
+        if time.time() - getattr(self, "_rn_t", 0.0) > 5:
+            self._rn_t = time.time()
+            self._rn = ""
+            for x in router_models_list(timeout=1.0) or []:
+                if not isinstance(x, dict) or _model_status(x) != "loaded":
+                    continue
+                args = (x.get("status") or {}).get("args") or []
+                for i, a in enumerate(args):
+                    if a == "--model" and i + 1 < len(args):
+                        self._rn = re.sub(r"\.gguf$", "", os.path.basename(str(args[i + 1])), flags=re.I)
+                        break
+        if getattr(self, "_rn", ""):
+            return self._rn
+        # имя загруженной модели роутера (выше) приоритетнее alias сервера
+        alias = self.props.get("model_alias") or ""
+        if alias and not alias.lower().endswith(".gguf"):
+            return alias
+        path = alias or self.props.get("model_path") or self.known.get("path") or ""
+        if not path:
+            return self.known.get("name") or ""
+        return re.sub(r"(-\d+-of-\d+)?\.gguf$", "", os.path.basename(path), flags=re.I)
+
+    def remember(self):
+        """Сохранить путь и имя модели, чтобы шапка не пустела во время загрузки."""
+        name, path = self.display_name(), self.props.get("model_path") or ""
+        if not name or (self.known.get("name") == name and self.known.get("path") == path):
+            return
+        self.known = {"name": name, "path": path}
+        state_write(self.conf["state_file"], {"model": self.known})
+
+    def _push(self, arr, val):
+        return (arr + [val])[-HIST:]
+
+    def _accept_pos(self):
+        """Приёмка по позиции драфта: llama.cpp отдаёт accepted по позициям, делим на позицию 0."""
+        for name, ser in self.m.series.items():
+            if "accepted_tokens_per_pos" not in name:
+                continue
+            vals = []
+            for labels, val in sorted(ser, key=lambda x: x[0]):
+                m = re.search(r'(?:position|pos)="(\d+)"', labels)
+                vals.append((int(m.group(1)) if m else len(vals), val))
+            if not vals:
+                continue
+            top = max(v for _, v in vals) or 1.0
+            out = [0.0] * (max(i for i, _ in vals) + 1)
+            for i, v in vals:
+                out[i] = v / top
+            return out
+        return None
+
+    def _slots(self):
+        with self.m.lock:
+            raw = list(self.m.slots)
+            sums = dict(self.m.sums)
+        inflight = self.r.snapshot()[7]
+        runs = {x["id"]: x for x in inflight}
+        total = int(self.props.get("total_slots", len(raw) or 1) or 1)
+        out = []
+        for s in raw:
+            params = (s.get("params") or {})
+            cache = s.get("n_prompt_tokens_cache")
+            if cache is None:
+                cache = max(0, (s.get("n_prompt_tokens") or 0) - (s.get("n_prompt_tokens_processed") or 0))
+            gen = s.get("n_prompt_tokens", 0) or 0
+            run = s.get("is_processing")
+            cur = None
+            for rid, info in runs.items():
+                if info.get("slot") in (s.get("id"), None):
+                    cur = info
+                    break
+            written = (cur or {}).get("chunks") or 0
+            # у llama.cpp n_prompt_tokens = размер контекста слота; сам промпт - это
+            # прочитанные заново + взятые из кэша токены текущего задания
+            prompt_now = (s.get("n_prompt_tokens_processed") or 0) + (cache or 0)
+            prompt_total = gen if gen else written
+            row = {"id": s.get("id", len(out)), "is_processing": bool(run),
+                   "state": "prefill" if (run and self.m.d_pref > 0 and self.m.d_dec <= 0) else "decode",
+                   "api": (cur or {}).get("api"), "path": (cur or {}).get("path"),
+                   "started": (cur or {}).get("t0"), "tok_s": self.live_dec if run else None,
+                   "generated": written, "max_tokens": params.get("n_predict") or params.get("max_tokens"),
+                   "n_ctx": s.get("n_ctx") or self.props.get("n_ctx"),
+                   "ctx_used": prompt_total, "prompt_tokens": (prompt_now if run else None) or (gen if not run else None),
+                   "reused": cache, "n_prompt_tokens_processed": s.get("n_prompt_tokens_processed"),
+                   "draft_len": (self.m.drafts / self.m.steps) if self.m.steps else None,
+                   "drafts_offered": self.m.drafts, "drafts_accepted": self.m.accepted,
+                   "accept_pos": self._accept_pos(), "accept_hist": self.slot_hist[len(out) % len(self.slot_hist)]}
+            out.append(row)
+        while len(out) < total:
+            out.append({"id": len(out), "is_processing": False, "state": "decode", "n_ctx": self.props.get("n_ctx")})
+        return out
+
+    def build(self):
+        self.refresh_meta()
+        now = time.time()
+        m = self.m
+        with m.lock:
+            sums = dict(m.sums)
+        total = int(self.props.get("total_slots", 1) or 1)
+        rows, t, best_dec, best_pre, queued, cost, started, inflight = self.r.snapshot()
+        # очередь: всё, что пришло через прокси, кроме того, что сейчас в слоте
+        qrows = []
+        for x in sorted(inflight, key=lambda v: v["t0"])[1:]:
+            qrows.append({"api": x.get("api") or "openai", "prompt_tokens": x.get("prompt") or 0,
+                          "waited_s": max(0.0, now - x["t0"])})
+        plive = self.r.live()
+        if plive and plive["dec"] is not None:
+            dec = round(plive["dec"], 1)
+        elif m.active and num(m.dec_tps):
+            dec = round(m.dec_tps, 1)
+        else:
+            dec = None
+        if plive and plive["pre"] is not None and plive["state"] == "reading":
+            pre = round(plive["pre"], 1)
+        elif m.active and num(m.pref_tps):
+            pre = round(m.pref_tps, 1)
+        else:
+            pre = None
+        self.live_dec = dec
+        slots = self._slots()
+        active = sum(1 for s in slots if s["is_processing"])
+        if self.loading:
+            state = "loading"
+        elif plive:
+            state = plive["state"]
+        elif not self.reachable and not m.processing:
+            state = "offline"          # движок не отвечает: цифры из прошлых /props показывать нельзя
+            dec = pre = None
+        elif m.d_pref > 0 and m.d_dec <= 0:
+            state = "reading"
+        elif m.d_dec > 0 or m.processing > 0:
+            state = "generating"
+        else:
+            state = "idle"
+        self.dec_hist = self._push(self.dec_hist, dec)
+        self.pre_hist = self._push(self.pre_hist, pre)
+        if not self.slot_hist or len(self.slot_hist) < total:
+            self.slot_hist = [[None] * HIST for _ in range(max(1, total))]
+        for i in range(len(self.slot_hist)):
+            self.slot_hist[i] = self._push(self.slot_hist[i], dec)
+
+        eng = {"model": self.display_name(), "version": self.props.get("build_info") or "",
+               "commit": self.props.get("build_info") or ""}
+        sp = self.hw.split or {}
+        # эти цифры описывают ЗАГРУЖЕННЫЙ процесс, а не конфиг: без ответа движка
+        # показывать их нельзя - и bus(), и whyNot() начнут врать про "decode"
+        if self.weights and self.weights.ok and sp and self.reachable:
+            eng["gpu_weight_bytes"] = sp["vram"]
+            eng["host_weight_bytes"] = max(0.0, sp["ram"] - sp["emb"])   # что не влезло в VRAM
+            eng["host_embedding_bytes"] = sp["emb"]                      # эмбеддинги llama.cpp держит в RAM
+            total_experts = self.weights.moe_layers * (self.weights.expert_count or 1)
+            per = self.weights.expert / total_experts if total_experts else 0
+            eng["expert_total"] = total_experts or None
+            eng["expert_slots"] = int(sp["expert_vram"] / per) if per else None
+
+        conv = {"parked": 0, "bytes": 0, "evictions": 0, "refused": 0}
+        totals = {"requests": t["requests"], "prompt": t["prompt"], "reused": t["reused"], "written": t["written"],
+                  "prompt_ms": t["prompt_ms"], "decode_ms": t["decode_ms"], "since": self.server_start}
+        totals.update(cost)
+        # у llama.cpp b12977 нет /load и /unload, поэтому models = []: страница не рисует
+        # кнопки Unload/Load, которых сервер всё равно не выполняет
+        models = []
+        return {
+            "live": {"state": state, "tok_s": dec, "prefill_tok_s_mean": pre,
+                     "phase": "answering" if state == "generating" else "thinking" if state == "reading" else None,
+                     "queued": max(m.queue, len(qrows)), "queue": qrows,
+                     "slots": {"total": total, "active": active or m.processing or (1 if plive else 0)},
+                     "generated": (plive or {}).get("generated", 0),
+                     "elapsed_s": (plive or {}).get("elapsed", 0),
+                     "load": {"percent": None, "kind": "weights"} if self.loading else None},
+            "engine": eng,
+            "history": {"tok_s": self.dec_hist, "prefill_tok_s_mean": self.pre_hist,
+                        "slot_tok_s": self.slot_hist, "gpus": self.hw.hist},
+            "requests": rows,
+            "best": {"decode": best_dec or None, "prefill": best_pre or None},
+            "slots": slots,
+            "conversation": conv,
+            "totals": totals,
+            "experts_map": None,
+            "hardware": {"gpus": self.hw.gpus, "cpu": self.hw.cpu, "ram_used": self.hw.ram_used,
+                         "ram_total": self.hw.ram_total, "ram_parts": self.hw.ram_parts,
+                         "disk_hist": self.hw.disk_hist, "disk_read_mb": self.hw.disk_read_mb},
+            "hardware_static": self.hw.static,
+            "models": models,
+            "startup": {"state": "ready", "checked": 1, "total": 1, "failed": []},
+            "server": {"upstream": "%s:%s" % (self.conf["upstream_host"], self.conf["upstream_port"]),
+                       "metrics": bool(sums), "note": "Slate / llama.cpp"},
+        }
+
+
+class Broadcaster:
+    """Один снимок в секунду расходуется на всех клиентов SSE (как в Basalt)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clients = []
+
+    def add(self, client):
+        with self.lock:
+            if len(self.clients) >= 8:                 # Basalt тоже limited to eight
+                return False
+            self.clients.append(client)
+        return True
+
+    def remove(self, client):
+        with self.lock:
+            if client in self.clients:
+                self.clients.remove(client)
+
+    def emit(self, payload):
+        with self.lock:
+            targets = list(self.clients)
+        for c in targets:
+            try:
+                c.send(payload)
+            except Exception:
+                self.remove(c)
+
+
+
+
+# --------------------------------------------------------------------- proxy
+
+PROXY_PREFIX = ("/v1/", "/completion", "/completions", "/infill", "/tokenize", "/detokenize", "/embeddings",
+                "/health", "/props", "/slots", "/metrics", "/load", "/unload", "/models", "/admin", "/api/anthropic")
+UI_REWRITE = {"/v1/load": "/load", "/v1/unload": "/unload"}
+TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+         ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".json": "application/json",
+         ".txt": "text/plain; charset=utf-8"}
+
+
+class Sse:
+    """Обёртка над соединением: один клиент SSE, блокировка на запись."""
+
+    def __init__(self, handler):
+        self.h = handler
+        self.lock = threading.Lock()
+
+    def send(self, payload):
+        with self.lock:
+            self.h.wfile.write(payload)
+            self.h.wfile.flush()
+
+
+def merge_stream_options(raw):
+    """llama.cpp отдаёт usage/timings в stream только по просьбе; просим сами, чтобы
+    журнал запросов был точным. Если клиент уже задал stream_options - не трогаем."""
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return raw, False
+    if not isinstance(body, dict) or not body.get("stream"):
+        return raw, False
+    so = body.get("stream_options") or {}
+    if isinstance(so, dict) and (so.get("include_usage") or so.get("include_timings")):
+        return raw, True
+    if isinstance(so, dict):
+        so = dict(so)
+    else:
+        so = {}
+    so.setdefault("include_usage", True)
+    so.setdefault("include_timings", True)
+    body["stream_options"] = so
+    return json.dumps(body).encode("utf-8"), True
+
+
+def sse_scan(buf):
+    """По строке (или куску) SSE: usage, timings, finish_reason, число токенов-дельт и тексты."""
+    out = {"usage": None, "timings": None, "finish": None, "tokens": 0,
+           "content": "", "reasoning": "", "calls": []}
+    for line in buf.split(b"\n"):
+        if not line.startswith(b"data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == b"[DONE]":
+            continue
+        try:
+            obj = json.loads(payload)
+        except Exception:
+            continue
+        if obj.get("usage"):
+            out["usage"] = obj["usage"]
+        for key in ("timings", "timing"):
+            if obj.get(key):
+                out["timings"] = obj[key]
+        if obj.get("error"):
+            out["finish"] = "error"
+            out["error"] = obj["error"]
+        for ch in obj.get("choices") or []:
+            if ch.get("finish_reason"):
+                out["finish"] = ch["finish_reason"]
+            delta = ch.get("delta") or ch.get("message") or {}
+            if isinstance(delta.get("content"), str):
+                out["content"] += delta["content"]
+            if isinstance(delta.get("reasoning_content"), str):
+                out["reasoning"] += delta["reasoning_content"]
+            for c in delta.get("tool_calls") or []:
+                out["calls"].append(c)
+            if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
+                out["tokens"] += 1
+    return out
+
+
+def estimate_prompt(body):
+    """Приблизительная оценка prompt-токенов до ответа сервера (4 символа на токен)."""
+    if not body:
+        return 0
+    chars = 0
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except Exception:
+        return len(body) // 4
+    msgs = obj.get("messages") or obj.get("prompt")
+    if isinstance(msgs, str):
+        chars = len(msgs)
+    elif isinstance(msgs, list):
+        for m in msgs:
+            c = m.get("content") if isinstance(m, dict) else m
+            if isinstance(c, str):
+                chars += len(c)
+            elif isinstance(c, list):
+                chars += sum(len(p.get("text", "")) for p in c if isinstance(p, dict))
+            chars += len(json.dumps(m.get("tool_calls") or "")) if isinstance(m, dict) else 0
+    chars += len(obj.get("tools") or "") * 40
+    return chars // 4
+
+
+class Dechunk:
+    """Разбор chunked-фрейминга: feed(сырые байты) -> байты тела, done -> последний чанк.
+
+    Клиенту мы отдаём сырые байты как есть (фрейминг сохраняется), а для статистики
+    тело нужно видеть целиком - отсюда отдельный мини-парсер.
+    """
+
+    def __init__(self):
+        self.buf = b""
+        self.need = 0
+        self.state = "size"
+        self.done = False
+
+    def feed(self, data):
+        out = bytearray()
+        self.buf += data
+        while not self.done:
+            if self.state == "size":
+                i = self.buf.find(b"\r\n")
+                if i < 0:
+                    break
+                line, self.buf = self.buf[:i], self.buf[i + 2:]
+                try:
+                    n = int(line.split(b";")[0], 16)
+                except ValueError:
+                    self.done = True
+                    break
+                if n == 0:
+                    self.state = "trail"
+                    continue
+                self.need, self.state = n, "data"
+            elif self.state == "data":
+                take = min(self.need, len(self.buf))
+                out += self.buf[:take]
+                self.buf = self.buf[take:]
+                self.need -= take
+                if self.need:
+                    break
+                self.state = "crlf"
+            elif self.state == "crlf":
+                if len(self.buf) < 2:
+                    break
+                self.buf = self.buf[2:]
+                self.state = "size"
+            else:                                        # трейлеры до пустой строки
+                i = self.buf.find(b"\r\n")
+                if i < 0:
+                    break
+                if i == 0:
+                    self.buf = self.buf[2:]
+                    self.done = True
+                else:
+                    self.buf = self.buf[i + 2:]
+        return bytes(out)
+
+
+class LineScanner:
+    """Целые строки из потока, пришедшего кусками произвольной длины."""
+
+    def __init__(self):
+        self.pending = b""
+
+    def feed(self, data):
+        data = self.pending + data
+        i = data.rfind(b"\n")
+        if i < 0:
+            self.pending = data[-65536:]
+            return []
+        self.pending = data[i + 1:]
+        return [ln for ln in data[:i].split(b"\n") if ln.startswith(b"data:")]
+
+
+def req_meta(body):
+    """Из тела запроса: model, stream, response_format - то, что показывает transcript."""
+    try:
+        obj = json.loads(body.decode("utf-8")) if body else {}
+    except Exception:
+        return None, False, None
+    fmt = obj.get("response_format")
+    if isinstance(fmt, dict):
+        fmt = fmt.get("type")
+    return obj.get("model"), bool(obj.get("stream")), fmt
+
+
+class Proxy:
+    """Прямая передача запроса в llama-server и ответа клиенту, с разбором статистики."""
+
+    def __init__(self, conf, reqs, trans=None):
+        self.conf, self.r, self.t = conf, reqs, trans or Transcripts()
+
+    def handle(self, handler, path, body):
+        up_path = UI_REWRITE.get(path, path)
+        tracked = handler.command in ("POST", "PUT") and (
+            up_path.startswith("/v1/") or up_path in ("/completion", "/completions", "/v1/messages"))
+        api = "anthropic" if up_path.startswith("/v1/messages") else ("openai" if up_path.startswith("/v1/") else "native")
+        rid = None
+        if tracked:
+            model = stream = fmt = None
+            if up_path in ("/v1/chat/completions", "/completions", "/v1/completions"):
+                body, _ = merge_stream_options(body) if body else (body, False)
+                model, stream, fmt = req_meta(body)
+            rid = self.r.begin(up_path, api, 0, estimate_prompt(body))
+            if self.conf.get("transcripts", True):
+                self.t.begin(rid, up_path, api, body, model, stream, fmt)
+        host, port = self.conf["upstream_host"], self.conf["upstream_port"]
+        try:
+            sock = socket.create_connection((host, port), timeout=1800)
+            sock.sendall(self.build_request(handler, up_path, body))
+            status, headers, rest = self.read_head(sock)
+        except Exception as exc:
+            if rid:
+                self.r.finish(rid, error=str(exc))
+                self.t.finish(rid, error=str(exc))
+                rid = None
+            return self.bad_gateway(handler, exc, host, port)
+        # фрейминг сохраняем: chunked уходит клиенту сырьём, поэтому первые токены
+        # долетают сразу, а не когда наберётся буфер
+        handler.send_response_only(status)
+        cl = chunked = None
+        for name, val in headers:
+            low = name.lower()
+            if low in ("connection", "proxy-connection"):
+                continue
+            if low == "content-length":
+                cl = int(val)
+            if low == "transfer-encoding" and "chunked" in val.lower():
+                chunked = True
+            handler.send_header(name, val)
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.flush()
+        handler.close_connection = True
+        try:
+            if chunked:
+                self.pump_chunked(handler, sock, rest, rid, status)
+            elif cl is not None:
+                self.pump_length(handler, sock, rest, cl, rid, status)
+            else:
+                self.pump_eof(handler, sock, rest, rid, status)
+        except (BrokenPipeError, ConnectionResetError):
+            if rid and rid in self.r.running:
+                self.r.finish(rid, finish="disconnect")
+                self.t.finish(rid, error="клиент отключился")
+        except Exception as exc:
+            if rid and rid in self.r.running:
+                self.r.finish(rid, error=str(exc))
+                self.t.finish(rid, error=str(exc))
+            raise
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            if rid and rid in self.r.running:
+                self.r.finish(rid, error="поток оборвался")
+                self.t.finish(rid, error="поток оборвался")
+
+    def build_request(self, handler, up_path, body):
+        """llama.cpp (cpp-httplib) требует Host: без него отвечает 400 с пустым телом."""
+        lines = ["%s %s HTTP/1.1" % (handler.command, up_path)]
+        host = handler.headers.get("Host") or "%s:%s" % (self.conf["upstream_host"], self.conf["upstream_port"])
+        lines.append("Host: " + host)
+        sent_auth = False
+        for k, v in handler.headers.items():
+            if k.lower() in ("host", "connection", "accept-encoding", "content-length", "proxy-connection"):
+                continue
+            if k.lower() == "authorization":
+                sent_auth = True
+            lines.append("%s: %s" % (k, v))
+        # клиент может прийти без ключа (старые скрипты, браузер Slate) - тогда
+        # подставляем свой из файла; присланный клиентом ключ не перетираем
+        key = api_key()
+        if key and not sent_auth:
+            lines.append("Authorization: Bearer " + key)
+        if body:
+            lines.append("Content-Length: %d" % len(body))
+        lines.append("Connection: close")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace") + (body or b"")
+
+    @staticmethod
+    def read_head(sock):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("llama-server закрыл соединение без ответа")
+            buf += chunk
+        blob, rest = buf.split(b"\r\n\r\n", 1)
+        head = blob.split(b"\r\n")
+        status = int(head[0].split(b" ")[1])
+        headers = []
+        for ln in head[1:]:
+            k, _, v = ln.partition(b":")
+            headers.append((k.decode("latin-1", "replace").strip(), v.decode("latin-1", "replace").strip()))
+        return status, headers, rest
+
+    @staticmethod
+    def bad_gateway(handler, exc, host, port):
+        msg = json.dumps({"error": {"message": "llama-server недоступен (%s): %s:%s" %
+                                    (exc.__class__.__name__, host, port), "type": "proxy_error"}}).encode()
+        handler.send_response(502)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(msg)))
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(msg)
+        handler.close_connection = True
+
+    def harvest(self, body, rid, acc):
+        """Разбор куска тела (уже без chunked-фрейминга): статика запроса + transcript."""
+        for line in acc["scan"].feed(body):
+            ev = sse_scan(line)
+            if ev["usage"] is not None:
+                acc["usage"] = ev["usage"]
+            if ev["timings"] is not None:
+                acc["timings"] = ev["timings"]
+            if ev["finish"] is not None:
+                acc["finish"] = ev["finish"]
+            if ev.get("error"):
+                acc["error"] = ev["error"]
+            if rid and ev["tokens"]:
+                self.r.touch(rid, ev["tokens"])
+            if rid and (ev["content"] or ev["reasoning"] or ev["calls"]):
+                self.t.note(rid, ev["content"], ev["reasoning"], ev["calls"])
+
+    def pump_chunked(self, handler, sock, rest, rid, status=None):
+        dec, acc = Dechunk(), self._acc(rid)
+        raw = bytearray()
+        data = rest
+        try:
+            while True:
+                if data:
+                    handler.wfile.write(data)
+                    handler.wfile.flush()
+                    body = dec.feed(data)
+                    if body:
+                        if len(raw) < 4_000_000:
+                            raw += body
+                        self.harvest(body, rid, acc)
+                if dec.done:
+                    break
+                data = sock.recv(65536)
+                if not data:
+                    break
+        finally:
+            # chunked-JSON (router без стрима): usage/timings лежат в теле, не в SSE
+            if rid and acc["usage"] is None and raw and b"data:" not in bytes(raw[:2048]):
+                self.finish_body(rid, bytes(raw), status)
+            else:
+                self.end(rid, acc, status)
+
+    def end(self, rid, acc, status=None):
+        """Записать завершение запроса и в журнал, и в transcript."""
+        if not rid:
+            return
+        self.r.finish(rid, acc["usage"], acc["timings"], acc["finish"], acc.get("error"))
+        self.t.finish(rid, acc["usage"], acc["timings"], error=acc.get("error"), status=status)
+
+    def pump_length(self, handler, sock, rest, cl, rid, status=None):
+        got, body = len(rest), bytearray(rest)
+        handler.wfile.write(rest)
+        try:
+            while got < cl:
+                data = sock.recv(min(65536, cl - got))
+                if not data:
+                    break
+                handler.wfile.write(data)
+                handler.wfile.flush()
+                got += len(data)
+                if rid and len(body) < 4_000_000:
+                    body += data
+        finally:
+            handler.wfile.flush()
+            if rid:
+                self.finish_body(rid, bytes(body), status)
+
+    def pump_eof(self, handler, sock, rest, rid, status=None):
+        body = bytearray(rest)
+        handler.wfile.write(rest)
+        try:
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                handler.wfile.write(data)
+                handler.wfile.flush()
+                if rid and len(body) < 4_000_000:
+                    body += data
+        finally:
+            handler.wfile.flush()
+            if rid:
+                self.finish_body(rid, bytes(body), status)
+
+    def finish_body(self, rid, body, status=None):
+        """Не-стримовый ответ: usage/timings/finish из JSON (или из SSE-строк) + transcript."""
+        acc = self._acc(rid)
+        if b"data:" in body[:2048]:
+            self.harvest(body, rid, acc)
+            if rid:
+                self.close(rid, acc, status)
+            return
+        try:
+            obj = json.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            obj = {}
+        choice = (obj.get("choices") or [{}])[0]
+        msg = choice.get("message") or choice.get("delta") or {}
+        usage = obj.get("usage")
+        timings = obj.get("timings") or obj.get("timing_stats")
+        finish = choice.get("finish_reason")
+        err = obj.get("error")
+        if err:
+            finish = "error"
+        if rid:
+            self.t.note(rid, msg.get("content"), msg.get("reasoning_content"), msg.get("tool_calls"))
+            self.t.finish(rid, usage, timings, error=err, status=status,
+                          response=body.decode("utf-8", "replace"))
+            self.r.finish(rid, usage, timings, finish, err)
+
+    def _acc(self, rid):
+        return {"scan": LineScanner(), "usage": None, "timings": None, "finish": None,
+                "seen": 0, "error": None, "rid": rid}
+
+
+def sse_format(obj):
+    return ("data: " + json.dumps(obj, separators=(",", ":"), default=float) + "\n\n").encode("utf-8")
+
+
+# ------------------------------------------------------- settings/catalog helpers
+
+def machine_info():
+    hw = APP.get("hw")
+    vram, gpu_name, ram = 0, "", 0
+    if hw is not None:
+        ram = int(hw.ram_total or 0)
+        if hw.gpus:
+            vram = float(hw.gpus[0].get("mem_total") or 0)
+        static = hw.static or {}
+        if static.get("gpus"):
+            gpu_name = static["gpus"][0].get("name") or ""
+    gpu_count = 0
+    if hw is not None:
+        gpu_count = len((hw.static or {}).get("gpus") or []) or len(hw.gpus or [])
+    return {"vram_bytes": vram, "ram_bytes": ram, "gpu_name": gpu_name, "gpu_count": gpu_count,
+            "cpu_name": (hw.static.get("cpu_name") if hw else "") or "",
+            "models_dir": APP["conf"]["models_dir"],
+            "disk": catalog.disk_free(APP["conf"]["models_dir"])}
+
+
+def hardware_profile():
+    """Полный профиль машины для мастера установки: CPU/RAM/GPU/диск."""
+    hw = APP.get("hw")
+    gpus = []
+    if hw is not None:
+        sampled = {g.get("index"): g for g in (hw.gpus or [])}
+        for meta in (hw.static or {}).get("gpus") or []:
+            s = sampled.get(meta.get("index")) or {}
+            gpus.append({"name": meta.get("name") or "", "vram_bytes": float(s.get("mem_total") or 0)})
+        if not gpus and sampled:
+            gpus = [{"name": "", "vram_bytes": float(g.get("mem_total") or 0)} for g in sampled.values()]
+    logical = physical = 0
+    ram_total = ram_avail = 0
+    try:
+        import psutil
+        logical = psutil.cpu_count(logical=True) or 0
+        physical = psutil.cpu_count(logical=False) or 0
+        vm = psutil.virtual_memory()
+        ram_total, ram_avail = float(vm.total), float(vm.available)
+    except Exception:
+        pass
+    if hw is not None and hw.ram_total:
+        ram_total = float(hw.ram_total)
+    free_max = 0.0
+    if hw is not None:
+        for g in (hw.gpus or []):
+            if g.get("mem_total") and g.get("mem_used") is not None:
+                free_max = max(free_max, float(g["mem_total"]) - float(g["mem_used"]))
+    import slate_setup
+    running = slate_setup.engine_running()
+    return {"cpu_name": (hw.static.get("cpu_name") if hw else "") or "",
+            "cpu_logical": logical, "cpu_physical": physical,
+            "vram_free_max": free_max, "engine_running": running,
+            "ram_bytes": ram_total, "ram_available": ram_avail or max(0.0, ram_total - float(hw.ram_used or 0)) if hw else ram_avail,
+            "gpus": gpus, "gpu_count": len(gpus),
+            "vram_max": max([g["vram_bytes"] for g in gpus], default=0),
+            "vram_total": sum(g["vram_bytes"] for g in gpus),
+            "driver": (hw.static.get("driver") if hw else "") or "",
+            "cuda": (hw.static.get("cuda") if hw else "") or "",
+            "disk": catalog.disk_free(APP["conf"]["models_dir"]),
+            "models_dir": APP["conf"]["models_dir"]}
+
+
+def _series_total_size(path):
+    """Суммарный размер серии GGUF рядом с path (все шарды)."""
+    d, base = os.path.dirname(path), catalog.series_of(os.path.basename(path))
+    total = 0
+    try:
+        for name in os.listdir(d):
+            if catalog.series_of(name).lower() == base.lower() and name.lower().endswith(".gguf"):
+                total += os.path.getsize(os.path.join(d, name))
+    except OSError:
+        pass
+    return total or (os.path.getsize(path) if os.path.exists(path) else 0)
+
+
+def model_meta_local(path):
+    """Метаданные локальной модели для recommend(): заголовок GGUF + размеры серии."""
+    w = Weights(path)
+    meta = {"size": _series_total_size(path), "expert_bytes": 0, "dense_bytes": 0, "emb_bytes": 0,
+            "n_layer": 0, "moe_layers": 0, "kv_per_token_q8": 0, "ctx_max": 0,
+            "is_moe": False, "arch": "", "name": os.path.basename(path), "quant": catalog.quant_of(path),
+            "has_mtp": False, "reasoning_template": False}
+    if w.ok:
+        meta.update({"has_mtp": bool(getattr(w, "has_mtp", False)),
+                     "reasoning_template": bool(getattr(w, "reasoning_template", False))})
+        meta.update({"expert_bytes": w.expert, "dense_bytes": w.dense, "emb_bytes": w.emb,
+                     "n_layer": w.n_layer, "moe_layers": w.moe_layers,
+                     "kv_per_token_q8": w.kv_bytes(1), "is_moe": bool(w.expert_count),
+                     "arch": w.arch if w.arch not in ("quantize", "") else "",
+                     "name": w.name or meta["name"]})
+    return meta
+
+
+def model_meta_remote(repo, series="", quant=""):
+    d = catalog.detail(repo)
+    groups = d.get("groups") or []
+    g = next((x for x in groups if series and x["series"] == series), None)
+    if g is None and quant:
+        g = next((x for x in groups if (x.get("quant") or "").lower() == quant.lower()
+                  and not re.search(r"-mtp(\.|_)|eagle", x["series"], re.I)), None)
+    if g is None:
+        g = max(groups, key=lambda x: x["total_size"]) if groups else None
+    hay = (" ".join(d.get("tags") or []) + " " + (d.get("arch") or "")).lower()
+    is_moe = "moe" in hay or "mixtral" in hay or "gpt-oss" in hay
+    meta = {"size": (g or {}).get("total_size") or d.get("gguf_total") or 0,
+            "expert_bytes": 0, "dense_bytes": 0, "emb_bytes": 0, "n_layer": 0, "moe_layers": 0,
+            "kv_per_token_q8": 0, "ctx_max": d.get("context_length") or 0,
+            "is_moe": is_moe, "arch": d.get("arch") or "", "name": repo,
+            "quant": (g or {}).get("quant") or "", "series": (g or {}).get("series") or "",
+            # Удалённая модель: тензоры GGUF не качаем - консервативно без MTP,
+            # reasoning - только по тегу репозитория.
+            "has_mtp": False, "reasoning_template": bool("reason" in hay)}
+    return meta, d
+
+
+def restart_engine(dry_run=False):
+    """Перезапуск llama-server через боевой start-engine.bat (WMI - вне дерева процессов Slate).
+
+    Slate при этом не трогаем: он продолжит проксировать, когда движок встанет.
+    Реальный запуск - только по явному confirm из страницы Settings."""
+    bat = APP["conf"]["start_bat"]
+    cur = engine_settings.current_from_process()
+    plan = {"bat": bat, "old_pid": cur["pid"] if cur else None, "dry_run": bool(dry_run)}
+    if dry_run:
+        return plan
+    up_port = str(APP["conf"]["upstream_port"])
+    if cur and cur.get("port") and cur["port"] != up_port:
+        plan["error"] = ("запущен llama-server на порту %s, а Slate проксирует на %s - "
+                         "это чужой/тестовый движок (fitprobe?), его не трогаем"
+                         % (cur["port"], up_port))
+        return plan
+    if cur and cur.get("pid"):
+        import psutil
+        proc = psutil.Process(cur["pid"])
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+    # скрытый запуск: pythonw + CREATE_NO_WINDOW (как в llama-tray), без окна cmd на рабочем столе
+    import shutil
+    pythonw = shutil.which("pythonw") or os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine-start.pyw")
+    ps = ("$a=@{CommandLine='\"%s\" \"%s\" \"%s\"';CurrentDirectory='C:\\llama'};"
+          "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $a;"
+          "Write-Output $r.ReturnValue" % (pythonw, launcher, bat))
+    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                         capture_output=True, text=True, timeout=30)
+    plan["wmi"] = (out.stdout or "").strip()
+    plan["wmi_err"] = (out.stderr or "").strip()[:300]
+    waited = 0.0
+    status = ""
+    while waited < 90:
+        got = fetch(APP["conf"]["upstream_host"], APP["conf"]["upstream_port"], "/health", 2.0)
+        if got and got[0] == 200:
+            try:
+                status = json.loads(got[1].decode("utf-8", "replace")).get("status", "ok")
+            except Exception:
+                status = "ok"
+            break
+        time.sleep(1.0)
+        waited += 1.0
+    plan.update({"health": status, "waited_s": waited, "ok": bool(status)})
+    return plan
+
+
+def engine_pids_on(port):
+    """PID llama-server, слушающего именно наш порт (--port без значения тоже наш)."""
+    try:
+        import psutil
+    except Exception:
+        return []
+    out = []
+    for proc in psutil.process_iter(["name", "pid", "cmdline"]):
+        name = (proc.info.get("name") or "").lower()
+        if not name.startswith("llama-server"):
+            continue
+        cmd = proc.info.get("cmdline") or []
+        got = engine_settings._cmdline_port(cmd)
+        if not got or str(got) == str(port):
+            out.append(proc.info["pid"])
+    return out
+
+
+def stop_engine(dry_run=False):
+    """Остановить движок, не трогая Slate: страница останется и покажет offline.
+
+    Это же действие выгружает модель из VRAM и RAM: в llama.cpp b13146 нет ни /load,
+    ни /unload (README проекта, проверено на живом сервере - 404), поэтому «выгрузить
+    модель» и «остановить движок» - одна и та же операция."""
+    port = APP["conf"]["upstream_port"]
+    pids = engine_pids_on(port)
+    plan = {"port": port, "pids": pids, "dry_run": bool(dry_run), "stopped": False}
+    if dry_run or not pids:
+        return plan
+    import psutil
+    import time as _time
+    # Роутер держит воркера-модель дочерним процессом: гасим всё дерево, иначе
+    # осиротевший воркер ещё секунды висит в VRAM и блокирует старт нового роутера.
+    targets = []
+    for pid in pids:
+        try:
+            proc = psutil.Process(pid)
+            targets.append(proc)
+            targets.extend(proc.children(recursive=True))
+        except Exception:
+            pass
+    plan["tree_pids"] = sorted({p.pid for p in targets})
+    all_pids = plan["tree_pids"] or list(pids)
+    for proc in targets:
+        try:
+            proc.terminate()
+        except Exception as exc:
+            plan.setdefault("errors", []).append("pid %s: %s" % (proc.pid, exc))
+    deadline = _time.time() + 15
+    while _time.time() < deadline and any(psutil.pid_exists(p) for p in all_pids):
+        _time.sleep(0.5)
+    for pid in all_pids:
+        if psutil.pid_exists(pid):
+            try:
+                psutil.Process(pid).kill()
+            except Exception:
+                pass
+    plan["stopped"] = True
+    plan["alive"] = [p for p in pids if psutil.pid_exists(p)]
+    return plan
+
+
+def bat_values():
+    """Значения из start-engine.bat ({} если файла нет или он не читается)."""
+    bat = APP["conf"]["start_bat"]
+    if not os.path.exists(bat):
+        return {}
+    try:
+        text, _codec = engine_settings.read_bat_text(bat)
+        vals, _unknown = engine_settings.parse_bat(text)
+        return vals or {}
+    except Exception:
+        return {}
+
+
+def effective_model_values(path):
+    """Эффективные значения для модели: общие настройки + её per-модель профиль.
+
+    Общие берутся из bat, но сохранённые через UI поверх (если метаданные
+    свежее файла bat). Per-модель: профиль из model-settings.json; если его
+    нет, а модель - та, что уже прописана в bat, берутся текущие из bat.
+    Возвращает (values, has_profile)."""
+    target = os.path.normpath(str(path or ""))
+    bat = APP["conf"]["start_bat"]
+    vals = bat_values()
+    common = {k: v for k, v in vals.items() if engine_settings.is_common_key(k)}
+    meta = engine_settings.load_model_meta(APP["conf"]["model_settings_file"])
+    if meta.get("common"):
+        # Общие ключи авторитетно берутся из метафайла (model-settings.json:common);
+        # bat - только база/fallback для ключей, которых в мете ещё нет.
+        common.update(meta["common"])
+    profile = (meta.get("profiles") or {}).get(engine_settings.profile_key(target))
+    if profile:
+        per = dict(profile.get("values") or {})
+        has = True
+    elif engine_settings.profile_key(vals.get("model")) == engine_settings.profile_key(target):
+        per = {k: v for k, v in vals.items()
+               if not engine_settings.is_common_key(k) and k not in ("model", "hf_repo", "hf_file")}
+        has = False
+    else:
+        per, has = {}, False
+    eff = dict(common)
+    eff.update(per)
+    eff["model"] = target
+    eff["hf_repo"] = ""
+    eff.pop("hf_file", None)
+    return eff, has
+
+
+def switch_model(path):
+    """Сменить модель на панели: сначала выгрузить текущую (остановить движок),
+    потом записать в bat путь выбранной модели с её эффективными настройками
+    и только после этого запустить движок с ней."""
+    conf = APP["conf"]
+    target = os.path.normpath(str(path or "").strip())
+    plan = {"path": target, "old_path": "", "unloaded": False, "ok": False}
+    if not target.lower().endswith(".gguf") or not os.path.isfile(target):
+        plan["error"] = "файл модели не найден: %s" % (path or "")
+        return plan
+    models_dir = os.path.normpath(conf["models_dir"] or "")
+    if models_dir:
+        try:
+            inside = os.path.commonpath([target.lower(), models_dir.lower()]) == models_dir.lower()
+        except ValueError:
+            inside = False
+        if not inside:
+            plan["error"] = "модель находится вне папки моделей: %s" % models_dir
+            return plan
+    bat = conf["start_bat"]
+    if not os.path.exists(bat):
+        plan["error"] = "не найден файл запуска движка: %s" % bat
+        return plan
+    vals = bat_values()
+    plan["old_path"] = vals.get("model") or ""
+    if engine_settings.profile_key(plan["old_path"]) == engine_settings.profile_key(target):
+        plan["already"] = True
+        if bool(fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0)):
+            plan["ok"] = True
+        else:
+            plan["error"] = "эта модель уже прописана, но движок остановлен - нажмите «Запустить»"
+        return plan
+    new_values, has_profile = effective_model_values(target)
+    plan["has_profile"] = has_profile
+    _al = str(new_values.get("alias") or "").strip()
+    if _al and _al.lower() not in target.lower():
+        new_values.pop("alias", None)
+        plan["alias_dropped"] = _al
+    errors, warnings = engine_settings.validate(
+        new_values, conf["upstream_port"],
+        gpu_count=machine_info().get("gpu_count") or None)
+    plan["warnings"] = warnings
+    if errors:
+        plan["error"] = "; ".join(errors)
+        return plan
+    # 1) выгрузка текущей модели: остановка движка (llama.cpp не умеет иначе)
+    if bool(fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0)) \
+            or engine_pids_on(conf["upstream_port"]):
+        stop_res = stop_engine()
+        plan["stop"] = stop_res
+        if stop_res.get("alive"):
+            plan["error"] = ("не удалось остановить текущую модель "
+                             "(pid %s); новая не загружена"
+                             % ", ".join(str(p) for p in stop_res.get("alive")))
+            return plan
+        plan["unloaded"] = True
+    # 2) bat с новой моделью и её настройками (apply_bat оставит бэкап)
+    res = engine_settings.apply_bat(bat, new_values, confirm=True, exe=conf["engine_exe"])
+    plan["backup"] = res.get("backup")
+    plan["changed"] = res.get("changed")
+    # 3) запуск движка с выбранной моделью (restart_engine ждёт /health)
+    start_res = restart_engine(dry_run=False)
+    plan["start"] = start_res
+    plan["ok"] = bool(start_res.get("ok"))
+    if not plan["ok"]:
+        plan["error"] = start_res.get("error") or "движок с новой моделью не ответил за 90 с"
+    return plan
+
+
+def _preset_path():
+    return (APP["conf"].get("models_preset_file")
+            or os.path.join(os.path.dirname(os.path.abspath(__file__)), "models-preset.ini"))
+
+
+def _sanitize_preset_id(text):
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text or "")).strip("-._")
+    return s or "model"
+
+
+def router_model_map():
+    """{normpath_lower: (preset_id, model)} для основных локальных моделей.
+
+    id пресета: alias из bat - только если он относится к этой модели
+    (alias - подстрока имени/пути модели); иначе каталог+серия без шард-суффикса."""
+    conf = APP["conf"]
+    models_dir = conf["models_dir"] or ""
+    vals = bat_values()
+    active_path = os.path.normpath(vals.get("model") or "").lower()
+    alias = vals.get("alias") or ""
+    out, used = {}, set()
+    for m in catalog.scan_local(models_dir, Weights, ""):
+        if m.get("draft") or m.get("aux"):
+            continue
+        fp = m["first_path"]
+        alias_l = str(alias).strip().lower()
+        if (alias_l and os.path.normpath(fp).lower() == active_path
+                and alias_l in (str(m.get("series") or "") + " " + fp).lower()):
+            pid = _sanitize_preset_id(alias)
+        else:
+            rel = os.path.relpath(fp, models_dir) if models_dir else os.path.basename(fp)
+            base = catalog.series_of(os.path.basename(fp))
+            base = re.sub(r"-of-N", "", base, flags=re.I)
+            base = re.sub(r"\.gguf$", "", base, flags=re.I)
+            pid = _sanitize_preset_id(("%s-%s" % (os.path.dirname(rel), base)) if os.path.dirname(rel) else base)
+        base_id, n = pid, 2
+        while pid in used:
+            pid = "%s-%d" % (base_id, n)
+            n += 1
+        used.add(pid)
+        out[os.path.normpath(fp).lower()] = (pid, m)
+    return out
+
+
+def _router_preset_stale(pid, preset_path, entry):
+    """Закэшированный в роутере пресет секции расходится с файлом (параметры
+    перечитаны только при старте процесса роутера)."""
+    if not entry:
+        return True
+    try:
+        sect, cur = [], None
+        for line in open(preset_path, encoding="utf-8"):
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                cur = s[1:-1].strip()
+                continue
+            if cur == pid and s and not s.startswith(";"):
+                sect.append(s)
+        rlines = [l.strip() for l in str(entry.get("preset") or "").splitlines() if l.strip()]
+        if any(l not in rlines for l in sect):
+            return True
+        common_keys = {p["flag"].lstrip("-") for g in engine_settings.GROUPS
+                       if g["id"] in ("cpu", "server", "logging", "router") for p in g["params"]}
+        fkeys = {l.split("=")[0].strip() for l in sect}
+        for l in rlines:
+            k = l.split("=")[0].strip()
+            if k and k not in fkeys and k not in common_keys and k not in ("alias", "model", "port", "host"):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def build_router_preset():
+    """Сгенерировать models-preset.ini: секция на модель, параметры из effective
+    (общие + per-модель профиль). Возвращает (path, {normpath: preset_id})."""
+    preset_path = _preset_path()
+    mapping = router_model_map()
+    lines = ["; Сгенерировано Slate при старте роутера из локальных моделей и",
+              
+               "; per-модель профилей (model-settings.json). Перезаписывается при старте роутера."]
+    bat_model = os.path.normpath(bat_values().get("model") or "").lower()
+    for key, (pid, m) in mapping.items():
+        eff, has_profile = effective_model_values(m["first_path"])
+        if not has_profile and os.path.normpath(m["first_path"]).lower() != bat_model:
+            try:
+                rec = engine_settings.recommend(model_meta_local(m["first_path"]),
+                                                 hardware_profile(), "balanced")
+                for k, v in (rec.get("values") or {}).items():
+                    if not engine_settings.is_common_key(k) and k not in eff:
+                        eff[k] = v
+            except Exception:
+                pass
+        hdr = m.get("header") or {}
+        is_moe = bool(hdr.get("expert_count") or hdr.get("moe_layers"))
+        skip = set()
+        if not is_moe:
+            skip |= {"cpu_moe", "n_cpu_moe", "moe_cache_mib", "moe_cache_cpu_share"}
+   
+        if str(eff.get("spec_type") or "").strip() == "draft-mtp" and not hdr.get("has_mtp"):
+            # draft-mtp работает только с MTP-тензорами самой модели (*.nextn.*);
+            # без них spec-type ломает загрузку - пропускаем, как MoE-флаги у плотных.
+            skip |= {"spec_type", "spec_draft_n_max", "spec_draft_n_min", "spec_draft_p_min", "spec_p_split"}
+        lines.append("")
+        lines.append("[%s]" % pid)
+        lines.append("model = %s" % m["first_path"].replace("\\", "/"))
+        for g in engine_settings.GROUPS:
+            if g["id"] in ("server", "logging", "router"):
+                continue
+            for p in g["params"]:
+                if p["id"] in ("model", "hf_repo", "hf_file", "alias") or p["id"] in skip:
+                    continue
+                v = eff.get(p["id"])
+                v = "" if v is None else str(v).strip()
+                if not v:
+                    continue
+                name = p["flag"].lstrip("-")
+                if p["kind"] == "B1":
+                    if v in ("on", "true", "1", "yes"):
+                        lines.append("%s = true" % name)
+                elif p["kind"] == "B2":
+                    lines.append("%s = %s" % (name, "true" if v == "on" else "false"))
+                else:
+                    lines.append("%s = %s" % (name, v.replace("\\", "/")))
+    text_out = "\n".join(lines) + "\n"
+    try:
+        with open(preset_path, encoding="utf-8") as fh:
+            if fh.read() == text_out:
+                return preset_path, {k: v[0] for k, v in mapping.items()}
+    except OSError:
+        pass
+    tmp = preset_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text_out)
+    os.replace(tmp, preset_path)
+    return preset_path, {k: v[0] for k, v in mapping.items()}
+
+
+def router_models_list(timeout=3.0):
+    """GET /models: список записей либо None. У одиночного сервера записей без status."""
+    conf = APP["conf"]
+    got = fetch(conf["upstream_host"], conf["upstream_port"], "/models", timeout)
+    if not got or got[0] != 200:
+        return None
+    try:
+        j = json.loads(got[1].decode("utf-8", "replace") or "{}")
+    except Exception:
+        return None
+    data = j.get("data") or j.get("models") or []
+    return data if isinstance(data, list) else None
+
+
+def _model_status(entry):
+    st = entry.get("status") if isinstance(entry, dict) else None
+    if isinstance(st, dict):
+        return str(st.get("value") or "").lower()
+    return str(st or "").lower()
+
+
+def is_router_engine():
+    lst = router_models_list()
+    return bool(lst) and any(isinstance(x, dict) and "status" in x for x in lst)
+
+
+def router_loaded_ids(lst=None):
+    if lst is None:
+        lst = router_models_list()
+    return [x.get("id") for x in (lst or [])
+            if isinstance(x, dict) and _model_status(x) == "loaded" and x.get("id")]
+
+
+def router_child_port(timeout=1.5):
+    """Порт child-процесса загруженной модели роутера (из status.args), либо None."""
+    for x in router_models_list(timeout=timeout) or []:
+        if not isinstance(x, dict) or _model_status(x) != "loaded":
+            continue
+        args = (x.get("status") or {}).get("args") or []
+        for i, a in enumerate(args):
+            if a == "--port" and i + 1 < len(args):
+                try:
+                    return int(args[i + 1])
+                except (TypeError, ValueError):
+                    return None
+    return None
+
+
+def start_router_engine(dry_run=False):
+    """Старт ПУСТОГО роутера: preset + router-bat (общие флаги из боевого bat,
+    --models-preset, --no-models-autoload, --models-max 1), запуск как обычно.
+    Модель при этом не грузится - только процесс."""
+    conf = APP["conf"]
+    bat = conf["start_bat"]
+    preset_path, mapping = build_router_preset()
+    plan = {"preset": preset_path, "models": sorted(mapping.values()), "ok": False,
+            "dry_run": bool(dry_run)}
+    if not mapping:
+        plan["error"] = "нет локальных основных моделей для пресета роутера"
+        return plan
+    values = bat_values()
+    rvals = {k: v for k, v in values.items() if engine_settings.is_common_key(k)}
+    for k in ("alias", "model", "hf_repo", "hf_file"):
+        rvals.pop(k, None)
+    rvals["models_preset"] = preset_path
+    rvals["models_autoload"] = "off"
+    rvals["models_max"] = "1"
+    router_bat = (conf.get("router_bat") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "router-engine.bat"))
+    plan["bat"] = router_bat
+    if os.path.exists(bat):
+        text, codec = engine_settings.read_bat_text(bat)
+        rendered = engine_settings.render_bat(rvals, text, exe=conf["engine_exe"])
+    else:
+        codec = "utf-8"
+        rendered = engine_settings.render_bat(rvals, "@echo off\r\n", exe=conf["engine_exe"])
+    # Шапка роутерного bat - своя, а не унаследованная от шаблона одиночного
+    # start-engine.bat: render_bat сохраняет комментарии исходного текста.
+    _eol = "\r\n" if "\r\n" in rendered else "\n"
+    _rlines = rendered.splitlines()
+    _idx = next((i for i, l in enumerate(_rlines) if "llama-server" in l.lower()), 1)
+    _header = [
+        "@echo off",
+        "rem ============================================================",
+        "rem  Роутер llama.cpp: один процесс, модели из models-preset.ini,",
+        "rem  --models-max 1. Сгенерировано Slate из общих флагов start-engine.bat;",
+        "rem  файл перезаписывается при каждом старте роутера - правки сюда не вносить.",
+        "rem  API роутера: http://127.0.0.1:%s/v1 (нужен Authorization: Bearer из C:/llama/api.key)" % conf["upstream_port"],
+        "rem  Slate (прокси): http://127.0.0.1:8090/",
+        "rem  Модель не грузится при старте роутера: /models/load (Slate: кнопка загрузки).",
+        "rem ============================================================",
+    ]
+    rendered = _eol.join(_header + _rlines[_idx:]) + _eol
+    with open(router_bat, "w", encoding=codec, newline="") as fh:
+        fh.write(rendered)
+    if dry_run:
+        return plan
+    cur = engine_settings.current_from_process()
+    waited_clear = 0
+    while cur and cur.get("pid") and waited_clear < 30:
+        # Остановленный Slate движок (роутер+воркер) может ещё завершаться:
+        # ждём, пока процесс реально исчезнет, а не отказываемся с первого взгляда.
+        time.sleep(1)
+        waited_clear += 1
+        cur = engine_settings.current_from_process()
+    plan["waited_clear_s"] = waited_clear
+    if cur and cur.get("pid"):
+        plan["error"] = "движок уже работает (pid %s); роутер поверх не стартуем" % cur["pid"]
+        return plan
+    import shutil
+    pythonw = shutil.which("pythonw") or os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine-start.pyw")
+    cwd = os.path.dirname(os.path.abspath(bat)).replace("'", "")
+    ps = ("$a=@{CommandLine='\"%s\" \"%s\" \"%s\"';CurrentDirectory='%s'};"
+          "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $a;"
+          "Write-Output $r.ReturnValue" % (pythonw, launcher, router_bat, cwd))
+    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                         capture_output=True, text=True, timeout=30)
+    plan["wmi"] = (out.stdout or "").strip()
+    waited, status = 0.0, ""
+    while waited < 90:
+        got = fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0)
+        if got and got[0] == 200:
+            try:
+                status = json.loads(got[1].decode("utf-8", "replace")).get("status", "ok")
+            except Exception:
+                status = "ok"
+            break
+        time.sleep(1.0)
+        waited += 1.0
+    plan.update({"health": status, "waited_s": waited, "ok": bool(status)})
+    if not status:
+        plan["error"] = "роутер не ответил за 90 с (проверьте models-preset.ini и лог движка)"
+    return plan
+
+
+def load_router_model(path):
+    """Загрузить модель в роутере: сначала выгрузить загруженные отличные, потом
+    /models/load выбранной. Движок остановлен -> сначала пустой роутер.
+    Одиночный режим -> существующий switch_model."""
+    conf = APP["conf"]
+    host, port = conf["upstream_host"], conf["upstream_port"]
+    target = os.path.normpath(str(path or "").strip())
+    plan = {"path": target, "ok": False, "id": "", "unloaded": [], "mode": "router"}
+    if not target.lower().endswith(".gguf") or not os.path.isfile(target):
+        plan["error"] = "файл модели не найден: %s" % (path or "")
+        return plan
+    if engine_settings._looks_draft(target) or engine_settings._looks_aux(target):
+        plan["error"] = "это не основная модель (draft/вспомогательный файл): %s" % target
+        return plan
+    _before = None
+    try:
+        with open(_preset_path(), encoding="utf-8") as fh:
+            _before = fh.read()
+    except OSError:
+        pass
+    _pp, mapping = build_router_preset()
+    try:
+        with open(_pp, encoding="utf-8") as fh:
+            preset_changed = fh.read() != _before
+    except OSError:
+        preset_changed = True
+    pid = mapping.get(target.lower())
+    if not pid:
+        plan["error"] = "модель не входит в локальный список основных моделей"
+        return plan
+    plan["id"] = pid
+    if not fetch(host, port, "/health", 2.0):
+        st = start_router_engine()
+        plan["start"] = st
+        if not st.get("ok"):
+            plan["error"] = st.get("error") or "роутер не запустился"
+            return plan
+    elif not is_router_engine():
+        res = switch_model(target)
+        plan.update(res)
+        plan["mode"] = "single"
+        return plan
+    ids_now = [x.get("id") for x in (router_models_list() or []) if isinstance(x, dict)]
+    if pid not in ids_now or preset_changed:
+        # движок ещё не знает модель или пресет изменился: просим пересканировать
+        plan["reload_tried"] = True
+        post_json(host, port, "/models/reload", {}, timeout=30)
+        ids_now = [x.get("id") for x in (router_models_list() or []) if isinstance(x, dict)]
+    entry_now = next((x for x in (router_models_list() or [])
+                      if isinstance(x, dict) and x.get("id") == pid), None)
+    if pid not in ids_now or _router_preset_stale(pid, _pp, entry_now):
+        # с актуальным пресетом (старт пустого роутера - доли секунды)
+        plan["unloaded"] = list(router_loaded_ids())
+        stop_engine()
+        st = start_router_engine()
+        plan["router_restarted"] = True
+        plan["start"] = st
+        if not st.get("ok"):
+            plan["error"] = st.get("error") or "роутер не перезапустился с новым пресетом"
+            return plan
+    for other in list(router_loaded_ids()):
+        if other == pid:
+            continue
+        post_json(host, port, "/models/unload", {"model": other}, timeout=60)
+        plan["unloaded"].append(other)
+        waited = 0.0
+        while waited < 60 and other in router_loaded_ids():
+            time.sleep(1.0)
+            waited += 1.0
+    if pid in router_loaded_ids():
+        plan["ok"] = True
+        plan["already"] = True
+        return plan
+    status, body = post_json(host, port, "/models/load", {"model": pid}, timeout=180)
+    if status not in (200, 201, 204):
+        plan["error"] = "router /models/load вернул %s: %s" % (status, (body or {}).get("error") or body)
+        return plan
+    waited = 0.0
+    while waited < 180:
+        if pid in router_loaded_ids():
+            plan["ok"] = True
+            break
+        st = ""
+        for x in router_models_list() or []:
+            if isinstance(x, dict) and x.get("id") == pid:
+                st = _model_status(x)
+                break
+        if st in ("error", "failed"):
+            plan["error"] = "роутер сообщил ошибку загрузки модели %s (статус %s); детали в логе движка" % (pid, st)
+            return plan
+        time.sleep(2.0)
+        waited += 2.0
+    if not plan["ok"]:
+        plan["error"] = "модель %s не дошла до статуса loaded за 180 с" % pid
+    return plan
+
+
+def unload_router_models():
+    """Выгрузить все модели роутера, процесс не трогать. None - не роутер."""
+    if not is_router_engine():
+        return None
+    conf = APP["conf"]
+    host, port = conf["upstream_host"], conf["upstream_port"]
+    unloaded = []
+    for mid in list(router_loaded_ids()):
+        post_json(host, port, "/models/unload", {"model": mid}, timeout=60)
+        unloaded.append(mid)
+    waited = 0.0
+    while waited < 60 and router_loaded_ids():
+        time.sleep(1.0)
+        waited += 1.0
+    return {"ok": not router_loaded_ids(), "unloaded": unloaded, "mode": "router"}
+
+
+def post_json(host, port, path, obj, timeout=120.0):
+    """POST к llama-server с ключом из api.key: (status, json|None)."""
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        headers = {"Content-Type": "application/json", "Accept": "application/json", "Connection": "close"}
+        key = api_key()
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        payload = json.dumps(obj).encode("utf-8")
+        conn.request("POST", path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        conn.close()
+        try:
+            return resp.status, json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:
+            return resp.status, {"raw": raw[:400].decode("utf-8", "replace")}
+    except Exception as exc:
+        return None, {"error": str(exc)}
+
+
+def warm_engine():
+    """Короткий запрос, чтобы движок поднял веса в VRAM (после старта или сна)."""
+    host, port = APP["conf"]["upstream_host"], APP["conf"]["upstream_port"]
+    status, body = post_json(host, port, "/v1/chat/completions",
+                             {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 1},
+                             timeout=300.0)
+    ms = (body.get("timings") or {}) if isinstance(body, dict) else {}
+    return {"status": status, "ok": status == 200,
+            "load_ms": ms.get("prompt_ms") or ms.get("predicted_ms"),
+            "error": None if status == 200 else (body.get("error") if isinstance(body, dict) else None)}
+
+
+# -------------------------------------------------------------------- server
+
+# кэш разбора репозиториев: id -> (время, строка с вердиктом). Детали HF тяжёлые,
+# а листать каталог можно многократно - второй раз страница открывается мгновенно.
+_ANNOT_CACHE = {}
+_ANNOT_TTL = 1800.0
+
+# HF: 500 запросов за 5 минут на анонимного клиента (RateLimit-Policy: q=500;w=300).
+# Держим собственный счётчик с запасом, чтобы каталог не отваливался целиком.
+_HF_BUDGET = {"start": 0.0, "used": 0}
+_HF_LIMIT = 450
+_HF_WINDOW = 300.0
+
+
+def _hf_budget_left():
+    now = time.time()
+    if now - _HF_BUDGET["start"] > _HF_WINDOW:
+        _HF_BUDGET["start"], _HF_BUDGET["used"] = now, 0
+    return max(0, _HF_LIMIT - _HF_BUDGET["used"])
+
+APP = {}
+
+
+class Sse1(Sse):
+    def __init__(self, handler):
+        Sse.__init__(self, handler)
+        self.dead = False
+
+    def send(self, payload):
+        try:
+            Sse.send(self, payload)
+        except Exception:
+            self.dead = True
+            raise
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "Slate/0.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # -------------------------------------------------------------- вспомогательное
+    def _json(self, obj, status=200):
+        raw = json.dumps(obj, default=float).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _static(self, rel):
+        path = os.path.normpath(os.path.join(APP["conf"]["web_dir"], rel))
+        if not path.startswith(os.path.normpath(APP["conf"]["web_dir"])) or not os.path.isfile(path):
+            return self._json({"error": {"message": "not found: " + rel}}, 404)
+        ext = os.path.splitext(path)[1].lower()
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        self.send_response(200)
+        self.send_header("Content-Type", TYPES.get(ext, "application/octet-stream"))
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _sse_head(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.flush()
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        return self.rfile.read(n) if n > 0 else (b"" if self.headers.get("Transfer-Encoding") is None else b"")
+
+    # ------------------------------------------------------------------------ routes
+    def do_GET(self):
+        self.route(b"")
+
+    def do_HEAD(self):
+        self.route(b"")
+
+    def do_POST(self):
+        self.route(self._body())
+
+    def do_PUT(self):
+        self.route(self._body())
+
+    def do_PATCH(self):
+        self.route(self._body())
+
+    def do_DELETE(self):
+        self.route(self._body())
+
+    def do_OPTIONS(self):
+        self.route(b"")
+
+    def route(self, body):
+        url = urllib.parse.urlsplit(self.path)
+        path = url.path
+        q = urllib.parse.parse_qs(url.query)
+        # CSRF: движок теперь требует ключ, но Slate подставляет его сам, поэтому
+        # любая открытая в браузере страница могла бы через нас дергать модель.
+        # Браузер всегда шлёт Origin на POST - пускаем только свои адреса.
+        origin = self.headers.get("Origin")
+        if origin and self.command in ("POST", "PUT", "PATCH", "DELETE"):
+            host, port = APP["conf"]["listen_host"], APP["conf"]["listen_port"]
+            ok = {"http://%s:%s" % (h, port) for h in (host, "localhost", "127.0.0.1")}
+            if origin.rstrip("/") not in ok:
+                return self._json({"error": {"message": "cross-origin запрос запрещён: " + origin,
+                                             "type": "forbidden", "code": 403}}, 403)
+        if path in ("/", "/index.html"):
+            return self._static("index.html")
+        if path.startswith("/web/"):
+            return self._static(path[5:])
+        if path.startswith("/fonts/"):
+            return self._static("fonts/" + path[7:])
+        if path == "/favicon.ico":
+            return self._static("favicon-32.png")
+        if path == "/api":
+            return self._static("api.html")
+        if path == "/models":
+            return self._static("models.html")
+        if path == "/settings":
+            return self._static("settings.html")
+        if path == "/setup":
+            return self._static("setup.html")
+        if path == "/api/state/stream":
+            return self.stream_state()
+        if path == "/api/logs/stream":
+            return self.stream_logs(q)
+        if path == "/api/state":
+            return self._json(APP["state"].build())
+        if path == "/api/engine/router-state":
+            return self.api_router_state()
+        if path == "/api/logs":
+            d = APP["logs"].since(0)
+            return self._json({"instance_id": d["instance_id"], "lines": d["lines"]})
+        if path in ("/api-monitor", "/monitor"):
+            return self._static("monitor.html")
+        if path == "/api/monitor/clear" and self.command == "POST":
+            APP["trans"].clear()
+            return self._json({"ok": True})
+        if path == "/api/monitor":
+            rid = (q.get("id") or [""])[0]
+            if not rid:
+                return self._json(APP["trans"].list())
+            d = APP["trans"].get(rid)
+            if not d:
+                return self._json({"error": {"message": "нет такой записи: " + rid, "code": 404}}, 404)
+            return self._json(d)
+        if path == "/api/reqlog":
+            rows = APP["reqs"].snapshot()[0]
+            return self._json({"requests": rows})
+        if path == "/api/pricing" and self.command == "POST":
+            try:
+                cost = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                return self._json({"error": {"message": "bad json"}}, 400)
+            with APP["reqs"].lock:
+                APP["reqs"].cost = {k: v for k, v in cost.items() if isinstance(v, (int, float, type(None)))}
+            APP["save_state"]()
+            return self._json({"ok": True})
+        if path == "/api/totals-reset" and self.command == "POST":
+            with APP["reqs"].lock:
+                for k in APP["reqs"].t:
+                    APP["reqs"].t[k] = 0.0
+                APP["reqs"].started = time.time()
+            return self._json({"ok": True})
+        if path in ("/api/logs-dir",):
+            return self._json({"log_file": APP["conf"]["log_file"]})
+        if path == "/api/settings":
+            return self.api_settings()
+        if path == "/api/settings/preview" and self.command == "POST":
+            return self.api_settings_preview(body)
+        if path == "/api/settings/save-draft" and self.command == "POST":
+            return self.api_settings_save(body)
+        if path == "/api/settings/model-profile" and self.command == "POST":
+            return self.api_settings_model_profile(body)
+        if path == "/api/settings/apply" and self.command == "POST":
+            return self.api_settings_apply(body)
+        if path == "/api/settings/restart" and self.command == "POST":
+            return self.api_settings_restart(body)
+        if path == "/api/settings/api-key":
+            return self.api_key_info()
+        if path == "/api/settings/api-key/issue" and self.command == "POST":
+            return self.api_key_issue(body)
+        if path == "/api/engine/control" and self.command == "POST":
+            return self.api_engine_control(body)
+        if path == "/api/setup/profile":
+            return self.api_setup_profile()
+        if path == "/api/setup/recommend" and self.command == "POST":
+            return self.api_setup_recommend(body)
+        if path == "/api/catalog/local":
+            return self.api_catalog_local()
+        if path == "/api/catalog/search":
+            return self.api_catalog_search(q)
+        if path == "/api/catalog/candidates":
+            return self.api_catalog_candidates(q)
+        if path == "/api/catalog/window":
+            return self.api_catalog_window(q)
+        if path == "/api/catalog/annotate" and self.command == "POST":
+            return self.api_catalog_annotate(body)
+        if path == "/api/catalog/model":
+            return self.api_catalog_model(q)
+        if path == "/api/catalog/downloads":
+            return self._json({"jobs": APP["downloads"].list()})
+        if path == "/api/catalog/download" and self.command == "POST":
+            return self.api_catalog_download(body)
+        if path == "/api/catalog/download/cancel" and self.command == "POST":
+            return self.api_catalog_cancel(body)
+        if path == "/api/catalog/delete-local" and self.command == "POST":
+            return self.api_catalog_delete(body)
+        if path.startswith(PROXY_PREFIX):
+            return APP["proxy"].handle(self, path, body)
+        return self._json({"error": {"message": "not found", "type": "not_found_error", "code": 404}}, 404)
+
+    # ------------------------------------------------------- settings API
+    @staticmethod
+    def _body_json(body):
+        try:
+            obj = json.loads((body or b"").decode("utf-8") or "{}")
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return None
+
+    def _settings_result(self, values, confirm=False):
+        bat, exe = APP["conf"]["start_bat"], APP["conf"]["engine_exe"]
+        if os.path.exists(bat):
+            return engine_settings.apply_bat(bat, values, confirm=confirm, exe=exe)
+        new_text = engine_settings.render_bat(values, "", exe)
+        return {"diff": "", "changed": True, "bat_text": new_text,
+                "command": engine_settings.command_text(values, exe),
+                "chunks": engine_settings.build_chunks(values), "missing_bat": True}
+
+    def api_settings(self):
+        bat = APP["conf"]["start_bat"]
+        bat_info = {"path": bat, "exists": os.path.exists(bat), "values": {}, "unknown": []}
+        if bat_info["exists"]:
+            try:
+                text, _codec = engine_settings.read_bat_text(bat)
+                vals, unknown = engine_settings.parse_bat(text)
+                bat_info.update({"values": vals, "unknown": unknown,
+                                 "mtime": os.path.getmtime(bat)})
+            except Exception as exc:
+                bat_info["error"] = str(exc)
+        draft = None
+        try:
+            with open(APP["conf"]["settings_file"], encoding="utf-8") as fh:
+                draft = json.load(fh)
+        except Exception:
+            draft = None
+        return self._json({"schema": engine_settings.schema_public(), "bat": bat_info,
+                           "running": engine_settings.current_from_process(),
+                           "draft": draft, "exe": APP["conf"]["engine_exe"],
+                           "model_meta": engine_settings.load_model_meta(APP["conf"]["model_settings_file"]),
+                           "upstream_port": APP["conf"]["upstream_port"]})
+
+    def api_settings_preview(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        values = obj.get("values") or {}
+        errors, warnings = engine_settings.validate(values, APP["conf"]["upstream_port"], gpu_count=machine_info().get("gpu_count") or None)
+        res = self._settings_result(values)
+        return self._json({"command": res["command"], "chunks": res["chunks"],
+                           "bat_text": res["bat_text"], "diff": res["diff"],
+                           "changed": res["changed"], "errors": errors, "warnings": warnings})
+
+    def api_settings_save(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        values = obj.get("values") or {}
+        errors, warnings = engine_settings.validate(values, APP["conf"]["upstream_port"], gpu_count=machine_info().get("gpu_count") or None)
+        if errors:
+            return self._json({"error": {"message": "; ".join(errors)}, "errors": errors}, 400)
+        with open(APP["conf"]["settings_file"], "w", encoding="utf-8") as fh:
+            json.dump({"values": values, "saved_at": time.time()}, fh, ensure_ascii=False, indent=1)
+        # Черновик пишется только в slate.settings.json и ниоткуда автоматически
+        # не применяется. В per-модельный профиль (model-settings.json) значения
+        # кладут api_settings_apply и api/settings/model-profile.
+        return self._json({"ok": True, "warnings": warnings, "profile_saved": False})
+
+    def api_settings_model_profile(self, body):
+        """Сохранить настройки для конкретной модели (метаданные, без записи в bat).
+
+        Общие ключи при этом обновляют общий слой; per-модель кладутся в
+        профиль модели и удаляются вместе с ней (см. catalog/delete-local)."""
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        path = os.path.normpath(str(obj.get("path") or ""))
+        if not path.lower().endswith(".gguf") or not os.path.isfile(path):
+            return self._json({"error": {"message": "файл модели не найден: %s" % (obj.get("path") or "")}}, 400)
+        values = dict(obj.get("values") or {})
+        values["model"] = path
+        values["hf_repo"] = ""
+        errors, warnings = engine_settings.validate(values, APP["conf"]["upstream_port"], gpu_count=machine_info().get("gpu_count") or None)
+        if errors:
+            return self._json({"error": {"message": "; ".join(errors)}, "errors": errors}, 400)
+        entry = engine_settings.put_model_profile(APP["conf"]["model_settings_file"], path, values)
+        return self._json({"ok": True, "warnings": warnings,
+                           "profile": {"model": entry.get("model"), "values": entry.get("values") or {}}})
+
+    def api_settings_apply(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        values = obj.get("values") or {}
+        errors, warnings = engine_settings.validate(values, APP["conf"]["upstream_port"], gpu_count=machine_info().get("gpu_count") or None)
+        if errors:
+            return self._json({"error": {"message": "; ".join(errors)}, "errors": errors,
+                               "warnings": warnings}, 400)
+        res = self._settings_result(values, confirm=bool(obj.get("confirm")))
+        if obj.get("confirm") and res.get("backup"):
+            self.api_settings_save(json.dumps({"values": values}).encode("utf-8"))
+            try:
+                engine_settings.put_model_profile(
+                    APP["conf"]["model_settings_file"], values.get("model"), values)
+            except Exception:
+                pass
+        return self._json({"ok": True, "backup": res.get("backup"), "changed": res["changed"],
+                           "diff": res["diff"], "command": res["command"],
+                           "errors": errors, "warnings": warnings})
+
+    def api_settings_restart(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if obj.get("dry_run"):
+            return self._json(restart_engine(dry_run=True))
+        if not obj.get("confirm"):
+            return self._json({"error": {"message": "нужно явное подтверждение (confirm)"}}, 400)
+        return self._json(restart_engine(dry_run=False))
+
+    def api_key_info(self):
+        key = api_key()
+        return self._json({"exists": bool(key), "key": key})
+
+    def api_key_issue(self, body):
+        """Создать ключ (если нет) или отозвать текущий и выпустить новый.
+        Новый ключ сразу пишется в api.key и подхватывается Slate; движок
+        применит его только после своего перезапуска."""
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        action = obj.get("action")
+        if action not in ("create", "rotate"):
+            return self._json({"error": {"message": "action: create|rotate"}}, 400)
+        if action == "create" and api_key():
+            return self._json({"error": {"message": "ключ уже существует"}}, 409)
+        value = new_api_key()
+        try:
+            set_api_key(value)
+        except Exception as exc:
+            return self._json({"error": {"message": "не удалось записать ключ: %s" % exc}}, 500)
+        return self._json({"key": value, "exists": True})
+
+    def api_router_state(self):
+        """Роутер ли движок и какие модели загружены (id пресета -> путь на диске)."""
+        conf = APP["conf"]
+        if not fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0):
+            return self._json({"router": False, "loaded": [], "up": False})
+        lst = router_models_list()
+        router = bool(lst) and any(isinstance(x, dict) and "status" in x for x in lst)
+        loaded = []
+        if router:
+            by_id = {pid: m["first_path"] for pid, m in router_model_map().values()}
+            for mid in router_loaded_ids(lst):
+                loaded.append({"id": mid, "path": by_id.get(mid, "")})
+        return self._json({"router": router, "loaded": loaded, "up": True})
+
+    def api_engine_control(self, body):
+        """Кнопки главной панели: start / stop / restart / warm / unload.
+
+        Опасные действия (stop, restart, unload) требуют confirm=true: страница
+        спрашивает пользователя и только потом шлёт запрос. Модель в llama.cpp
+        b13146 нельзя выгрузить отдельно от процесса, поэтому unload = stop с
+        отдельным именем и другим текстом ответа."""
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        action = (obj.get("action") or "").strip().lower()
+        confirm = bool(obj.get("confirm"))
+        host, port = APP["conf"]["upstream_host"], APP["conf"]["upstream_port"]
+        up = bool(fetch(host, port, "/health", 2.0))
+        if action == "start":
+            if up:
+                return self._json({"ok": True, "action": action, "already": True,
+                                   "state": "running"})
+            res = restart_engine(dry_run=False)
+            return self._json({"ok": bool(res.get("ok")), "action": action, "state": "started"
+                               if res.get("ok") else "failed", "waited_s": res.get("waited_s"),
+                               "error": res.get("error") or (None if res.get("ok") else
+                                                             res.get("health") or "движок не ответил")})
+        if action in ("stop", "unload"):
+            if not confirm:
+                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+            if action == "unload":
+                ures = unload_router_models()
+                if ures is not None:
+                    ures.update({"action": action, "state": "unloaded" if ures.get("ok") else "failed"})
+                    return self._json(ures)
+            res = stop_engine(dry_run=bool(obj.get("dry_run")))
+            res.update({"ok": True, "action": action,
+                        "state": "dry-run" if res.get("dry_run") else
+                                 "stopped" if res.get("stopped") else "already-stopped"})
+            if action == "unload":
+                res["note"] = ("llama.cpp не умеет выгружать модель из живого процесса: "
+                               "движок остановлен, VRAM и RAM свободны")
+            return self._json(res)
+        if action == "restart":
+            if not confirm:
+                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+            res = restart_engine(dry_run=False)
+            return self._json({"ok": bool(res.get("ok")), "action": action,
+                               "state": "restarted" if res.get("ok") else "failed",
+                               "old_pid": res.get("old_pid"), "waited_s": res.get("waited_s"),
+                               "error": res.get("error") or (None if res.get("ok") else
+                                                             res.get("health") or "движок не ответил")})
+        if action == "switch":
+            if not confirm:
+                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+            res = switch_model(obj.get("path") or "")
+            code = 200 if res.get("ok") else 409
+            err = res.get("error") or ""
+            if not res.get("ok") and ("не найден" in err or "вне папки" in err):
+                code = 400
+            return self._json({"ok": bool(res.get("ok")), "action": action,
+                               "state": "switched" if res.get("ok") else "failed",
+                               "path": res.get("path"), "old_path": res.get("old_path"),
+                               "unloaded": bool(res.get("unloaded")),
+                               "already": bool(res.get("already")),
+                               "backup": res.get("backup"), "warnings": res.get("warnings"),
+                               "error": err}, code)
+        if action == "start-router":
+            if not confirm:
+                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+            if up:
+                return self._json({"ok": True, "action": action, "already": True,
+                                   "state": "running", "router": is_router_engine()})
+            res = start_router_engine(dry_run=bool(obj.get("dry_run")))
+            return self._json({"ok": bool(res.get("ok")), "action": action,
+                               "state": "router" if res.get("ok") else "failed",
+                               "models": res.get("models"), "waited_s": res.get("waited_s"),
+                               "error": res.get("error")}, 200 if res.get("ok") else 409)
+        if action == "load":
+            if not confirm:
+                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+            res = load_router_model(obj.get("path") or "")
+            return self._json({"ok": bool(res.get("ok")), "action": action,
+                               "state": "loaded" if res.get("ok") else "failed",
+                               "id": res.get("id"), "mode": res.get("mode"),
+                               "unloaded": res.get("unloaded") or [],
+                               "error": res.get("error") or ""},
+                              200 if res.get("ok") else 409)
+        if action == "warm":
+            if not up:
+                start = restart_engine(dry_run=False)
+                if not start.get("ok"):
+                    return self._json({"ok": False, "action": action, "state": "failed",
+                                       "error": start.get("error") or "движок не поднялся"}, 409)
+            return self._json({"ok": True, "action": action, "state": "warm", **warm_engine()})
+        return self._json({"error": {"message": "неизвестное действие: " + (action or "(пусто)")}}, 400)
+
+    # ------------------------------------------------------- setup API
+    def api_setup_profile(self):
+        st = APP["state"]
+        props = st.props or {}
+        factors = {k: {"vram_factor": v["vram_factor"], "reserve_gib": v["reserve_gib"],
+                       "ctx_cap": v["ctx_cap"]}
+                   for k, v in engine_settings.MODES.items()}
+        return self._json({"profile": hardware_profile(), "mode_factors": factors,
+                           "current": {"model_path": props.get("model_path") or "",
+                                       "build": props.get("build_info") or "",
+                                       "n_ctx": props.get("n_ctx") or 0,
+                                       "model_alias": props.get("model_alias") or ""}})
+
+    def api_setup_recommend(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        mode = obj.get("mode") or "balanced"
+        spec = obj.get("model") or {"kind": "current"}
+        kind = spec.get("kind") or "current"
+        try:
+            if kind == "local":
+                path = spec.get("path") or ""
+                if not path or not os.path.isfile(path):
+                    return self._json({"error": {"message": "локальный файл не найден: " + path}}, 400)
+                meta = model_meta_local(path)
+                label = meta["name"] + (" · " + meta["quant"] if meta.get("quant") else "")
+                source = {"model": path, "hf_repo": ""}
+            elif kind == "remote":
+                repo = spec.get("repo") or ""
+                meta, _d = model_meta_remote(repo, spec.get("series") or "", spec.get("quant") or "")
+                label = repo + (" · " + meta["series"] if meta.get("series") else "")
+                hf = repo + (":" + meta["quant"] if meta.get("quant") else "")
+                source = {"model": "", "hf_repo": hf}
+            else:
+                path = (APP["state"].props or {}).get("model_path") or ""
+                if not path or not os.path.isfile(path):
+                    return self._json({"error": {"message": "движок сейчас не отдаёт /props - укажите локальный файл модели"}}, 400)
+                meta = model_meta_local(path)
+                label = meta["name"] + " (текущая)"
+                source = {"model": path, "hf_repo": ""}
+        except ValueError as exc:
+            return self._json({"error": {"message": str(exc)}}, 400)
+        except Exception as exc:
+            return self._json({"error": {"message": "каталог: %s: %s" % (exc.__class__.__name__, exc), "code": 502}}, 502)
+        profile = hardware_profile()
+        rec = engine_settings.recommend(meta, profile, mode)
+        merged = {}
+        bat = APP["conf"]["start_bat"]
+        if os.path.exists(bat):
+            try:
+                text, _codec = engine_settings.read_bat_text(bat)
+                merged, _unk = engine_settings.parse_bat(text)
+            except Exception:
+                merged = {}
+        merged.update(source)
+        merged.update(rec["values"])
+        errors, warnings = engine_settings.validate(merged, APP["conf"]["upstream_port"],
+                                                    gpu_count=profile.get("gpu_count") or None)
+        res = self._settings_result(merged)
+        return self._json({"mode": rec["mode"], "label": rec["label"], "auto": rec["values"],
+                           "values": merged, "notes": rec["notes"],
+                           "warnings": list(rec["warnings"]) + warnings, "errors": errors,
+                           "estimates": rec["estimates"], "model_label": label, "meta": meta,
+                           "command": res["command"], "diff": res["diff"], "bat_text": res["bat_text"],
+                           "changed": res["changed"], "profile": profile})
+    # ------------------------------------------------------- catalog API
+    def api_catalog_local(self):
+        st = APP["state"]
+        active = (st.props or {}).get("model_path") or ""
+        models = catalog.scan_local(APP["conf"]["models_dir"], Weights, active)
+        return self._json({"models": models, "models_dir": APP["conf"]["models_dir"],
+                           "machine": machine_info(), "active_path": active})
+
+    def api_catalog_search(self, q):
+        def one(name, dflt):
+            return (q.get(name) or [dflt])[0]
+        try:
+            limit = min(50, max(1, int(one("limit", "24"))))
+        except ValueError:
+            limit = 24
+        try:
+            res = catalog.search(q=one("q", ""), pipeline=one("pipeline", ""),
+                                 sort=one("sort", "downloads"), cursor=one("cursor", ""),
+                                 limit=limit, gguf_only=one("gguf", "1") not in ("0", "false", "off"))
+        except Exception as exc:
+            return self._json({"error": {"message": "Hugging Face недоступен: %s: %s"
+                                         % (exc.__class__.__name__, exc), "code": 502}}, 502)
+        gi = machine_info()
+        for item in res["items"]:
+            item["machine"] = {"vram_bytes": gi["vram_bytes"], "ram_bytes": gi["ram_bytes"]}
+        return self._json(res)
+
+    def api_catalog_window(self, q):
+        """Окно каталога по популярности/новизне/размеру: только id и цифры, без разбора квантов.
+
+        Так листать можно быстро: HF отдаёт до 1000 моделей за запрос, разбор квантов
+        (тяжёлый) делает отдельный /api/catalog/annotate пачками.
+        """
+        def one(name, dflt):
+            return (q.get(name) or [dflt])[0]
+        try:
+            size = min(1000, max(1, int(one("size", one("limit", "10")))))
+            page = max(0, int(one("page", "0")))
+        except ValueError:
+            size, page = 10, 0
+        need = size * (page + 1)
+        items, cursor, guard = [], one("cursor", ""), 0
+        sort = one("sort", "downloads")
+        if sort == "trend":
+            # «тренды» = вышедшие за 30 дней, отсортированные по загрузкам.
+            # Берём свежие (sort=createdAt), пока не уйдём за границу 30 дней.
+            import time as _t
+            cutoff = _t.time() - 30 * 86400
+
+            def ts(s):
+                try:
+                    return _t.mktime(_t.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S"))
+                except Exception:
+                    return 0.0
+            fresh = []
+            for _ in range(4):
+                try:
+                    res = catalog.search(q=one("q", ""), pipeline=one("pipeline", "text-generation"),
+                                         sort="createdAt", cursor=cursor, limit=1000, gguf_only=True)
+                except Exception as exc:
+                    return self._json({"error": {"message": "Hugging Face: %s: %s"
+                                                 % (exc.__class__.__name__, exc), "code": 502}}, 502)
+                part = res.get("items") or []
+                fresh += part
+                cursor = res.get("next_cursor") or ""
+                if not part or not cursor:
+                    break
+                if ts(part[-1].get("created_at")) < cutoff:
+                    break
+            fresh = [i for i in fresh if ts(i.get("created_at")) >= cutoff]
+            fresh.sort(key=lambda i: -(i.get("downloads") or 0))
+            window = fresh[page * size:(page + 1) * size]
+            return self._json({
+                "page": page, "size": size, "has_next": len(fresh) > (page + 1) * size,
+                "items": [{"id": i.get("id"), "downloads": i.get("downloads") or 0,
+                           "created_at": i.get("created_at") or "",
+                           "pipeline": i.get("pipeline") or "",
+                           "license": i.get("license") or "",
+                           "likes": i.get("likes") or 0} for i in window]})
+        while len(items) < need and guard < 20:
+            try:
+                res = catalog.search(q=one("q", ""), pipeline=one("pipeline", "text-generation"),
+                                     sort=one("sort", "downloads"), cursor=cursor,
+                                     limit=min(1000, need - len(items)), gguf_only=True)
+            except Exception as exc:
+                return self._json({"error": {"message": "Hugging Face: %s: %s"
+                                             % (exc.__class__.__name__, exc), "code": 502}}, 502)
+            part = res.get("items") or []
+            items += part
+            cursor = res.get("next_cursor") or ""
+            guard += 1
+            if not part or not cursor:
+                break
+        window = items[page * size:(page + 1) * size]
+        return self._json({
+            "page": page, "size": size,
+            "has_next": len(items) > (page + 1) * size or bool(cursor),
+            "items": [{"id": i.get("id"), "downloads": i.get("downloads") or 0,
+                       "created_at": i.get("created_at") or "",
+                       "pipeline": i.get("pipeline") or "",
+                       "license": i.get("license") or "",
+                       "likes": i.get("likes") or 0} for i in window]})
+
+    def api_catalog_annotate(self, body):
+        """Разобрать пачку репозиториев: лучший квант под эту машину + вердикт."""
+        import concurrent.futures
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        repos = [r for r in (obj.get("repos") or []) if isinstance(r, str) and catalog.valid_repo(r)][:100]
+        gi = machine_info()
+        now = time.time()
+        out = []
+        todo = []
+        for repo in repos:
+            hit = _ANNOT_CACHE.get(repo)
+            if hit and now - hit[0] < _ANNOT_TTL:
+                out.append(hit[1])
+            else:
+                todo.append(repo)
+
+        # HF пускает 500 запросов за 5 минут: бюджет на разбор, чтобы не ловить 429
+        spare = _hf_budget_left()
+        if len(todo) > spare:
+            for repo in todo[spare:]:
+                out.append({"id": repo, "downloads": 0, "created_at": "", "verdict": "unknown",
+                            "best": None, "quants": 0, "pipeline": "", "license": "", "gated": False,
+                            "error": "лимит Hugging Face: 500 запросов за 5 минут"})
+            todo = todo[:spare]
+
+        def one_repo(repo):
+            row = {"id": repo, "downloads": 0, "created_at": "", "verdict": "none", "best": None,
+                   "quants": 0, "error": "", "pipeline": "", "license": "", "gated": False}
+            try:
+                d = catalog.detail(repo)
+            except Exception as exc:
+                row["error"] = "%s: %s" % (exc.__class__.__name__, exc)
+                return row
+            groups = d.get("groups") or []
+            in_vram, in_ram = None, None
+            for g in groups:
+                kv = catalog.kv_estimate(g["total_size"])
+                kind, text, tone = catalog.fit_hint(g["total_size"], gi["vram_bytes"],
+                                                    gi["ram_bytes"], kv)
+                g["fit"] = [kind, text, tone]
+                if tone == "ok" and in_vram is None:
+                    in_vram = g
+                if tone == "warn" and kind == "ram" and in_ram is None:
+                    in_ram = g
+            best = in_vram or in_ram or (groups[-1] if groups else None)
+            if best is not None:
+                kind, text, tone = best["fit"]
+                row["best"] = {"series": best["series"], "quant": best["quant"],
+                               "size": best["total_size"], "fit": best["fit"]}
+                row["verdict"] = ("vram" if tone == "ok" else
+                                  "fit" if kind == "ram" else
+                                  "mmap" if kind == "mmap" else "big")
+            row["quants"] = len(groups)
+            row["pipeline"] = d.get("pipeline") or ""
+            row["license"] = d.get("license") or ""
+            row["gated"] = bool(d.get("gated"))
+            row["downloads"] = d.get("downloads") or 0
+            row["created_at"] = d.get("created_at") or ""
+            # краткое описание из того, что HF отдаёт вместе с файлами
+            arch = d.get("arch") or ""
+            ctx = d.get("context_length") or 0
+            parts = []
+            if arch:
+                parts.append(str(arch))
+            if ctx:
+                parts.append("ctx %sK" % (ctx // 1024 if ctx >= 1024 else ctx))
+            if row["license"]:
+                parts.append(row["license"])
+            n = len(groups)
+            if not n:
+                parts.append("кванты не найдены")
+            else:
+                word = ("квант" if n % 10 == 1 and n % 100 != 11 else
+                        "кванта" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "квантов")
+                parts.append("%d %s" % (n, word))
+            row["summary"] = " · ".join(parts)
+            row["arch"] = arch
+            row["ctx"] = ctx
+            row["quants_word"] = ("квант" if n % 10 == 1 and n % 100 != 11 else
+                                  "кванта" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "квантов") if n else ""
+            return row
+
+        if todo:
+            _HF_BUDGET["used"] += len(todo)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                for row in pool.map(one_repo, todo):
+                    _ANNOT_CACHE[row["id"]] = (now, row)
+                    out.append(row)
+        return self._json({"items": out})
+
+    def api_catalog_candidates(self, q):
+        """Топ каталога (по загрузкам) с лучшим квантом под ЭТУ машину.
+
+        Для каждого репозитория берётся его список файлов и считается тот же fit_hint,
+        что и на странице модели: «влезает» = веса в VRAM или VRAM+RAM, «только mmap» =
+        больше RAM (читается с диска), «не влезает» = не хватает даже с запасом.
+        Лучший квант - самый крупный из тех, что влезают; если не влезает ни один,
+        показывается самый маленький с пометкой mmap.
+        """
+        import concurrent.futures
+
+        def one(name, dflt):
+            return (q.get(name) or [dflt])[0]
+        try:
+            limit = min(50, max(1, int(one("limit", "8"))))
+        except ValueError:
+            limit = 8
+        try:
+            res = catalog.search(q=one("q", ""), pipeline=one("pipeline", "text-generation"),
+                                 sort=one("sort", "downloads"), cursor=one("cursor", ""),
+                                 limit=limit, gguf_only=True)
+        except Exception as exc:
+            return self._json({"error": {"message": "Hugging Face: %s: %s"
+                                         % (exc.__class__.__name__, exc), "code": 502}}, 502)
+        gi = machine_info()
+
+        def annotate(item):
+            row = {"id": item.get("id"), "downloads": item.get("downloads") or 0,
+                   "likes": item.get("likes") or 0, "trending": item.get("trending") or 0,
+                   "created_at": item.get("created_at") or "",
+                   "last_modified": item.get("last_modified") or "",
+                   "pipeline": item.get("pipeline") or "", "license": item.get("license") or "",
+                   "gated": bool(item.get("gated")), "verdict": "none", "best": None,
+                   "error": ""}
+            try:
+                d = catalog.detail(item["id"])
+            except Exception as exc:
+                row["error"] = "%s: %s" % (exc.__class__.__name__, exc)
+                return row
+            groups = d.get("groups") or []
+            in_vram, in_ram = None, None
+            for g in groups:                       # группы уже отсортированы по размеру вниз
+                kv = catalog.kv_estimate(g["total_size"])
+                kind, text, tone = catalog.fit_hint(g["total_size"], gi["vram_bytes"],
+                                                    gi["ram_bytes"], kv)
+                g["fit"] = [kind, text, tone]
+                if tone == "ok" and in_vram is None:
+                    in_vram = g
+                if tone == "warn" and kind == "ram" and in_ram is None:
+                    in_ram = g
+            # приоритет: самый крупный, что целиком в VRAM; иначе самый крупный, что влезает
+            # в VRAM+RAM; иначе самый маленький с пометкой «только mmap»
+            best = in_vram or in_ram
+            if best is None and groups:
+                best = groups[-1]
+            if best is not None:
+                kind, text, tone = best["fit"]
+                row["best"] = {"series": best["series"], "quant": best["quant"],
+                               "size": best["total_size"], "fit": best["fit"]}
+                if tone == "ok":
+                    row["verdict"] = "vram"
+                elif tone == "warn" and kind == "ram":
+                    row["verdict"] = "fit"
+                elif kind == "mmap":
+                    row["verdict"] = "mmap"
+                else:
+                    row["verdict"] = "big"
+            row["quants"] = len(groups)
+            row["context_length"] = d.get("context_length") or 0
+            return row
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            items = list(pool.map(annotate, res["items"]))
+        return self._json({"items": items, "next_cursor": res.get("next_cursor", ""),
+                           "machine": gi})
+
+    def api_catalog_model(self, q):
+        repo = (q.get("repo") or [""])[0]
+        try:
+            d = catalog.detail(repo)
+        except ValueError as exc:
+            return self._json({"error": {"message": str(exc)}}, 400)
+        except Exception as exc:
+            return self._json({"error": {"message": "Hugging Face: %s: %s"
+                                         % (exc.__class__.__name__, exc), "code": 502}}, 502)
+        gi = machine_info()
+        for g in d["groups"]:
+            kv_est = catalog.kv_estimate(g["total_size"])
+            g["kv_est"] = kv_est
+            g["fit"] = list(catalog.fit_hint(g["total_size"], gi["vram_bytes"], gi["ram_bytes"], kv_est))
+        d["machine"] = gi
+        return self._json(d)
+
+    def api_catalog_download(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        try:
+            job = APP["downloads"].start(obj.get("repo") or "", obj.get("files") or [])
+        except ValueError as exc:
+            return self._json({"error": {"message": str(exc)}}, 400)
+        return self._json(job, 201)
+
+    def api_catalog_cancel(self, body):
+        obj = self._body_json(body) or {}
+        return self._json({"ok": APP["downloads"].cancel(obj.get("id") or "")})
+
+    def api_catalog_delete(self, body):
+        obj = self._body_json(body)
+        if obj is None or not obj.get("confirm"):
+            return self._json({"error": {"message": "нужно явное подтверждение (confirm)"}}, 400)
+        base = os.path.normpath(APP["conf"]["models_dir"]).lower()
+        active = (APP["state"].props or {}).get("model_path") or ""
+        deleted, freed = [], 0
+        for raw in obj.get("paths") or []:
+            path = os.path.normpath(str(raw))
+            if not path.lower().startswith(base + os.sep) or not path.lower().endswith(".gguf"):
+                return self._json({"error": {"message": "путь вне models_dir: " + str(raw)}}, 400)
+            if active and os.path.normpath(active).lower() == path.lower():
+                return self._json({"error": {"message": "нельзя удалить активную модель: " + str(raw)}}, 400)
+            if active and os.path.dirname(path).lower() == os.path.dirname(os.path.normpath(active)).lower() \
+                    and catalog.series_of(os.path.basename(path)).lower() == catalog.series_of(os.path.basename(active)).lower():
+                return self._json({"error": {"message": "нельзя удалить серию активной модели"}}, 400)
+        for raw in obj.get("paths") or []:
+            path = os.path.normpath(str(raw))
+            if os.path.isfile(path):
+                freed += os.path.getsize(path)
+                os.remove(path)
+                deleted.append(path)
+        dropped_settings = 0
+        if deleted:
+            try:
+                dropped_settings = engine_settings.drop_model_profiles(
+                    APP["conf"]["model_settings_file"], deleted)
+            except Exception:
+                pass
+        return self._json({"ok": True, "deleted": deleted, "freed_bytes": freed,
+                           "dropped_model_settings": dropped_settings})
+
+    # ------------------------------------------------------------------ SSE handlers
+    def stream_state(self):
+        self._sse_head()
+        client = Sse1(self)
+        if not APP["bcast"].add(client):
+            client.send(sse_format({"error": "too many clients"}))
+            return
+        try:
+            client.send(sse_format(APP["state"].build()))    # первый кадр сразу, как в Basalt
+            while not client.dead:
+                time.sleep(0.5)
+        except Exception:
+            pass
+        finally:
+            APP["bcast"].remove(client)
+
+    def stream_logs(self, q):
+        self._sse_head()
+        after = int(q.get("after", ["0"])[0] or 0) if q.get("after") else 0
+        instance = (q.get("instance") or [""])[0]
+        cur = after
+        try:
+            while True:
+                d = APP["logs"].since(cur)
+                if d["lines"] or (instance and d["instance_id"] != instance):
+                    payload = dict(d)
+                    payload["reset"] = payload["reset"] or (bool(instance) and d["instance_id"] != instance)
+                    self.wfile.write(sse_format(payload))
+                    self.wfile.flush()
+                    cur = d["next"]
+                    instance = d["instance_id"]
+                time.sleep(0.35)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class Publisher(threading.Thread):
+    def __init__(self, state, bcast):
+        threading.Thread.__init__(self, daemon=True)
+        self.state, self.bcast = state, bcast
+
+    def run(self):
+        while True:
+            try:
+                if self.bcast.clients:
+                    self.bcast.emit(sse_format(self.state.build()))
+            except Exception as exc:
+                warn_once("state", "snapshot: %s: %s" % (exc.__class__.__name__, exc))
+            time.sleep(1.0)
+
+
+# ----------------------------------------------------------------- persistence
+
+def load_state(reqs):
+    d = state_read(CONF["state_file"])
+    with reqs.lock:
+        reqs.cost = d.get("cost", {})
+        reqs.t.update({k: float(v) for k, v in (d.get("totals") or {}).items() if isinstance(v, (int, float))})
+        reqs.seq = int(d.get("seq", 0))
+        if d.get("since"):
+            reqs.started = float(d["since"])
+
+
+def save_state(reqs):
+    with reqs.lock:
+        state_write(CONF["state_file"], {"cost": reqs.cost, "totals": reqs.t, "seq": reqs.seq,
+                                         "since": reqs.started})
+
+
+def server_start_time():
+    """Аптайм llama-server - по времени создания процесса, если он виден."""
+    try:
+        import psutil
+        for p in psutil.process_iter(["name", "create_time"]):
+            try:
+                if (p.info["name"] or "").lower().startswith("llama-server"):
+                    return p.info["create_time"]
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return time.time()
+
+
+def main(argv):
+    args = dict(CONF)
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--port",) and i + 1 < len(argv):
+            args["listen_port"] = int(argv[i + 1]); i += 2
+        elif a in ("--upstream",) and i + 1 < len(argv):
+            host, _, port = argv[i + 1].rpartition(":"); args["upstream_host"] = host or "127.0.0.1"
+            args["upstream_port"] = int(port or 8082); i += 2
+        elif a in ("--log-file",) and i + 1 < len(argv):
+            args["log_file"] = argv[i + 1]; i += 2
+        elif a in ("--models-dir",) and i + 1 < len(argv):
+            args["models_dir"] = argv[i + 1]; i += 2
+        elif a in ("--start-bat",) and i + 1 < len(argv):
+            args["start_bat"] = argv[i + 1]; i += 2
+        elif a in ("-h", "--help"):
+            print("Использование: python slate.py [--port 8090] [--upstream 127.0.0.1:8082] [--log-file PATH]")
+            return 0
+        else:
+            i += 1
+
+    metrics = Metrics(args)
+    hw = Hardware()
+    reqs = Requests()
+    trans = Transcripts()
+    logs = Logs(args["log_file"])
+    state = State(args, metrics, hw, reqs)
+    load_state(reqs)
+    bcast = Broadcaster()
+    APP.update({"conf": args, "metrics": metrics, "hw": hw, "reqs": reqs, "logs": logs, "trans": trans,
+                "state": state, "bcast": bcast, "proxy": Proxy(args, reqs, trans),
+                "downloads": catalog.Downloads(args["models_dir"]),
+                "save_state": lambda: save_state(reqs)})
+    state.server_start = server_start_time()
+
+    for target in (metrics.thread, hw.thread, logs.thread):
+        threading.Thread(target=target, daemon=True).start()
+    Publisher(state, bcast).start()
+
+    httpd = ThreadingHTTPServer((args["listen_host"], args["listen_port"]), Handler)
+    httpd.daemon_threads = True
+    print("Slate: http://%s:%d/  ->  llama-server %s:%s   (лог: %s)"
+          % (args["listen_host"], args["listen_port"], args["upstream_host"], args["upstream_port"], args["log_file"]),
+          flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        save_state(reqs)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+
+
+
+
+
+
+
+

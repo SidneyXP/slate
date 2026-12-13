@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Slate · Настройки движка</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
+<link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/slate-ui.css">
+<link rel="stylesheet" href="web/slate-palette.css">
+<link rel="stylesheet" href="web/slate-pages.css">
+<script defer src="web/i18n.js"></script>
+<script defer src="web/slate.js"></script>
+<script defer src="web/settings.js"></script>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Slate</span></div>
+  <div class="crumb">
+    <span class="crumb-sep" aria-hidden="true">/</span>
+    <span class="model">флаги llama-server</span>
+  </div>
+  <span class="grow"></span>
+  <button type="button" class="theme" id="theme" title="Палитра">aA</button>
+  <span class="where" id="host"></span>
+</header>
+
+<main>
+  <div class="page">
+    <div class="page-head">
+      <h1>Настройки движка</h1>
+      <p>Флаги запуска <code>llama-server</code>, сгруппированные по смыслу, с объяснением каждого параметра (кнопка «?»).
+      Пустое значение = «не задавать»: движок применит свой дефолт. Почти все флаги вступают в силу только после
+      рестарта движка; сэмплинг-значения ниже — лишь дефолты для клиентов, которые не прислали свои параметры в запросе.</p>
+    </div>
+
+    <div class="toolbar">
+      <span class="note" style="font-size:12.5px;color:var(--fg-3)">Режим:</span>
+      <div class="seg" id="uimode" role="group" aria-label="Режим настроек">
+        <button type="button" data-uimode="manual" aria-pressed="true">Ручной</button>
+        <button type="button" data-uimode="balanced" aria-pressed="false">Сбалансированный</button>
+        <button type="button" data-uimode="speed" aria-pressed="false">Скорость</button>
+        <button type="button" data-uimode="quality" aria-pressed="false">Качество</button>
+      </div>
+      <span class="note" style="font-size:12.5px;color:var(--fg-3)">База:</span>
+      <div class="seg" id="basis" role="group" aria-label="Базовый конфиг">
+        <button type="button" data-basis="bat" aria-pressed="true">start-engine.bat</button>
+        <button type="button" data-basis="running" aria-pressed="false">Работающий процесс</button>
+      </div>
+      <span class="note" id="basis-info" style="font-size:12px;color:var(--fg-3);font-family:var(--font-mono)"></span>
+      <span class="grow"></span>
+      <input class="inp" id="pq" type="search" autocomplete="off" placeholder="Найти параметр… (флаг, название, слово из справки)" aria-label="Поиск параметра" style="min-width:260px">
+      <label class="chk"><input type="checkbox" class="inp" id="adv" checked> Расширенные параметры</label>
+    </div>
+
+    <div class="toolbar">
+      <span class="note" style="font-size:12.5px;color:var(--fg-3)">Модель:</span>
+      <select class="inp" id="model-sel" aria-label="Модель, для которой редактируются настройки" style="flex:1 1 320px;min-width:240px"></select>
+      <span class="note" id="model-note" style="font-size:12px;color:var(--fg-3)"></span>
+    </div>
+
+    <div class="card" id="mode-banner" hidden>
+      <h3 id="mode-banner-title">Режим подобран по ТТХ</h3>
+      <p class="note" id="mode-banner-text"></p>
+      <p class="note">Показаны только ключевые параметры режима; остальные берутся из базового конфига и не редактируются здесь.
+      Нужен полный контроль — вернитесь в режим «Ручной» (все значения сохранятся). Точный подбор под другую модель — в мастере <a href="setup">Установка</a>.</p>
+    </div>
+
+    <div>
+      <div class="note" style="font-size:12.5px;color:var(--fg-3);margin-bottom:8px">Пресеты-дельты (накладываются поверх текущего, не пересчитывают под железо):</div>
+      <div class="preset-row" id="presets"></div>
+    </div>
+
+    <div class="set-layout">
+      <nav class="set-nav" id="set-nav" aria-label="Группы параметров"></nav>
+      <div id="set-main"><p class="note">Загружаем схему параметров…</p></div>
+      <aside class="set-side">
+        <div class="card">
+          <h3>Команда запуска</h3>
+          <pre class="cmd-box" id="cmd">…</pre>
+          <div class="msg-list" id="msgs" style="margin-top:10px"></div>
+        </div>
+        <div class="card">
+          <div style="display:flex;flex-direction:column;gap:9px">
+            <button type="button" class="btn ghost" id="copy-cmd">Копировать команду</button>
+            <button type="button" class="btn ghost" id="download-bat">Скачать start-engine.bat</button>
+            <button type="button" class="btn ghost" id="save-draft">Сохранить черновик (Slate)</button>
+            <button type="button" class="btn ghost" id="load-draft" hidden>Загрузить черновик</button>
+            <button type="button" class="btn ghost" id="reset-all">Вернуть базовый конфиг</button>
+            <button type="button" class="btn solid" id="apply">Применить к start-engine.bat…</button>
+            <button type="button" class="btn danger" id="restart">Перезапустить движок</button>
+          </div>
+          <p class="note" style="margin-top:10px">«Применить» сначала покажет дифф, потом запишет файл и оставит
+          бэкап <code>start-engine.bat.YYYYMMDD-HHMMSS</code>. Рестарт останавливает только llama-server
+          (Slate продолжит работать и подхватит движок, когда тот встанет). Формат команды при записи станет
+          каноническим: длинные флаги, по одному на строку.</p>
+        </div>
+</aside>
+    </div>
+  </div>
+</main>
+
+<footer class="tail">
+  <span class="grow" id="foot">Slate · настройки</span>
+  <span class="tot dim">схема — slate_settings.py · движок — llama.cpp</span>
+</footer>
+
+<dialog id="apply-dlg" class="price wide">
+  <form method="dialog" id="apply-form">
+    <div class="price-head"><h3 id="apply-title">Применить к start-engine.bat?</h3><p id="apply-sub">Будет создан бэкап, затем файл перезаписан. Работающий движок продолжит со старыми флагами до рестарта.</p></div>
+    <pre class="diff" id="apply-diff"></pre>
+    <div class="price-foot"><span class="price-msg" id="apply-msg"></span><span class="grow"></span>
+      <button type="button" class="price-ghost" id="apply-no">Отмена</button>
+      <button type="submit" class="price-save" id="apply-yes">Записать файл</button></div>
+  </form>
+</dialog>
+
+<dialog id="restart-dlg" class="price wide">
+  <form method="dialog" id="restart-form">
+    <div class="price-head"><h3>Перезапустить llama-server?</h3>
+    <p>Текущий процесс движка будет остановлен и поднят заново из start-engine.bat. На время загрузки (обычно 10–60 с)
+    запросы через Slate получат 502, а первый запрос после старта заплатит прогревом модели. Активные генерации прервутся.
+    Сам Slate не перезапускается.</p></div>
+    <div class="price-foot"><span class="price-msg" id="restart-msg"></span><span class="grow"></span>
+      <button type="button" class="price-ghost" id="restart-no">Отмена</button>
+      <button type="submit" class="price-save" id="restart-yes">Перезапустить движок</button></div>
+  </form>
+</dialog>
+
+</body>
+</html>
