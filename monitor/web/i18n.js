@@ -4,6 +4,10 @@
    оригинальный RU хранится для каждого узла, при переключении восстанавливается/переводится. */
 (function () {
   var EXACT = {
+    "Strata — не llama.cpp": "Strata — not llama.cpp",
+    "не llama.cpp": "not llama.cpp",
+    "вспомогательный — не модель": "auxiliary — not a model",
+    "Файл занят процессом — остановите движок": "File is busy — stop the engine",
     "Панель": "Home", "Главная": "Home",
     "Slate · Панель": "Slate · Home", "Slate · Главная": "Slate · Home",
     "Slate · Модели": "Slate · Models", "Slate · Настройки движка": "Slate · Engine settings",

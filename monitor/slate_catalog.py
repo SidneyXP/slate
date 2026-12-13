@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """slate_catalog.py - каталог моделей для раздела Models в Slate.
 
@@ -345,7 +345,7 @@ def delete_model_files(models_dir, paths, active=""):
             size = os.path.getsize(path)
             os.remove(path)
         except PermissionError:
-            res["errors"].append({"path": path, "error": "файл занят: остановите движок"})
+            res["errors"].append({"path": path, "error": "Файл занят процессом — остановите движок"})
             continue
         except OSError as exc:
             res["errors"].append({"path": path, "error": str(exc)})

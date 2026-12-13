@@ -103,7 +103,7 @@ function renderLocal() {
     if (job) matched.add(job.id);
     return `<div class="mrow">
       <div>
-        <div class="mid">${esc(m.series)} ${m.active ? `<span class="badge accent">активна сейчас</span>` : ""} ${draft ? `<span class="badge warn">${m.aux && !m.draft ? "вспомогательный — не модель" : "draft — не основная модель"}</span>` : ""} ${job ? jobBadge(job) : ""}</div>
+        <div class="mid">${esc(m.series)} ${m.active ? `<span class="badge accent">активна сейчас</span>` : ""} ${m.runnable === false ? `<span class="badge warn" title="${esc(m.reason || "")}">${m.engine === "strata" ? "Strata — не llama.cpp" : "не llama.cpp"}</span>` : ""} ${draft ? `<span class="badge warn">${m.aux && !m.draft ? "вспомогательный — не модель" : "draft — не основная модель"}</span>` : ""} ${job ? jobBadge(job) : ""}</div>
         <div class="mmeta">
           <span>${esc(m.dir)}</span>
           ${m.quant ? `<span>квант ${esc(m.quant)}</span>` : ""}
@@ -114,7 +114,7 @@ function renderLocal() {
         ${job ? `<div class="mmeta">${jobProgress(job)}</div>` : ""}
       </div>
       <div class="mactions">
-        <button type="button" class="btn small" data-use="${esc(m.first_path)}" ${job || draft ? `disabled title="${draft ? "Draft-модель: не основная, в настройки как основная не ставится" : "Модель ещё скачивается"}"` : ""}>В настройки</button>
+        <button type="button" class="btn small" data-use="${esc(m.first_path)}" ${job || draft || m.runnable === false ? `disabled title="${m.runnable === false ? esc(m.reason || "Модель не запускается llama.cpp") : draft ? "Draft-модель: не основная, в настройки как основная не ставится" : "Модель ещё скачивается"}"` : ""}>В настройки</button>
         <button type="button" class="btn small ghost" data-copy="${esc(m.first_path)}">Путь</button>
         <button type="button" class="btn small danger" data-del="${esc(m.series)}" ${m.active || job ? `disabled title="${m.active ? "Активная модель" : "Модель ещё скачивается"}"` : ""}>Удалить</button>
       </div>
@@ -250,6 +250,7 @@ function renderRemote() {
           <a href="${esc(d.url)}" target="_blank" rel="noopener">страница на Hugging Face</a>
         </div>
         ${groups || `<p class="note">GGUF-файлов не найдено в репозитории.</p>`}
+        ${d.runnable === false ? `<p class="note" style="margin-top:8px;color:var(--warn)">${esc(d.reason || "Этот репозиторий нельзя запустить в llama.cpp.")}</p>` : ""}
         ${(d.mmproj_files || []).length ? `<p class="note" style="margin-top:8px">mmproj: ${d.mmproj_files.map(f => `${esc(f.name)} (${gb(f.size)})`).join(", ")} — скачивается сам при --hf-repo или вместе с моделью при загрузке первого шарда vision-модели (здесь отдельно не качается).</p>` : ""}
       </div>`;
     } else if (open) {
@@ -267,7 +268,7 @@ function renderRemote() {
       </div>
       <div class="mactions">
         <button type="button" class="btn small ghost" data-open="${esc(m.id)}">${open ? "Свернуть" : "Файлы и кванты"}</button>
-        <button type="button" class="btn small" data-usehf="${esc(m.id)}" title="Подставить --hf-repo в Настройки">В настройки</button>
+        <button type="button" class="btn small" data-usehf="${esc(m.id)}" ${d && d.runnable === false ? `disabled title="${esc(d.reason || "Не запускается в llama.cpp")}"` : `title="Подставить --hf-repo в Настройки"`}>В настройки</button>
       </div>
       ${detailHtml}
     </div>`;
