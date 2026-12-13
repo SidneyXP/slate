@@ -522,6 +522,9 @@ const COMP = { items: [], busy: false, run: 0, pending: null };
 
 function compBadge(it) {
   if (it.status === "missing") return `<span class="badge">не установлено</span>`;
+  if (it.status === "restarting") return `<span class="badge warn">перезапускается</span>`;
+  if (it.status === "dirty") return `<span class="badge err" title="${esc((it.self_update || {}).warning || "")}">локальные изменения</span>`;
+  if (it.status === "diverged") return `<span class="badge err" title="${esc((it.self_update || {}).error || "")}">расхождение с origin</span>`;
   if (it.status === "update-available") return `<span class="badge warn">есть обновление</span>`;
   if (it.status === "up-to-date") return `<span class="badge ok">актуально</span>`;
   if (it.status === "unknown") return `<span class="badge err" title="${esc(it.latest_error || "")}">не удалось проверить</span>`;
@@ -545,9 +548,28 @@ function compLatestBadge(it) {
   return "";
 }
 
+function compSlateButtons(it) {
+  const dis = COMP.busy ? " disabled" : "";
+  const su = it.self_update || {};
+  let label = "Обновить и перезапустить";
+  if (su.mode === "git" && su.behind) {
+    label = `<span>Обновить и перезапустить</span> <b>+${esc(String(su.behind))}</b>`;
+  }
+  const upd = `<button type="button" class="btn small solid" data-slate-update="1"${dis}>${label}</button>`;
+  const roll = it.rollback_available
+    ? `<button type="button" class="btn small ghost" data-slate-rollback="1" title="${esc("вернуть " + (it.rollback_label || "предыдущую версию"))}"${dis}>Откатить</button>`
+    : "";
+  return upd + roll;
+}
+
 function compInstallButton(it) {
+  if (it.id === "slate") return compSlateButtons(it);
+  if (it.id === "python" && it.python_staged) {
+    const dis = COMP.busy ? " disabled" : "";
+    return `<button type="button" class="btn small solid" data-slate-restart="python"${dis}>Применить и перезапустить</button>`;
+  }
   if (it.update_disabled) {
-    return `<button type="button" class="btn small" disabled title="${esc(it.update_note || "самообновление подключается отдельно (Task 10)")}">Обновить компонент</button>`;
+    return `<button type="button" class="btn small" disabled title="${esc(it.update_note || "обновление недоступно")}">Обновить компонент</button>`;
   }
   const hasLatest = !!(it.latest_version || it.packages_updates);
   const newer = it.status === "update-available";
@@ -578,6 +600,9 @@ function renderComponents() {
       ? `<span class="badge"><span>пин</span>&nbsp;<b style="font-weight:600">${esc(it.pinned_version)}</b></span>` : "";
     const desc = [it.desc].concat(it.notes || []).filter(Boolean).join(" · ");
     const dis = COMP.busy ? " disabled" : "";
+    const su = it.self_update || {};
+    const warn = (it.id === "slate" && (su.warning || su.error))
+      ? `<div class="note" style="margin-top:3px;color:var(--err)">${esc(su.warning || su.error)}</div>` : "";
     return `<div class="dl-row" data-comp="${esc(it.id)}">
       <div style="min-width:0">
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -585,6 +610,7 @@ function renderComponents() {
         </div>
         <div class="note" style="margin-top:3px">${esc(desc)}</div>
         <div class="note" id="comp-job-${esc(it.id)}" style="margin-top:6px" hidden></div>
+        ${warn}
       </div>
       <div style="display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;justify-content:flex-end">
         ${compInstallButton(it)}
@@ -607,7 +633,9 @@ function compJobLine(id, job) {
 
 function compSetBusy(on) {
   COMP.busy = !!on;
-  document.querySelectorAll("#components-list [data-install], #components-list [data-check]").forEach(b => {
+  document.querySelectorAll("#components-list [data-install], #components-list [data-check], "
+    + "#components-list [data-slate-update], #components-list [data-slate-rollback], "
+    + "#components-list [data-slate-restart]").forEach(b => {
     if (COMP.busy) b.disabled = true;
   });
 }
@@ -621,16 +649,48 @@ async function compPoll(jobId, compId) {
       const job = await apiJson("api/components/jobs/" + encodeURIComponent(jobId));
       if (run !== COMP.run) return;
       compJobLine(compId || job.component || "", job);
-      if (job.status === "done" || job.status === "failed") { finalJob = job; break; }
+      if (job.status === "restarting" || job.status === "done" || job.status === "failed") {
+        finalJob = job;
+        break;
+      }
       await new Promise(r => setTimeout(r, 700));
     }
   } catch (e) {
     if (run === COMP.run) foot("Задача компонента: " + e.message, false);
   }
   if (run !== COMP.run) return;
+  if (finalJob && finalJob.status === "restarting") {
+    await compWaitRestart(finalJob.message);
+    return;
+  }
   COMP.busy = false;
   await loadComponents();
   if (finalJob && finalJob.status === "failed") compJobLine(compId || finalJob.component || "", finalJob);
+}
+
+async function compWaitRestart(message, compId) {
+  const text = message || "перезапуск… панель вернётся через несколько секунд";
+  const el = document.getElementById("comp-job-" + (compId || "slate"));
+  if (el) {
+    el.hidden = false;
+    el.innerHTML = `<span class="bar4" style="display:block;margin-bottom:5px"><i style="width:100%"></i></span>`
+      + `<span style="color:var(--fg-3)">${esc(text)}</span>`;
+  }
+  foot(text, true);
+  const started = Date.now();
+  while (Date.now() - started < 90000) {
+    await new Promise(r => setTimeout(r, 1200));
+    try {
+      const d = await apiJson("api/components");
+      COMP.items = d.components || [];
+      COMP.busy = !!d.busy;
+      renderComponents();
+      foot("панель снова на связи", true);
+      return true;
+    } catch (e) { /* панель ещё перезапускается */ }
+  }
+  foot("панель не вернулась за 90 секунд — проверьте logs/update.log", false);
+  return false;
 }
 
 async function loadComponents() {
@@ -665,25 +725,83 @@ function compConfirmHtml(it, target) {
   let lines = [];
   if (it.id === "llama") lines = ["Движок будет остановлен, bin/ сохранится в bin.backup-<ts>.", latestNote];
   else if (it.id === "strata") lines = ["Strata будет остановлена, tools/strata сохранится в backup.", latestNote];
-  else if (it.id === "python") lines = ["Python будет заменён; если он используется Slate, обновление применится при перезапуске (Task 10).", latestNote];
+  else if (it.id === "python") lines = ["Python будет заменён; если он используется Slate, обновление применится при перезапуске панели.", latestNote];
   else if (it.id === "packages") lines = ["Пакеты будут установлены через pip. Трей перезапустится."];
   return head + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
 }
 
-function compOpenDialog(id, target) {
+function compSlateConfirmHtml(it) {
+  const su = it.self_update || {};
+  const lines = ["Панель перезапустится; движок и модель не трогаются.",
+                 "Обновление Slate не останавливает движок: модель продолжает работать."];
+  if (su.mode === "git") {
+    lines.push("git fetch и fast-forward ветки " + (su.branch || "текущей")
+      + " до origin/" + (su.branch || "…") + ".");
+    if (su.dirty) lines.push("Внимание: есть незакоммиченные изменения — обновление будет отклонено.");
+  } else {
+    lines.push("Файлы кода обновятся из архива релиза; настройки, состояние и логи сохранятся.");
+  }
+  lines.push("Предыдущая версия сохранится для отката.");
+  return `<div><span>Самообновление</span>: <b>${esc(it.title)}</b></div>`
+    + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
+}
+
+function compRollbackConfirmHtml(it) {
+  const lines = [
+    "Панель вернётся к " + (it.rollback_label || "предыдущей версии") + ".",
+    "Настройки, модели и движок не затрагиваются; панель перезапустится.",
+    "Для git-установки рабочие файлы должны быть без незакоммиченных изменений.",
+  ];
+  return `<div><span>Откат</span>: <b>${esc(it.title)}</b></div>`
+    + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
+}
+
+function compPythonConfirmHtml() {
+  const lines = [
+    "Подготовленный Python (runtime/python.new) станет основным.",
+    "Прежний Python сохранится в runtime/python.backup-<ts>.",
+    "Панель перезапустится; движок и модель не трогаются.",
+  ];
+  return `<div><span>Применение</span>: <b>Python</b></div>`
+    + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
+}
+
+function compOpenDialog(id, target, action) {
   const it = COMP.items.find(x => x.id === id);
   if (!it) return;
-  COMP.pending = { id, target: target === "latest" ? "latest" : "pinned" };
-  $("#comp-dlg-title").textContent = "Установка компонента";
-  $("#comp-dlg-msg").innerHTML = compConfirmHtml(it, COMP.pending.target);
+  const act = action || "install";
+  COMP.pending = { id, target: target === "latest" ? "latest" : "pinned", action: act };
+  const title = $("#comp-dlg-title"), msg = $("#comp-dlg-msg"), yes = $("#comp-dlg-yes");
+  if (act === "rollback") {
+    title.textContent = "Откат Slate";
+    msg.innerHTML = compRollbackConfirmHtml(it);
+    yes.textContent = "Откатить";
+  } else if (act === "slate-update") {
+    title.textContent = "Самообновление Slate";
+    msg.innerHTML = compSlateConfirmHtml(it);
+    yes.textContent = "Обновить и перезапустить";
+  } else if (act === "restart-python") {
+    title.textContent = "Применение Python";
+    msg.innerHTML = compPythonConfirmHtml();
+    yes.textContent = "Применить и перезапустить";
+  } else {
+    title.textContent = "Установка компонента";
+    msg.innerHTML = compConfirmHtml(it, COMP.pending.target);
+    yes.textContent = COMP.pending.target === "latest" ? "Обновить компонент" : "Установить";
+  }
   $("#comp-dlg-status").textContent = "";
-  $("#comp-dlg-yes").textContent = COMP.pending.target === "latest" ? "Обновить компонент" : "Установить";
   $("#comp-dlg").showModal();
 }
 
 $("#components-list").addEventListener("click", e => {
   const chk = e.target.closest("[data-check]");
   if (chk) { compCheck(chk.dataset.check); return; }
+  const su = e.target.closest("[data-slate-update]");
+  if (su) { if (!su.disabled) compOpenDialog("slate", "latest", "slate-update"); return; }
+  const rb = e.target.closest("[data-slate-rollback]");
+  if (rb) { if (!rb.disabled) compOpenDialog("slate", "latest", "rollback"); return; }
+  const rs = e.target.closest("[data-slate-restart]");
+  if (rs) { if (!rs.disabled) compOpenDialog("python", "latest", "restart-python"); return; }
   const ins = e.target.closest("[data-install]");
   if (!ins || ins.disabled) return;
   compOpenDialog(ins.dataset.install, ins.dataset.target);
@@ -692,9 +810,37 @@ $("#components-list").addEventListener("click", e => {
 $("#comp-dlg-yes").onclick = async () => {
   if (!COMP.pending) return;
   const yes = $("#comp-dlg-yes");
-  const { id, target } = COMP.pending;
+  const { id, target, action } = COMP.pending;
+  const act = action || "install";
   try {
     yes.disabled = true;
+    if (act === "slate-update") {
+      $("#comp-dlg-status").textContent = "Обновляем и перезапускаем…";
+      const res = await apiJson("api/components/install", postJson({ id: "slate", target: "latest", confirm: true }));
+      $("#comp-dlg").close();
+      if (res.restarting) {
+        await compWaitRestart(res.message);
+      } else {
+        foot(res.message || "обновлений нет", true);
+        COMP.busy = false;
+        await loadComponents();
+      }
+      return;
+    }
+    if (act === "rollback") {
+      $("#comp-dlg-status").textContent = "Откатываем…";
+      const res = await apiJson("api/components/slate/rollback", postJson({ confirm: true }));
+      $("#comp-dlg").close();
+      await compWaitRestart(res.message || "откат выполнен; панель перезапускается");
+      return;
+    }
+    if (act === "restart-python") {
+      $("#comp-dlg-status").textContent = "Перезапускаем панель…";
+      const res = await apiJson("api/components/slate/restart", postJson({ mode: "python", confirm: true }));
+      $("#comp-dlg").close();
+      await compWaitRestart(res.message, "python");
+      return;
+    }
     $("#comp-dlg-status").textContent = "Запускаем установку…";
     const res = await apiJson("api/components/install", postJson({ id, target, confirm: true }));
     $("#comp-dlg").close();
