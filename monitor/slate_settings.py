@@ -808,13 +808,28 @@ def _logical_lines(text):
         i = j + 1
 
 
+def _launch_toks(line):
+    """Токены строки запуска llama-server или None.
+
+    rem/::/echo/set (в т.ч. с @, без учёта регистра) - не запуск; строкой
+    запуска считаем только ту, чей exe-токен (первый, кавычки допустимы)
+    заканчивается на llama-server(.exe)."""
+    toks = tokenize(line)
+    if not toks:
+        return None
+    low = toks[0].lstrip("@").lower()
+    if low.startswith("::") or low in ("rem", "echo", "set"):
+        return None
+    base = low.replace("\\", "/").rsplit("/", 1)[-1]
+    return toks if base in ("llama-server", "llama-server.exe") else None
+
+
 def parse_bat(text):
-    """Значения из start-engine.bat: ищем логическую строку с llama-server.exe."""
+    """Значения из start-engine.bat: ищем логическую строку запуска llama-server.exe."""
     for _s, _e, line in _logical_lines(text):
-        if "llama-server" in line.lower():
-            toks = tokenize(line)
-            k = next(i for i, t in enumerate(toks) if "llama-server" in t.lower())
-            return parse_argv(toks[k + 1:])
+        toks = _launch_toks(line)
+        if toks is not None:
+            return parse_argv(toks[1:])
     return {}, []
 
 
@@ -887,7 +902,7 @@ def build_launch(values, exe=EXE_DEFAULT):
 
 def command_text(values, exe=EXE_DEFAULT):
     chunks = build_chunks(values)
-    return " ".join([exe] + chunks)
+    return " ".join([_quote(exe)] + chunks)
 
 
 _DRAFT_RE = re.compile(r"(dflash|-mtp|mtp[-_.]|eagle|[-_/]draft[-_.]|[._-]draft$)")
@@ -995,15 +1010,16 @@ def render_bat(values, original_text, exe=EXE_DEFAULT):
     """Новый текст start-engine.bat: шапка (rem-комментарии) сохраняется, команда перегенерируется."""
     chunks = build_chunks(values)
     eol = "\r\n" if "\r\n" in original_text else "\n"
-    cmd_lines = ["%s ^" % exe] + ["  %s ^" % c for c in chunks[:-1]] + ["  %s" % chunks[-1]] if chunks else [exe]
+    exe_q = _quote(exe)
+    cmd_lines = ["%s ^" % exe_q] + ["  %s ^" % c for c in chunks[:-1]] + ["  %s" % chunks[-1]] if chunks else [exe_q]
     physical = original_text.splitlines()
     span = None
     for s, e, line in _logical_lines(original_text):
-        if "llama-server" in line.lower():
+        if _launch_toks(line) is not None:
             span = (s, e)
             break
     if span is None:
-        out = physical + ["@echo off", exe] + ["  %s ^" % c for c in chunks[:-1]] + (["  %s" % chunks[-1]] if chunks else [])
+        out = physical + ["@echo off", exe_q] + ["  %s ^" % c for c in chunks[:-1]] + (["  %s" % chunks[-1]] if chunks else [])
         return eol.join(out) + eol
     s, e = span
     out = physical[:s] + cmd_lines + physical[e + 1:]
