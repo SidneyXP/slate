@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 rem Slate - панель статистики llama.cpp
 rem Файл создан установщиком: python и порты подставлены под эту машину.
 rem Старт:  slate.py --port {{SLATE_PORT}} --upstream 127.0.0.1:{{ENGINE_PORT}}
