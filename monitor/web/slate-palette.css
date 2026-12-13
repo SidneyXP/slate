@@ -23,15 +23,15 @@
 
 /* ---------- calm: терракота (основная) ---------- */
 html[data-theme="calm"] {
-  --basalt-950: #14181C; --basalt-900: #1A2127; --basalt-800: #222A31;
-  --basalt-700: #2D3840; --basalt-500: #5C6873; --basalt-300: #97A1AA;
+  --slate-950: #14181C; --slate-900: #1A2127; --slate-800: #222A31;
+  --slate-700: #2D3840; --slate-500: #5C6873; --slate-300: #97A1AA;
 
   --ember: #C97C4E; --ember-hot: #DCA971; --ember-deep: #8C5836;
   --olivine: #93A85C; --sulfur: #CBA44F; --garnet: #CB6478; --glass: #79A0C2;
   --heat: linear-gradient(90deg, #2D3840 0%, #4A3D35 30%, #6B4A38 48%,
           #8C5836 64%, #C97C4E 82%, #DCA971 100%);
 
-  --bg: var(--basalt-950); --surface: var(--basalt-900); --raised: var(--basalt-700);
+  --bg: var(--slate-950); --surface: var(--slate-900); --raised: var(--slate-700);
   --line: #293239; --line-soft: #1F262C;
 
   --fg: #D6DCE2; --fg-2: #9FA9B2; --fg-3: #7A858F;
@@ -49,15 +49,15 @@ html[data-theme="calm"] ::selection { background: rgba(201, 124, 78, .26); }
 
 /* ---------- ember: яркий оранжевый (классический) ---------- */
 html[data-theme="ember"] {
-  --basalt-950: #0E1114; --basalt-900: #151A1F; --basalt-800: #1D242B;
-  --basalt-700: #2A333C; --basalt-500: #56616C; --basalt-300: #9AA4AD;
+  --slate-950: #0E1114; --slate-900: #151A1F; --slate-800: #1D242B;
+  --slate-700: #2A333C; --slate-500: #56616C; --slate-300: #9AA4AD;
 
   --ember: #F2662B; --ember-hot: #FFB547; --ember-deep: #B8401A;
   --olivine: #A3B84B; --sulfur: #E9C341; --garnet: #D93A5B; --glass: #6E9CC9;
   --heat: linear-gradient(90deg, #2A333C 0%, #5A2A1E 30%, #B8401A 48%,
           #F2662B 64%, #FFB547 82%, #FFE0B2 100%);
 
-  --bg: var(--basalt-950); --surface: var(--basalt-900); --raised: var(--basalt-700);
+  --bg: var(--slate-950); --surface: var(--slate-900); --raised: var(--slate-700);
   --line: #262E36; --line-soft: #1C2329;
 
   --fg: #E9ECEE; --fg-2: #A7B0B8; --fg-3: #7E8993;
@@ -74,15 +74,15 @@ html[data-theme="ember"] .support-link:hover { border-color: var(--accent-line);
 html[data-theme="ember"] ::selection { background: rgba(255, 122, 61, .30); }
 /* ---------- ice: лёд и небо ---------- */
 html[data-theme="ice"] {
-  --basalt-950: #0A1018; --basalt-900: #101A26; --basalt-800: #1A2635;
-  --basalt-700: #1B2836; --basalt-500: #3E5568; --basalt-300: #8FA6BA;
+  --slate-950: #0A1018; --slate-900: #101A26; --slate-800: #1A2635;
+  --slate-700: #1B2836; --slate-500: #3E5568; --slate-300: #8FA6BA;
 
   --ember: #38BDF8; --ember-hot: #7DD3FC; --ember-deep: #0369A1;
   --olivine: #4ADE80; --sulfur: #FBBF24; --garnet: #FB7185; --glass: #60A5FA;
   --heat: linear-gradient(90deg, #1B2836 0%, #0E4F6B 30%, #0E7490 48%,
           #0891B2 64%, #22D3EE 82%, #A5F3FC 100%);
 
-  --bg: var(--basalt-950); --surface: var(--basalt-900); --raised: var(--basalt-700);
+  --bg: var(--slate-950); --surface: var(--slate-900); --raised: var(--slate-700);
   --line: #22303F; --line-soft: #18222E;
 
   --fg: #E3EDF7; --fg-2: #A6B6C8; --fg-3: #7E8EA3;
@@ -100,15 +100,15 @@ html[data-theme="ice"] ::selection { background: rgba(56, 189, 248, .28); }
 
 /* ---------- lime: лайм и зелень ---------- */
 html[data-theme="lime"] {
-  --basalt-950: #0A1210; --basalt-900: #101A17; --basalt-800: #1A2822;
-  --basalt-700: #1A2822; --basalt-500: #3E5A4C; --basalt-300: #8FAE9C;
+  --slate-950: #0A1210; --slate-900: #101A17; --slate-800: #1A2822;
+  --slate-700: #1A2822; --slate-500: #3E5A4C; --slate-300: #8FAE9C;
 
   --ember: #A3E635; --ember-hot: #D9F99D; --ember-deep: #4D7C0F;
   --olivine: #4ADE80; --sulfur: #FBBF24; --garnet: #FB7185; --glass: #38BDF8;
   --heat: linear-gradient(90deg, #1A2822 0%, #365314 30%, #4D7C0F 48%,
           #65A30D 64%, #A3E635 82%, #ECFCCB 100%);
 
-  --bg: var(--basalt-950); --surface: var(--basalt-900); --raised: var(--basalt-700);
+  --bg: var(--slate-950); --surface: var(--slate-900); --raised: var(--slate-700);
   --line: #22332C; --line-soft: #17231E;
 
   --fg: #E4F2EA; --fg-2: #A8C0B4; --fg-3: #7E958A;

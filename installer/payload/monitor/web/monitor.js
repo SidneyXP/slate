@@ -3,7 +3,7 @@
 const $ = s => document.querySelector(s);
 const VIEWS = [["read", "Чтение"], ["tools", "Инструменты"], ["input", "Запрос"], ["response", "Ответ"]];
 const FOLD = 900;                      // turns longer than this many characters start folded
-let apiKey = sessionStorage.getItem("basalt.key") || "";
+let apiKey = slateStoreGet("slate.key") || "";
 let picked = false;                    // the newest request opens once, on a wide screen
 let records = [], capacity = 0, inFlight = 0, selected = null, detail = null, view = "read", filter = "all";
 const unfolded = new Set();            // "id:turn" of folded turns the reader opened
@@ -278,7 +278,7 @@ $("#clear").addEventListener("click", async () => {
 });
 $("#back").addEventListener("click", () => $("#read").classList.remove("open"));
 $("#auth").addEventListener("submit", e => {
-  e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("basalt.key", apiKey); refresh();
+  e.preventDefault(); apiKey = $("#key").value.trim(); slateStoreSet("slate.key", apiKey); refresh();
 });
 document.addEventListener("keydown", e => {
   if (e.target.matches("input")) { if (e.key === "Escape") e.target.blur(); return; }

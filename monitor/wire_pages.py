@@ -25,6 +25,7 @@ APP_CSS = '<link rel="stylesheet" href="web/app.css">'
 UI_CSS = '<link rel="stylesheet" href="web/slate-ui.css">'
 PALETTE_CSS = '<link rel="stylesheet" href="web/slate-palette.css">'
 JS = '<script defer src="web/slate.js"></script>'
+STORAGE_JS = '<script defer src="web/slate-storage.js"></script>'
 I18N_JS = '<script defer src="web/i18n.js"></script>'
 BTN = '<button type="button" class="theme" id="theme" title="Палитра">aA</button>\n  '
 OLD_LINK = re.compile(r'<link rel="stylesheet" href="web/slate(?:-steel)?\.css"[^>]*>\n?')
@@ -44,6 +45,9 @@ def patch(path, js_anchor):
     text = OLD_LINK.sub("", text)
     if PALETTE_CSS not in text:
         text = text.replace(UI_CSS, UI_CSS + "\n" + PALETTE_CSS, 1)
+    # 2б. хранилище ключей/вкладки - до скрипта страницы
+    if "web/slate-storage.js" not in text:
+        text = text.replace(js_anchor, STORAGE_JS + "\n" + js_anchor, 1)
     # 3. наш скрипт - после апстримового js, чтобы heatAt/draw уже существовали
     if "web/slate.js" not in text:
         text = text.replace(js_anchor, js_anchor + "\n" + JS, 1)
