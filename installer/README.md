@@ -63,14 +63,14 @@ zip + `install.bat`, все скрипты открыты для проверк�
    у часов появится иконка. Первый раз Windows может спрятать её под `^` —
    перетащи её на таскбар, чтобы закрепилась видимой.
 
-7. **(Additional software)** если включены галочки:
-   - «Установить Python 3.12+ и пакеты pystray/Pillow» — выполняет
-     `install-python.ps1` (проверяет/python установлен, создаёт `python.path`)
-     и `install-packages.ps1` (`pip install pystray pillow`);
-   - «Скачать llama-server.exe» — показывает инструкцию по ручному скачиванию
-     с https://github.com/llama-cpp/llama.cpp/releases (файл не входит в архив
-     из-за размера ~100 МБ и зависимости от системы); при необходимости поместите
-     `llama-server.exe` в `C:\llama\bin\` вручную.
+7. **Зависимости Python** ставятся автоматически выбранным интерпретатором:
+   `install.ps1` (шаг «Зависимости») и `install-core.ps1` мастера выполняют
+   `pip install --user pystray Pillow psutil nvidia-ml-py`, если чего-то нет.
+   Офлайн-установка мастера: колёса (`.whl`) в `-OfflineDir\wheels` (или самом
+   `-OfflineDir`) — pip пойдёт с `--no-index --find-links`; без колёс — по сети.
+   При недоступности сети установщик выдаёт предупреждение с ручной командой.
+   llama-server.exe и embedded Python мастер скачивает сам (`fetch-runtime.ps1`,
+   пины с SHA256 в `pins.json`); CPU-сборка — флажок «Использовать CPU-сборку».
 
 Параметры `install.ps1`:
 
@@ -87,8 +87,6 @@ zip + `install.bat`, все скрипты открыты для проверк�
 | `-FixBat` | разрешить правку `start-engine.bat`: `--port` и `--cors-origins` (бэкап) |
 | `-RotateApiKey` | перегенерировать `api.key` |
 | `-NoPrompt` | без вопросов в консоли (для запуска из скрипта/CI) |
-| `-AdditionalOpts` | запустить шаг "Дополнительное ПО" с галочками (вызовется
-  install.ps1 с флагами `-InstallAdditional -InstallServer`; см. ниже) |
 
 `start-engine.bat` без `-FixBat` не переписывается: если `--port` в нём не
 совпадает с выбранным, установщик только предупреждает.

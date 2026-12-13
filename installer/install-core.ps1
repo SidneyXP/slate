@@ -3,7 +3,8 @@
 # Что делает:
 #   1) Ставит рантайм (Python, llama.cpp, опц. Strata) через fetch-runtime.ps1
 #      с проверкой SHA256; источники — installer/pins.json.
-#   2) Выбирает Python: runtime\python\python.exe (предпочтительно) или системный 3.12+ x64.
+#   2) Выбирает Python: runtime\python\python.exe (предпочтительно) или системный 3.12+ x64,
+#      ставит зависимости трея/монитора (pystray/Pillow/psutil/pynvml) выбранным python.
 #   3) Выбирает свободные порты движка/Slate (или оставляет текущие, если это наш стек).
 #   4) Создаёт api.key (если нет) и каталог models.
 #   5) Копирует скрипты/монитор в InstallDir (с .bak для изменённых файлов)
@@ -82,6 +83,35 @@ function Resolve-Python([string]$InstallDir) {
     $r = Test-PythonExe $c.Source; if ($r) { return $r }
   }
   throw 'Python 3.12+ (64-bit) не найден. Установщик должен был скачать runtime python, либо установите Python вручную.'
+}
+
+function Ensure-Packages([string]$Exe) {
+  # зависимости трея и монитора: pystray/Pillow (трей), psutil/pynvml (метрики).
+  # pynvml даёт пакет nvidia-ml-py; ставим тем же python, который выбран для стека
+  $need = @('pystray', 'PIL', 'psutil', 'pynvml')
+  $import = ($need | ForEach-Object { "import $_" }) -join '; '
+  if ((Invoke-Native $Exe @('-c', $import)) -eq 0) { Write-Host "  зависимости уже стоят"; return }
+  if ($WhatIf) { Write-Host "  будут установлены: pystray Pillow psutil nvidia-ml-py"; return }
+  $pipArgs = @('-m', 'pip', 'install', '--user', 'pystray', 'Pillow', 'psutil', 'nvidia-ml-py')
+  # офлайн: колёса из OfflineDir\wheels (или самого OfflineDir); нет колёс - pip по сети
+  if ($OfflineDir) {
+    $wheels = Join-Path $OfflineDir 'wheels'
+    if (-not (Test-Path $wheels)) { $wheels = $OfflineDir }
+    if (Get-ChildItem -Path $wheels -Filter *.whl -ErrorAction SilentlyContinue) {
+      $pipArgs += @('--no-index', '--find-links', $wheels)
+    }
+  }
+  Write-Host "  ставлю пакеты: $Exe $($pipArgs -join ' ')"
+  $code = Invoke-Native $Exe $pipArgs
+  if ($code -ne 0) {
+    Add-Warn "pip install завершился с кодом $code (сеть/индекс пакетов недоступны?). Трей не запустится без pystray/Pillow. Повторите вручную: `"$Exe`" -m pip install --user pystray Pillow psutil nvidia-ml-py"
+    return
+  }
+  if ((Invoke-Native $Exe @('-c', $import)) -ne 0) {
+    Add-Warn "пакеты установлены, но не импортируются в $Exe - проверьте pip install --user для этого интерпретатора"
+    return
+  }
+  Write-Host "  зависимости установлены"
 }
 
 function Get-PortOwner([int]$Port) {
@@ -260,9 +290,8 @@ try {
   if (-not (Test-Path $pythonW)) { $pythonW = $py.Path }
   $result.python = $py.Path; $result.pythonw = $pythonW
   Write-Host "  Python: $($py.Path) ($($py.Version), $($py.Bits)-bit)"
-  # необязательная проверка psutil для монитора
-  $psutil = & $py.Path -c "import psutil; print('ok')" 2>$null
-  if ($LASTEXITCODE -ne 0) { Add-Warn "psutil не установлен в выбранном Python (монитор будет работать, но часть метрик может быть недоступна)" }
+  # зависимости трея/монитора (pystray/Pillow/psutil/pynvml) - выбранным python
+  Ensure-Packages $py.Path
 
   Write-Host "[3/7] Порты"
   $EnginePort = Test-PortFree $EnginePort 'engine'

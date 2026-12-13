@@ -100,6 +100,18 @@ def test_payload_uninstall_intact():
         assert token in t, f"payload/uninstall.ps1: нет {token}"
 
 
+def test_pip_step():
+    """7e: install-core ставит зависимости трея/монитора выбранным python."""
+    core = _text(CORE)
+    assert re.search(r"'-m'\s*,\s*'pip'\s*,\s*'install'", core), \
+        "install-core: нет pip-шага (-m pip install)"
+    for pkg in ("pystray", "Pillow", "psutil", "nvidia-ml-py"):
+        assert pkg in core, f"install-core: pip-шаг не ставит {pkg}"
+    assert "--find-links" in core, "install-core: нет офлайн-колёс (--find-links из OfflineDir)"
+    assert not (PAY / "install-packages.ps1").exists(), \
+        "орфанный payload/install-packages.ps1 (голый pip из PATH) должен быть удалён или подключён"
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):
