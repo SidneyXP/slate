@@ -1,5 +1,8 @@
 import sys, os, tempfile
-sys.path.insert(0, r"C:\llama\monitor")
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "monitor"))
 import slate_settings as s
 import slate as S
 
@@ -27,7 +30,7 @@ print("2 OK: секреты замаскированы, обычные флаг�
 # 3. ANSI bat + CRLF preserved on apply
 tmp = tempfile.mkdtemp(prefix="slate-review-")
 bat = os.path.join(tmp, "start.bat")
-orig = "@echo off\r\nrem русский комментарий\r\nC:\\llama\\bin\\llama-server.exe ^\r\n  -c 4096\r\n"
+orig = "@echo off\r\nrem русский комментарий\r\nC:\\tools\\llama-server.exe ^\r\n  -c 4096\r\n"
 open(bat, "wb").write(orig.encode("cp1251"))
 text, codec = s.read_bat_text(bat)
 assert codec == "mbcs" and "русский" in text, (codec, text)
@@ -40,11 +43,26 @@ assert "русский комментарий".encode("cp1251") in raw, "ANSI-к
 assert b"--ctx-size 8192" in raw
 print("3 OK: cp1251 + CRLF сохранены при записи, значение применено")
 
-# 4. remote quant matching (HF live)
-m, d = S.model_meta_remote("ggml-org/gpt-oss-20b-GGUF", "", "MXFP4")
-assert m["quant"] == "MXFP4" and "mtp" not in m["series"].lower(), m
-m2, _ = S.model_meta_remote("ggml-org/gpt-oss-20b-GGUF", "", "")
-assert m2["series"]  # fallback max
+# 4. remote quant matching (offline: catalog.detail подменён, сети нет)
+def fake_detail(repo):
+    return {
+        "groups": [
+            {"series": "ggml-org/gpt-oss-20b-GGUF-BF16.gguf", "quant": "BF16", "total_size": 40 * 1024**3},
+            {"series": "ggml-org/gpt-oss-20b-GGUF-MXFP4.gguf", "quant": "MXFP4", "total_size": 12 * 1024**3},
+        ],
+        "tags": ["gguf", "moe"], "arch": "gpt-oss",
+        "context_length": 131072, "gguf_total": 40 * 1024**3,
+    }
+
+orig_detail = S.catalog.detail
+S.catalog.detail = fake_detail
+try:
+    m, d = S.model_meta_remote("ggml-org/gpt-oss-20b-GGUF", "", "MXFP4")
+    assert m["quant"] == "MXFP4" and "mtp" not in m["series"].lower(), m
+    m2, _ = S.model_meta_remote("ggml-org/gpt-oss-20b-GGUF", "", "")
+    assert m2["series"]  # fallback max
+finally:
+    S.catalog.detail = orig_detail
 print("4 OK: квант из --hf-repo выбирает свою серию, не самую большую:", m["series"])
 
 # 5. disk guard

@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "monitor"))
 import slate_settings as s  # noqa: E402
 
-EXE = r"C:\llama\bin\llama-server.exe"
+EXE = r"C:\tools\llama-server.exe"
 SPACED_EXE = r"C:\Program Files\llama\bin\llama-server.exe"
 
 
@@ -35,12 +35,12 @@ def launch_lines(text):
 bat1 = ("@echo off\r\n"
         "rem llama-server launch\r\n"
         + EXE + " ^\r\n"
-        "  --model C:\\llama\\models\\m.gguf ^\r\n"
+        "  --model C:\\data\\models\\m.gguf ^\r\n"
         "  --ctx-size 8192\r\n")
 vals, unk = s.parse_bat(bat1)
 assert vals.get("ctx_size") == "8192", vals
-assert vals.get("model") == r"C:\llama\models\m.gguf", vals
-new = s.render_bat({"model": r"C:\llama\models\m.gguf", "ctx_size": "16384"}, bat1)
+assert vals.get("model") == r"C:\data\models\m.gguf", vals
+new = s.render_bat({"model": r"C:\data\models\m.gguf", "ctx_size": "16384"}, bat1)
 assert new.splitlines()[1] == "rem llama-server launch", new
 assert len(launch_lines(new)) == 1, new
 assert "--ctx-size 16384" in new and "8192" not in new, new

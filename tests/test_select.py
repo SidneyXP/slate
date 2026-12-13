@@ -1,5 +1,7 @@
 import sys
-sys.path.insert(0, r"C:\llama\monitor")
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "monitor"))
 import slate_bench as B
 
 def r(name, dec, pre, vram=6.0, alive=True, errors=None):

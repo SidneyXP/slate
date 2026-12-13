@@ -1,9 +1,10 @@
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "monitor"))
-import slate_settings as s
+import slate_settings as s  # noqa: E402
 
 print("groups", [(g["id"], len(g["params"])) for g in s.GROUPS])
 print("total params", len(s.PARAMS))
@@ -16,9 +17,17 @@ for g in s.GROUPS:
         for a in [p["flag"]] + (p.get("aliases") or []) + ([p["neg"]] if p.get("neg") else []):
             assert a not in s.ALIASES or s.ALIASES[a] == p["id"], (a, p["id"], s.ALIASES.get(a))
 
+# Боевой bat есть только на машине с установленным стеком; для остальных
+# собираем эквивалентную синтетику, чтобы проверять парсер, а не чужой диск.
 bat_path = ROOT / "start-engine.bat"
-if not bat_path.exists():
-    bat_path = Path(r"C:\llama\start-engine.bat")
+if not bat_path.is_file():
+    tmpdir = Path(tempfile.mkdtemp(prefix="slate-settings-"))
+    bat_path = tmpdir / "start-engine.bat"
+    with open(bat_path, "w", encoding="utf-8", newline="") as fh:
+        fh.write('@echo off\r\n'
+                 'rem synthetic start-engine\r\n'
+                 '"C:\\tools\\llama-server.exe" --model "C:\\data\\m.gguf" '
+                 '--ctx-size 8192 --ngl 99 --host 127.0.0.1 --port 8082\r\n')
 bat = open(bat_path, encoding="utf-8").read()
 vals, unk = s.parse_bat(bat)
 print("bat parsed:", vals)
@@ -61,32 +70,36 @@ e3, w3 = s.validate(merged)
 print("balanced preset errs:", e3, "warns:", w3)
 
 # Task 3: build_argv/build_launch - единый источник запуска из сохранённых настроек.
+base = Path(tempfile.mkdtemp(prefix="slate-settings-paths-"))
+model = str(base / "models" / "m" / "model.gguf")
+key = str(base / "api.key")
+exe = str(base / "bin" / "llama-server.exe")
 values = {
-    "model": r"C:\llama\models\m\model.gguf",
+    "model": model,
     "ctx_size": "32768",
     "parallel": "1",
     "ngl": "99",
     "host": "127.0.0.1",
     "port": "8082",
-    "api_key_file": r"C:\llama\api.key",
+    "api_key_file": key,
 }
-argv = s.build_argv(values, exe=r"C:\llama\bin\llama-server.exe")
+argv = s.build_argv(values, exe=exe)
 assert argv[0].lower().endswith("llama-server.exe")
-assert "--model" in argv and r"C:\llama\models\m\model.gguf" in argv
+assert "--model" in argv and model in argv
 assert "--ctx-size" in argv and "32768" in argv
 assert "--port" in argv and "8082" in argv
-assert "--api-key-file" in argv and r"C:\llama\api.key" in argv
+assert "--api-key-file" in argv and key in argv
 # порядок: exe первый, затем флаги/значения парами
 mi = argv.index("--model")
-assert argv[mi + 1] == r"C:\llama\models\m\model.gguf"
+assert argv[mi + 1] == model
 # hf_repo перекрывает model (как и в command_text)
 argv_hf = s.build_argv({"model": "x.gguf", "hf_repo": "org/repo:Q4_K_M"}, exe="llama-server")
 assert "--hf-repo" in argv_hf
 assert "x.gguf" not in argv_hf
 # build_launch возвращает argv + command
-launch = s.build_launch(values, exe=r"C:\llama\bin\llama-server.exe")
+launch = s.build_launch(values, exe=exe)
 assert launch["argv"] == argv
-assert launch["command"].startswith(r"C:\llama\bin\llama-server.exe")
+assert launch["command"].startswith(exe)
 assert "--ctx-size 32768" in launch["command"]
 print("build_argv OK")
 print("OK")

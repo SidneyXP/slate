@@ -24,14 +24,15 @@ def _setup():
     with open(model, "wb") as fh:
         fh.write(b"gguf-dummy")
     bat = os.path.join(tmp, "start-engine.bat")
+    exe = os.path.join(tmp, "bin", "llama-server.exe")
     with open(bat, "w", encoding="utf-8") as fh:
-        fh.write('@echo off\r\n"C:\\llama\\llama-server.exe" --model "%s" '
-                 '--threads 8 --ngl 10\r\n' % model.replace("\\", "/"))
+        fh.write('@echo off\r\n"%s" --model "%s" '
+                 '--threads 8 --ngl 10\r\n' % (exe, model))
     conf = {"start_bat": bat, "models_dir": models,
             "model_settings_file": os.path.join(tmp, "model-settings.json"),
             "settings_file": os.path.join(tmp, "slate.settings.json"),
             "upstream_host": "127.0.0.1", "upstream_port": 18082,
-            "engine_exe": r"C:\llama\llama-server.exe"}
+            "engine_exe": exe}
     return model, conf
 
 

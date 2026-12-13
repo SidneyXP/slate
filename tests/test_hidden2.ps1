@@ -1,5 +1,9 @@
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$tmp = Join-Path $env:TEMP ('slate-hidden2-' + [guid]::NewGuid().ToString('n'))
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+$pyw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
+if (-not $pyw) { $pyw = (Get-Command python.exe -ErrorAction Stop).Source }
 
 Add-Type @'
 using System;
@@ -53,7 +57,7 @@ function Test-Method {
 
 # control M2 WMI (current stack-up way) - expect NEW window
 Test-Method 'M2-WMI' {
-  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /c timeout /t 60 /nobreak >nul'; CurrentDirectory = 'C:\temp2' }
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /c timeout /t 60 /nobreak >nul'; CurrentDirectory = $tmp }
   return "pid=$($r.ProcessId)"
 }
 
@@ -73,38 +77,39 @@ Test-Method 'M3-WScript0' {
 
 # M4 pythonw CREATE_NO_WINDOW -> cmd
 $py4 = @'
-import subprocess, os
+import os, subprocess
 p = subprocess.Popen(["cmd.exe","/c","timeout","/t","60","/nobreak"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-open(r"C:\Users\<redacted>\AppData\Local\Temp\opencode\m4.pid","w").write(str(p.pid))
+open(os.path.splitext(__file__)[0] + ".pid", "w").write(str(p.pid))
 '@
-[IO.File]::WriteAllText('C:\Users\<redacted>\AppData\Local\Temp\opencode\m4.py', $py4)
+[IO.File]::WriteAllText((Join-Path $tmp 'm4.py'), $py4)
 Test-Method 'M4-pythonw-CREATE_NO_WINDOW-cmd' {
-  Start-Process pythonw -ArgumentList 'C:\Users\<redacted>\AppData\Local\Temp\opencode\m4.py' -WindowStyle Hidden
+  Start-Process $pyw -ArgumentList (Join-Path $tmp 'm4.py') -WindowStyle Hidden
   Start-Sleep -Milliseconds 500
-  return "pid=$(Get-Content 'C:\Users\<redacted>\AppData\Local\Temp\opencode\m4.pid' -ErrorAction SilentlyContinue)"
+  return "pid=$(Get-Content (Join-Path $tmp 'm4.pid') -ErrorAction SilentlyContinue)"
 }
 
 # M5 pythonw CREATE_NO_WINDOW -> ping (stand-in console exe direct)
 $py5 = @'
-import subprocess
-with open(r"C:\Users\<redacted>\AppData\Local\Temp\opencode\ping.out","w") as f:
+import os, subprocess
+here = os.path.dirname(__file__)
+with open(os.path.join(here, "ping.out"), "w") as f:
     p = subprocess.Popen(["ping.exe","-n","60","127.0.0.1"], stdout=f, stderr=f, stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-open(r"C:\Users\<redacted>\AppData\Local\Temp\opencode\m5.pid","w").write(str(p.pid))
+open(os.path.splitext(__file__)[0] + ".pid", "w").write(str(p.pid))
 '@
-[IO.File]::WriteAllText('C:\Users\<redacted>\AppData\Local\Temp\opencode\m5.py', $py5)
+[IO.File]::WriteAllText((Join-Path $tmp 'm5.py'), $py5)
 Test-Method 'M5-pythonw-CREATE_NO_WINDOW-ping' {
-  Start-Process pythonw -ArgumentList 'C:\Users\<redacted>\AppData\Local\Temp\opencode\m5.py' -WindowStyle Hidden
+  Start-Process $pyw -ArgumentList (Join-Path $tmp 'm5.py') -WindowStyle Hidden
   Start-Sleep -Milliseconds 500
-  return "pid=$(Get-Content 'C:\Users\<redacted>\AppData\Local\Temp\opencode\m5.pid' -ErrorAction SilentlyContinue)"
+  return "pid=$(Get-Content (Join-Path $tmp 'm5.pid') -ErrorAction SilentlyContinue)"
 }
 
 # M6 pythonw without flag -> ping (expect visible, proves flag matters)
-$py6 = $py5.Replace('creationflags=subprocess.CREATE_NO_WINDOW','').Replace('m5.pid','m6.pid')
-[IO.File]::WriteAllText('C:\Users\<redacted>\AppData\Local\Temp\opencode\m6.py', $py6)
+$py6 = $py5.Replace('creationflags=subprocess.CREATE_NO_WINDOW', '')
+[IO.File]::WriteAllText((Join-Path $tmp 'm6.py'), $py6)
 Test-Method 'M6-pythonw-NOFLAG-ping' {
-  Start-Process pythonw -ArgumentList 'C:\Users\<redacted>\AppData\Local\Temp\opencode\m6.py' -WindowStyle Hidden
+  Start-Process $pyw -ArgumentList (Join-Path $tmp 'm6.py') -WindowStyle Hidden
   Start-Sleep -Milliseconds 500
-  return "pid=$(Get-Content 'C:\Users\<redacted>\AppData\Local\Temp\opencode\m6.pid' -ErrorAction SilentlyContinue)"
+  return "pid=$(Get-Content (Join-Path $tmp 'm6.pid') -ErrorAction SilentlyContinue)"
 }
 
 Write-Output 'DONE2'

@@ -1,7 +1,8 @@
 import sys, os, time, threading, tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-sys.path.insert(0, r"C:\llama\monitor")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "monitor"))
 import slate_catalog as c
 
 PAYLOAD = os.urandom(3 * 1024 * 1024 + 12345)

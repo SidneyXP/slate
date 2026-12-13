@@ -1,7 +1,15 @@
-import sys, os
-if not os.path.isdir(r"C:\llama\models"):
-    print("SKIP free_plan: no local models"); sys.exit(0)
-sys.path.insert(0, r"C:\llama\monitor")
+"""free_plan: рекомендация по свободной VRAM на локальных моделях.
+
+Без локальных моделей проверять нечего — публичный CI честно пропускает тест.
+"""
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if not (ROOT / "models").is_dir():
+    print("SKIP free_plan: no local models")
+    sys.exit(0)
+sys.path.insert(0, str(ROOT / "monitor"))
 try:
     import slate_settings as S
     import slate_setup as SS

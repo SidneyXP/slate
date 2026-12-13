@@ -83,6 +83,30 @@ def test_internal_docs_and_stage_untracked():
     assert "installer/payload/monitor/slate.py" in tracked
 
 
+def test_no_personal_paths_in_tests_or_tracked_files():
+    # Собираем иглу динамически, чтобы guard-тест не находил сам себя.
+    personal = b"Users" + b"\\" + b"Sidne"
+    for p in sorted((ROOT / "tests").glob("*.py")):
+        assert personal not in p.read_bytes(), "личный путь в тесте: " + p.name
+        assert b"C:" + b"\\" + b"llama" not in p.read_bytes(), \
+            "жёсткий C:\\llama в тесте: " + p.name
+    if not GIT:
+        print("SKIP tracked personal-path scan: git not found")
+        return
+    bad = []
+    for rel in _git("ls-files", "-z").stdout.split("\0"):
+        if not rel:
+            continue
+        f = ROOT / rel
+        try:
+            data = f.read_bytes()
+        except OSError:
+            continue
+        if personal in data:
+            bad.append(rel)
+    assert not bad, "личные пути в индексе: " + ", ".join(bad)
+
+
 def test_build_installer_excludes_local_state():
     ps = (ROOT / "installer/build-installer.ps1").read_text(encoding="utf-8")
     assert "Test-ExcludedName" in ps

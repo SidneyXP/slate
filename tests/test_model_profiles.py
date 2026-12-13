@@ -50,14 +50,15 @@ assert ss.get_model_profile(meta, new_path.replace("\\", "/").upper()) is not No
 
 # --- switch_model: stop ДО restart, профиль и общие попадают в bat ---
 bat = os.path.join(tmp, "start-engine.bat")
+exe = os.path.join(tmp, "bin", "llama-server.exe")
 with open(bat, "w", encoding="utf-8") as fh:
-    fh.write('@echo off\r\n"C:\\llama\\llama-server.exe" --model "%s" '
-             '--threads 11 --ngl 10 --ctx-size 8192\r\n' % old_path.replace("\\", "\\\\"))
+    fh.write('@echo off\r\n"%s" --model "%s" '
+             '--threads 11 --ngl 10 --ctx-size 8192\r\n' % (exe, old_path))
 
 slate.APP["conf"] = {"start_bat": bat, "models_dir": models,
                      "model_settings_file": meta,
                      "upstream_host": "127.0.0.1", "upstream_port": 18082,
-                     "engine_exe": r"C:\llama\llama-server.exe",
+                     "engine_exe": exe,
                      "settings_file": os.path.join(tmp, "slate.settings.json")}
 order = []
 

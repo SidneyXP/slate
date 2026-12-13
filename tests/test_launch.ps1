@@ -1,5 +1,12 @@
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$root = Split-Path -Parent $PSScriptRoot
+$tmp = Join-Path $env:TEMP ('slate-launch-' + [guid]::NewGuid().ToString('n'))
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+$pyw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
+if (-not $pyw) { $pyw = (Get-Command python.exe -ErrorAction Stop).Source }
+$tray = Join-Path $root 'llama-tray.py'
+$pidFile = Join-Path $tmp 'launch.pid'
 Add-Type @'
 using System;
 using System.Text;
@@ -28,36 +35,56 @@ function Get-WT {
 }
 $mode = $args[0]
 $before = @(Get-WT)
-Write-Output "before WT=$($before.Count) [$($before -join ',')]"
+Write-Output "before WT=$($before.Count) [$($before -join ',')] tmp=$tmp"
 if ($mode -eq 'wmi-ps') {
-  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'powershell.exe -NoProfile -WindowStyle Hidden -Command "Start-Sleep 90"'; CurrentDirectory = 'C:\temp2' }
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'powershell.exe -NoProfile -WindowStyle Hidden -Command "Start-Sleep 90"'; CurrentDirectory = $tmp }
   Write-Output "wmi-ps pid=$($r.ProcessId) rv=$($r.ReturnValue)"
-  [IO.File]::WriteAllText('C:\Users\<redacted>\AppData\Local\Temp\opencode\launch.pid', [string]$r.ProcessId)
+  [IO.File]::WriteAllText($pidFile, [string]$r.ProcessId)
 } elseif ($mode -eq 'wmi-pythonw') {
-  Remove-Item 'C:\Users\<redacted>\AppData\Local\Temp\opencode\sleeper.pid' -ErrorAction SilentlyContinue
-  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'C:\Python315\pythonw.exe C:\Users\<redacted>\AppData\Local\Temp\opencode\sleeper.py'; CurrentDirectory = 'C:\temp2' }
+  $sleeperPy = Join-Path $tmp 'sleeper.py'
+  Remove-Item (Join-Path $tmp 'sleeper.pid') -ErrorAction SilentlyContinue
+  $code = @'
+import os, time
+open(os.path.join(os.path.dirname(__file__), "sleeper.pid"), "w").write(str(os.getpid()))
+time.sleep(90)
+'@
+  [IO.File]::WriteAllText($sleeperPy, $code)
+  $cmd = ('"{0}" "{1}"' -f $pyw, $sleeperPy)
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = $tmp }
   Write-Output "wmi-pythonw cmdpid=$($r.ProcessId) rv=$($r.ReturnValue)"
   Start-Sleep -Milliseconds 800
-  $sp = Get-Content 'C:\Users\<redacted>\AppData\Local\Temp\opencode\sleeper.pid' -ErrorAction SilentlyContinue
+  $sp = Get-Content (Join-Path $tmp 'sleeper.pid') -ErrorAction SilentlyContinue
   Write-Output "sleeper pid=$sp"
-  [IO.File]::WriteAllText('C:\Users\<redacted>\AppData\Local\Temp\opencode\launch.pid', [string]$sp)
+  [IO.File]::WriteAllText($pidFile, [string]$sp)
 } elseif ($mode -eq 'startproc-pythonw') {
-  Remove-Item 'C:\Users\<redacted>\AppData\Local\Temp\opencode\sleeper.pid' -ErrorAction SilentlyContinue
-  $p = Start-Process C:\Python315\pythonw.exe -ArgumentList 'C:\Users\<redacted>\AppData\Local\Temp\opencode\sleeper.py' -WindowStyle Hidden -PassThru
+  $sleeperPy = Join-Path $tmp 'sleeper.py'
+  Remove-Item (Join-Path $tmp 'sleeper.pid') -ErrorAction SilentlyContinue
+  $code = @'
+import os, time
+open(os.path.join(os.path.dirname(__file__), "sleeper.pid"), "w").write(str(os.getpid()))
+time.sleep(90)
+'@
+  [IO.File]::WriteAllText($sleeperPy, $code)
+  $p = Start-Process $pyw -ArgumentList $sleeperPy -WindowStyle Hidden -PassThru
   Write-Output "startproc-pythonw pid=$($p.Id)"
-  [IO.File]::WriteAllText('C:\Users\<redacted>\AppData\Local\Temp\opencode\launch.pid', [string]$p.Id)
+  [IO.File]::WriteAllText($pidFile, [string]$p.Id)
 } elseif ($mode -eq 'wmi-tray') {
-  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'C:\Python315\pythonw.exe C:\llama\llama-tray.py'; CurrentDirectory = 'C:\llama' }
+  $cmd = ('"{0}" "{1}"' -f $pyw, $tray)
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = $root }
   Write-Output "wmi-tray pid=$($r.ProcessId) rv=$($r.ReturnValue)"
-  [IO.File]::WriteAllText('C:\Users\<redacted>\AppData\Local\Temp\opencode\launch.pid', [string]$r.ProcessId)
+  [IO.File]::WriteAllText($pidFile, [string]$r.ProcessId)
 } elseif ($mode -eq 'wmi-tray-restart') {
-  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'C:\Python315\pythonw.exe C:\llama\llama-tray.py --restart-stack'; CurrentDirectory = 'C:\llama' }
+  $cmd = ('"{0}" "{1}" --restart-stack' -f $pyw, $tray)
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = $root }
   Write-Output "wmi-tray-restart pid=$($r.ProcessId) rv=$($r.ReturnValue)"
-  [IO.File]::WriteAllText('C:\Users\<redacted>\AppData\Local\Temp\opencode\launch.pid', [string]$r.ProcessId)
+  [IO.File]::WriteAllText($pidFile, [string]$r.ProcessId)
 } elseif ($mode -eq 'wmi-ps-sleepfile') {
-  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\Users\<redacted>\AppData\Local\Temp\opencode\ps_sleep.ps1'; CurrentDirectory = 'C:\temp2' }
+  $psSleep = Join-Path $tmp 'ps_sleep.ps1'
+  [IO.File]::WriteAllText($psSleep, 'Start-Sleep -Seconds 90')
+  $cmd = ('powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $psSleep)
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = $tmp }
   Write-Output "wmi-ps-file pid=$($r.ProcessId) rv=$($r.ReturnValue)"
-  [IO.File]::WriteAllText('C:\Users\<redacted>\AppData\Local\Temp\opencode\launch.pid', [string]$r.ProcessId)
+  [IO.File]::WriteAllText($pidFile, [string]$r.ProcessId)
 }
 Start-Sleep -Seconds 2
 $after = @(Get-WT)

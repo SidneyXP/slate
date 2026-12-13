@@ -1,10 +1,26 @@
+"""recommend(): локальная GGUF-мета, если она есть, иначе синтетическая плотная."""
 import sys
-sys.path.insert(0, r"C:\llama\monitor")
-import slate_settings as s
-import slate as S
+from pathlib import Path
 
-# real local meta (плотная модель на диске; MoE-ветка ниже собирается синтетически)
-meta = S.model_meta_local(r"C:\llama\models\turintech__Nemotron-3.5-Bolt-E4B-Artemis-GGUF\Nemotron-3.5-Bolt-E4B-Artemis-Q8_K_XL.gguf")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "monitor"))
+import slate_settings as s  # noqa: E402
+import slate as S  # noqa: E402
+
+local_model = (ROOT / "models" / "turintech__Nemotron-3.5-Bolt-E4B-Artemis-GGUF"
+               / "Nemotron-3.5-Bolt-E4B-Artemis-Q8_K_XL.gguf")
+if local_model.is_file():
+    meta = S.model_meta_local(str(local_model))
+    print("meta source: local GGUF")
+else:
+    # Публичный checkout без models/: recommend() проверяется на синтетике.
+    g = 1024 ** 3
+    meta = {"size": 6 * g, "expert_bytes": 0, "dense_bytes": 6 * g,
+            "emb_bytes": 0, "n_layer": 40, "moe_layers": 0,
+            "kv_per_token_q8": 180000, "ctx_max": 131072, "is_moe": False,
+            "arch": "llama", "name": "synthetic/Llama-3.1-8B",
+            "quant": "Q4_K_M", "has_mtp": False, "reasoning_template": False}
+    print("meta source: synthetic (no local models)")
 print("meta:", {k: meta[k] for k in ("size", "expert_bytes", "dense_bytes", "emb_bytes", "n_layer", "moe_layers", "is_moe", "arch", "has_mtp", "reasoning_template")})
 print("kv/token q8_0:", meta["kv_per_token_q8"] / 1024, "KiB")
 
@@ -20,7 +36,7 @@ for mode in ("balanced", "speed", "quality"):
     print(" validate:", errs, warns)
     assert not errs
 
-# Синтетическая MoE-мета (по реальной плотной): проверяем MoE-ветку recommend()
+# Синтетическая MoE-мета (по плотной): проверяем MoE-ветку recommend()
 # и MTP по метаданным, без привязки к конкретной модели/файлу.
 moe_meta = dict(meta)
 moe_meta.update({"is_moe": True, "expert_bytes": int(meta["size"] * 0.85),

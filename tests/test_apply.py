@@ -1,10 +1,27 @@
-import sys, os, shutil, tempfile
-sys.path.insert(0, r"C:\llama\monitor")
-import slate_settings as s
+"""apply_bat: dry-run не трогает файл, confirm пишет бэкап и канонический bat."""
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "monitor"))
+import slate_settings as s  # noqa: E402
 
 tmp = tempfile.mkdtemp(prefix="slate-apply-test-")
 bat = os.path.join(tmp, "start-engine.bat")
-shutil.copy(r"C:\llama\start-engine.bat", bat)
+canonical = ROOT / "start-engine.bat"
+if canonical.is_file():
+    shutil.copy(str(canonical), bat)
+else:
+    # Чистый checkout/CI: боевого bat нет. Тесту нужен формат, а не машина.
+    with open(bat, "w", encoding="utf-8", newline="") as fh:
+        fh.write('@echo off\r\n'
+                 'rem synthetic start-engine\r\n'
+                 '"C:\\tools\\llama-server.exe" --model "C:\\data\\m.gguf" '
+                 '--ctx-size 4096 --temp 0.8\r\n')
+
 orig = open(bat, encoding="utf-8").read()
 vals, _ = s.parse_bat(orig)
 vals["ctx_size"] = "16384"

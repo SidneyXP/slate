@@ -1,23 +1,37 @@
-import sys, os, shutil, tempfile, argparse, json
-_SEL = r'C:\llama\monitor\setup-selection.json'
-_BAT = r'C:\llama\start-engine.bat'
-if not (os.path.exists(_SEL) and os.path.exists(_BAT)):
-    print('SKIP write_from_bench: no local setup-selection/start-engine.bat'); sys.exit(0)
+"""write_from_bench: запись выбранного замера в bat.
 
-sys.path.insert(0, r"C:\llama\monitor")
-import slate_setup as SS
-import slate_bench as BENCH
+Нужны локальные setup-selection.json и start-engine.bat; в публичном checkout
+их нет — тест честно пропускается.
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SEL = ROOT / "monitor" / "setup-selection.json"
+BAT = ROOT / "start-engine.bat"
+if not (SEL.is_file() and BAT.is_file()):
+    print("SKIP write_from_bench: no local setup-selection/start-engine.bat")
+    sys.exit(0)
+
+sys.path.insert(0, str(ROOT / "monitor"))
+import slate_setup as SS  # noqa: E402
+import slate_bench as BENCH  # noqa: E402
 
 tmp = tempfile.mkdtemp(prefix="slate-fb-")
 bat_copy = os.path.join(tmp, "start-engine.bat")
-shutil.copy(r"C:\llama\start-engine.bat", bat_copy)
+shutil.copy(str(BAT), bat_copy)
 # в копии заведомо расходимся с рекомендацией: без этого шага bat уже совпадает с замером
 raw = open(bat_copy, "rb").read().replace(b"--n-gpu-layers 42", b"--n-gpu-layers 1")
 open(bat_copy, "wb").write(raw)
 orig = open(bat_copy, "rb").read()
 
-SS.BAT = bat_copy                       # пишем только в копию
-sel = json.load(open(BENCH.SELECTION, encoding="utf-8"))
+SS.BAT = bat_copy  # пишем только в копию
+sel = json.load(open(SEL, encoding="utf-8"))
 chosen = sel["chosen"]
 vals = sel["values"][chosen]
 print("chosen:", chosen, "| ngl", vals.get("ngl"), "ncmoe", vals.get("n_cpu_moe"), "cache", vals.get("moe_cache_mib"), "fit", vals.get("fit"))

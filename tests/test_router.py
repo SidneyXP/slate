@@ -16,15 +16,16 @@ mk(a_path); mk(b_path)
 mk(os.path.join(models, "ModelA-DFlash2-draft.gguf"))
 mk(os.path.join(models, "ModelA-vocab.gguf"))
 bat = os.path.join(tmp, "start-engine.bat")
+exe = os.path.join(tmp, "bin", "llama-server.exe")
 with open(bat, "w") as f:
-    f.write('@echo off\r\n"C:\\llama\\bin\\llama-server.exe" --model "%s" --alias modela --threads 8\r\n' % a_path)
+    f.write('@echo off\r\n"%s" --model "%s" --alias modela --threads 8\r\n' % (exe, a_path))
 meta = os.path.join(tmp, "model-settings.json")
 ss.put_model_profile(meta, a_path, {"ngl": "40", "ctx_size": "16384", "threads": "8"})
 slate.APP["conf"] = {"start_bat": bat, "models_dir": models, "model_settings_file": meta,
     "models_preset_file": os.path.join(tmp, "models-preset.ini"),
     "router_bat": os.path.join(tmp, "router-engine.bat"),
     "upstream_host": "127.0.0.1", "upstream_port": 18082,
-    "engine_exe": r"C:\llama\bin\llama-server.exe",
+    "engine_exe": exe,
     "settings_file": os.path.join(tmp, "slate.settings.json")}
 preset_path, mapping = slate.build_router_preset()
 assert len(mapping) == 2, mapping
