@@ -6,7 +6,8 @@
 #   2) Выбирает Python: runtime\python\python.exe (предпочтительно) или системный 3.12+ x64.
 #   3) Выбирает свободные порты движка/Slate (или оставляет текущие, если это наш стек).
 #   4) Создаёт api.key (если нет) и каталог models.
-#   5) Копирует скрипты/монитор в InstallDir (с .bak для изменённых файлов).
+#   5) Копирует скрипты/монитор в InstallDir (с .bak для изменённых файлов)
+#      и прописывает выбранные порты в трей/скрипты запуска.
 #   6) Генерирует start-engine.bat из шаблона (или оставляет существующий).
 #   7) По желанию ставит автозапуск трея в Startup.
 #
@@ -140,38 +141,36 @@ function Copy-WithBackup([string]$Source, [string]$Dest) {
 }
 
 function Get-FilePorts([string]$Path) {
-  $r = @{ Slate = $SlatePort; Engine = $EnginePort }
+  # порты читаем из маркеров файла, а не из констант установщика: payload
+  # может приехать с любым значением по умолчанию (8080/8090/8082)
+  $r = [pscustomobject]@{ Slate = 0; Engine = 0 }
   if (-not (Test-Path $Path)) { return $r }
-  $t = Get-Content -LiteralPath $Path -Raw
-  $m = [regex]::Match($t, '(?m)(?:^|[ \t])--port[ \t]+(\d{2,5})\b')
-  if (-not $m.Success) { $m = [regex]::Match($t, '(?m)^\s*set\s+"?PORT=(\d{2,5})"?\s*$') }
+  $t = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+  $m = [regex]::Match($t, '(?m)^\s*SLATE_PORT\s*=\s*(\d+)')
+  if ($m.Success) { $r.Slate = [int]$m.Groups[1].Value }
+  $m = [regex]::Match($t, '(?m)^\s*LLAMA_PORT\s*=\s*(\d+)')
   if ($m.Success) { $r.Engine = [int]$m.Groups[1].Value }
-  $m = [regex]::Match($t, 'http://(?:127\.0\.0\.1|localhost):(\d{2,5})')
-  if ($m.Success) { $r.Slate = [int]$m.Groups[1].Value }
-  $m = [regex]::Match($t, '(?m)^\s*SLATE_PORT\s*=\s*(\d{2,5})\s*$')
-  if ($m.Success) { $r.Slate = [int]$m.Groups[1].Value }
   return $r
 }
 
 function Set-FilePorts([string]$Path, [int]$OldSlate, [int]$OldEngine, [int]$NewSlate, [int]$NewEngine) {
+  # замена через маркеры, как в legacy install.ps1: покрывает и SLATE_PORT/LLAMA_PORT,
+  # и URL, и LocalPort/Test-Port; иначе 8090->8091 и 8082->X перекраивали бы друг друга
   if (-not (Test-Path $Path)) { return $false }
-  $t = Get-Content -LiteralPath $Path -Raw
-  $n = $t
-  if ($OldEngine -ne $NewEngine) {
-    $n2 = [regex]::Replace($n, '(?m)(^|[ \t])(--port[ \t]+)' + $OldEngine + '\b', "`$1`$2$NewEngine")
-    $n = [regex]::Replace($n2, '(?m)(^\s*set\s+"?PORT=)' + $OldEngine + '("?\s*$)', "`$1$NewEngine`$2")
-  }
-  if ($OldSlate -ne $NewSlate) {
-    $n = $n.Replace("127.0.0.1:$OldSlate", "127.0.0.1:$NewSlate")
-    $n = $n.Replace("localhost:$OldSlate", "localhost:$NewSlate")
-    $n = [regex]::Replace($n, '(?m)(^\s*SLATE_PORT\s*=\s*)' + $OldSlate + '(\s*$)', "`$1$NewSlate`$2")
-  }
-  if ($n -ne $t) {
-    Copy-Item -LiteralPath $Path -Destination ("$Path." + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    [IO.File]::WriteAllText($Path, $n, (New-Object Text.UTF8Encoding($true)))
-    return $true
-  }
-  return $false
+  if ($OldSlate -le 0 -and $OldEngine -le 0) { return $false }
+  $raw = [IO.File]::ReadAllBytes($Path)
+  $hasBom = ($raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF)
+  $text = [Text.Encoding]::UTF8.GetString($raw)
+  if ($hasBom -and $text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+  $orig = $text
+  # сначала в маркеры, потом в новые числа
+  if ($OldSlate -gt 0) { $text = [regex]::Replace($text, "(?<!\d)$OldSlate(?!\d)", '{{SLATE_PORT}}') }
+  if ($OldEngine -gt 0) { $text = [regex]::Replace($text, "(?<!\d)$OldEngine(?!\d)", '{{ENGINE_PORT}}') }
+  $text = $text.Replace('{{SLATE_PORT}}', [string]$NewSlate).Replace('{{ENGINE_PORT}}', [string]$NewEngine)
+  if ($text -eq $orig) { return $false }
+  Copy-Item -LiteralPath $Path -Destination ("$Path." + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+  [IO.File]::WriteAllText($Path, $text, (New-Object Text.UTF8Encoding($hasBom)))
+  return $true
 }
 
 function Write-AutostartVbs([string]$PythonPathFile, [string]$Script, [string]$Path) {
@@ -227,6 +226,8 @@ function Save-Result {
 
 try {
   if (-not $PayloadDir) { $PayloadDir = Join-Path $PSScriptRoot 'payload' }
+  # абсолютный путь: иначе Get-ChildItem FullName не сойдётся с Substring($monitorSrc.Length)
+  if (Test-Path $PayloadDir) { $PayloadDir = (Resolve-Path -LiteralPath $PayloadDir).Path }
   if (-not $PinsPath) { $PinsPath = Join-Path $PSScriptRoot 'pins.json' }
   $fetch = Join-Path $PayloadDir 'fetch-runtime.ps1'
   if (-not (Test-Path $PayloadDir)) { throw "Не найдена папка payload: $PayloadDir" }
@@ -264,9 +265,6 @@ try {
   if ($LASTEXITCODE -ne 0) { Add-Warn "psutil не установлен в выбранном Python (монитор будет работать, но часть метрик может быть недоступна)" }
 
   Write-Host "[3/7] Порты"
-  $refFiles = @((Join-Path $InstallDir 'start-engine.bat'), (Join-Path $InstallDir 'llama-tray.py'), (Join-Path $InstallDir 'monitor\slate.py'))
-  $old = @{ Slate = $SlatePort; Engine = $EnginePort }
-  foreach ($rf in $refFiles) { $p = Get-FilePorts $rf; if (Test-Path $rf) { $old = $p; break } }
   $EnginePort = Test-PortFree $EnginePort 'engine'
   $SlatePort = Test-PortFree $SlatePort 'slate'
   $result.ports = @{ engine = $EnginePort; slate = $SlatePort }
@@ -328,11 +326,32 @@ try {
     if (Copy-WithBackup $_.FullName $dst) { $result.copied += "monitor\$rel" }
   }
 
+  # выбранные порты - в скопированные файлы (как legacy install.ps1:480-484).
+  # Старые порты читаем из только что скопированного трея (дефолты payload),
+  # а не из параметров мастера. monitor\slate.py НЕ патчим: порты он получает
+  # через CLI (--port/--upstream) из сгенерированного monitor\slate-run.bat.
+  $portFiles = @('llama-tray.py', 'stack-up.ps1', 'slate-restart.ps1', 'monitor\slate-restart.ps1')
+  if ($WhatIf) {
+    Write-Host "  будут прописаны порты Slate=$SlatePort движок=$EnginePort в: $($portFiles -join ', ')"
+  } else {
+    $old = Get-FilePorts (Join-Path $InstallDir 'llama-tray.py')
+    foreach ($rel in $portFiles) {
+      if (Set-FilePorts (Join-Path $InstallDir $rel) $old.Slate $old.Engine $SlatePort $EnginePort) {
+        Write-Host "  порты прописаны: $rel"
+      }
+    }
+  }
+
   Write-Host "[6/7] start-engine.bat"
   $batPath = Join-Path $InstallDir 'start-engine.bat'
   $tpl = Join-Path $PayloadDir 'start-engine.bat.tpl'
   if (Test-Path $batPath) {
     Write-Host "  уже есть, оставляю: $batPath"
+    # bat - собственность Slate (модель/флаги): не переписываем, только предупреждаем
+    $bm = [regex]::Match((Get-Content -LiteralPath $batPath -Raw), '(?m)(?:^|[ \t])--port[ \t]+(\d{2,5})\b')
+    if ($bm.Success -and [int]$bm.Groups[1].Value -ne $EnginePort) {
+      Add-Warn "start-engine.bat слушает :$($bm.Groups[1].Value), а выбран :$EnginePort - поправьте порт через Slate (Модели -> Применить)"
+    }
     $result.start_bat = $batPath
   } else {
     $model = Find-ModelForBat (Join-Path $InstallDir 'models')

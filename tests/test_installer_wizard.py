@@ -38,6 +38,18 @@ def test_iss_monitor_payload():
         ".iss: [UninstallDelete] не покрывает {app}\\monitor"
 
 
+def test_set_fileports_called():
+    """7b: Set-FilePorts вызывается после выбора портов, а не только определён."""
+    core = _text(CORE)
+    calls = [ln for ln in core.splitlines()
+             if "Set-FilePorts" in ln and not ln.strip().startswith("function")]
+    assert calls, "install-core: Set-FilePorts определён, но ни разу не вызван (мёртвый код)"
+    m = re.search(r"\$portFiles\s*=\s*@\(([^)]*)\)", core)
+    assert m, "install-core: нет списка файлов для прописывания портов ($portFiles)"
+    for rel in ("llama-tray.py", "stack-up.ps1", "slate-restart.ps1", "monitor\\slate-restart.ps1"):
+        assert rel in m.group(1), f"$portFiles: не покрыт {rel}"
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):
