@@ -135,6 +135,75 @@ def kill_pid_tree(pid):
         logging.exception("taskkill %s не отработал", pid)
 
 
+def process_info(pid):
+    """(Name, CommandLine, ExecutablePath) процесса по PID через CIM; ('','','') при неудаче."""
+    if not pid:
+        return "", "", ""
+    ps = ('Get-CimInstance Win32_Process -Filter "ProcessId=%d" | '
+          'Select-Object Name,CommandLine,ExecutablePath | ConvertTo-Json -Compress') % int(pid)
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps], capture_output=True,
+            encoding="ascii", errors="replace", timeout=15,
+            creationflags=CREATE_NO_WINDOW).stdout or ""
+    except Exception:
+        logging.exception("CIM-запрос процесса %s не отработал", pid)
+        return "", "", ""
+    try:
+        import json
+        d = json.loads(out.strip() or "{}")
+    except ValueError:
+        return "", "", ""
+    if isinstance(d, list):
+        d = d[0] if d else {}
+    if not isinstance(d, dict):
+        return "", "", ""
+    return (str(d.get("Name") or ""), str(d.get("CommandLine") or ""),
+            str(d.get("ExecutablePath") or ""))
+
+
+def _our_python():
+    """Интерпретатор из python.path (его пишет установщик), '' если файла нет."""
+    try:
+        return (BASE / "python.path").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def is_own_owner(pid, kind):
+    """Наш ли процесс на порту (kind: 'slate' | 'engine').
+
+    Чужой процесс на нашем порту нельзя ни подхватывать, ни убивать.
+    Признаки: cmdline содержит slate.py / llama-server.exe И путь под нашим
+    каталогом установки; для относительного запуска (slate-run.bat:
+    `python -u slate.py` из monitor) интерпретатор сверяется с python.path
+    и наличием monitor\\slate.py в нашей папке.
+    """
+    name, cmd, exe_path = process_info(pid)
+    cmd_l = (cmd or "").lower()
+    base_l = str(BASE).lower().rstrip("\\/")
+    if kind == "engine":
+        if not (name or "").lower().startswith("llama-server"):
+            return False
+        if exe_path and exe_path.lower().startswith(base_l + os.sep):
+            return True
+        return base_l in cmd_l
+    if "slate.py" not in cmd_l:
+        return False
+    if base_l in cmd_l or (exe_path and exe_path.lower().startswith(base_l + os.sep)):
+        return True
+    py = _our_python().lower()
+    if py:
+        py_dir = os.path.dirname(py)
+        first = cmd.split('"')[1] if cmd.startswith('"') else (cmd.split(" ") or [""])[0]
+        first_l = first.lower()
+        ours = first_l in (py, os.path.join(py_dir, "python.exe"),
+                           os.path.join(py_dir, "pythonw.exe"))
+        if ours and (BASE / "monitor" / "slate.py").exists():
+            return True
+    return False
+
+
 def wait_port(port, want_open, timeout=15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -170,13 +239,22 @@ def _service_process_running(name):
 
 
 def start_service(name):
-    """Запустить сервис скрыто, если порт ещё не слушает. True = запустили мы."""
+    """Запустить сервис скрыто, если порт ещё не слушает. True = запустили мы.
+
+    Порт занят ЧУЖИМ процессом - не подхватываем и не запускаем поверх.
+    """
     cfg = SERVICES[name]
+    kind = "engine" if name == "llama" else "slate"
     with _op_lock:
         if port_open(cfg["port"]):
-            logging.info("%s уже слушает %s - подхватываю (не перезапускаю)",
-                         name, cfg["port"])
-            _spawned[name] = None
+            owner = pid_by_port(cfg["port"])
+            if owner and is_own_owner(owner, kind):
+                logging.info("%s уже слушает %s - подхватываю (не перезапускаю)",
+                             name, cfg["port"])
+                _spawned[name] = None
+                return False
+            logging.error("порт %s занят чужим процессом (pid %s) - не подхватываю и не запускаю %s",
+                          cfg["port"], owner, name)
             return False
         if _service_process_running(name):
             logging.info("%s процесс уже запущен (модель ещё грузится?) - не дублирую", name)
@@ -197,6 +275,7 @@ def start_service(name):
 
 def stop_service(name):
     cfg = SERVICES[name]
+    kind = "engine" if name == "llama" else "slate"
     with _op_lock:
         owner = pid_by_port(cfg["port"])
         spawned = _spawned.get(name)
@@ -205,18 +284,29 @@ def stop_service(name):
         if spawned and spawned != owner:
             kill_pid_tree(spawned)
         if owner:
-            kill_pid_tree(owner)
+            if is_own_owner(owner, kind):
+                kill_pid_tree(owner)
+            else:
+                logging.error("порт %s занят чужим процессом (pid %s) - не убиваю",
+                              cfg["port"], owner)
         _spawned[name] = None
         wait_port(cfg["port"], False, timeout=5.0)
 
 
 def stop_engine():
-    """Best-effort stop of engine process by port. Never starts engine."""
+    """Best-effort stop of engine process by port. Never starts engine.
+
+    Чужой процесс на порту движка не убиваем.
+    """
     with _op_lock:
         owner = pid_by_port(ENGINE["port"])
         logging.info("stop engine: owner pid=%s", owner)
         if owner:
-            kill_pid_tree(owner)
+            if is_own_owner(owner, "engine"):
+                kill_pid_tree(owner)
+            else:
+                logging.error("порт %s занят чужим процессом (pid %s) - не убиваю",
+                              ENGINE["port"], owner)
         wait_port(ENGINE["port"], False, timeout=10.0)
 
 
