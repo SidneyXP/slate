@@ -13,6 +13,7 @@
 /monitor/slate.settings.json
 /monitor/model-settings.json
 /monitor/slate.state.json
+/monitor/components-state.json
 /monitor/models-preset.ini
 /monitor/router-engine.bat
 /monitor/*.bat

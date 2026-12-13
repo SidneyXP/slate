@@ -39,10 +39,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slate_catalog as catalog          # noqa: E402
 import slate_settings as engine_settings  # noqa: E402
+import slate_components as components    # noqa: E402
 
 # ---------------------------------------------------------------- конфигурация
 
 HOME = os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+components.set_home(HOME)
 
 CONF = {
     "listen_host": "127.0.0.1",
@@ -210,16 +212,9 @@ def provider_state():
 
 # установка Strata (пин-артефакт) и задачи установки.
 # Источник правды пинов — installer/pins.json (его кладёт установщик в
-# {app}\installer); встроенная константа ниже — зеркало strata-пина на случай,
-# если pins.json не доехал до машины (dev-запуск, частичная установка).
-# Обновлять вместе с installer/pins.json (сверяет test_strata_provision.py).
-_STRATA_PIN_FALLBACK = {
-    "file": "strata-control-0.1.79-windows-x86_64.zip",
-    "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-control-0.1.79-windows-x86_64.zip",
-    "sha256": "4030f65db047f78a5eb07c308122b5744243692dd8a9a1df17ef3735d90ea4a5",
-    "extract": "tools/strata/",
-}
-_INSTALL_JOBS = {}
+# {app}\installer); встроенное зеркало живёт в slate_components.FALLBACK_PINS
+# (обновляется вместе с installer/pins.json, сверяет tests/test_components.py).
+_INSTALL_JOBS = components.JOBS
 
 
 def provider_status():
@@ -286,41 +281,22 @@ def provider_apply(obj):
 def api_provider_install():
     """POST /api/provider/install: запускает установку Strata (пин-артефакт)."""
     rid = "provinst_%d" % int(time.time() * 1000)
-    _INSTALL_JOBS[rid] = {"id": rid, "status": "running", "progress": 0, "message": "установка началась"}
+    job = {"id": rid, "status": "running", "progress": 0, "message": "установка началась",
+           "log": [], "kind": "install", "component": "strata", "target": "pinned"}
+    _INSTALL_JOBS[rid] = job
     threading.Thread(target=_strata_install, args=(rid,), daemon=True).start()
     return {"ok": True, "job": rid}
 
 
 def _strata_pins():
-    """Пины Strata: HOME/installer/pins.json (источник правды), иначе встроенная константа."""
-    try:
-        with open(os.path.join(HOME, "installer", "pins.json"), encoding="utf-8") as fh:
-            arts = (json.load(fh).get("strata") or {}).get("artifacts") or []
-        if arts:
-            return arts
-    except (OSError, ValueError):
-        pass
-    return [dict(_STRATA_PIN_FALLBACK)]
+    """Пины Strata: HOME/installer/pins.json (источник правды), иначе встроенное зеркало."""
+    arts = components.pins_for("strata", HOME).get("artifacts") or []
+    return [dict(a) for a in arts] or [dict(components.FALLBACK_PINS["strata"]["artifacts"][0])]
 
 
 def _strata_download(url, dest):
     """Скачать артефакт по URL (чистый Python, без PowerShell). Атомарно через .part."""
-    import urllib.request
-    tmp = dest + ".part"
-    try:
-        with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as fh:
-            while True:
-                chunk = r.read(262144)
-                if not chunk:
-                    break
-                fh.write(chunk)
-        os.replace(tmp, dest)
-    except Exception:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
+    components._download(url, dest)
 
 
 def _strata_install(rid):
@@ -328,10 +304,18 @@ def _strata_install(rid):
 
     Артефакт кэшируется в HOME/tools/strata-src (офлайн-повтор без сети),
     распаковка — в HOME/tools/strata (stock CLI, без патчей бинарников).
+    Загрузчик общий с разделом компонентов (slate_components.fetch_verified).
     """
+    job = _INSTALL_JOBS.setdefault(rid, {"id": rid, "status": "running", "progress": 0,
+                                         "message": "установка началась", "log": []})
+    job.update({"kind": "install", "component": "strata", "status": "running"})
+
+    def cb(progress, message):
+        job["progress"] = max(0, min(100, int(progress)))
+        job["message"] = message
+        job.setdefault("log", []).append(message)
+
     try:
-        import hashlib
-        import zipfile
         cache = os.path.join(HOME, "tools", "strata-src")
         os.makedirs(cache, exist_ok=True)
         for art in _strata_pins():
@@ -341,39 +325,29 @@ def _strata_install(rid):
                 raise RuntimeError("пин Strata без sha256: %s" % name)
             dst = os.path.join(HOME, (art.get("extract") or "tools/strata/").strip("/"))
             os.makedirs(dst, exist_ok=True)
-            src = os.path.join(cache, name)
-            if not os.path.isfile(src):
-                _INSTALL_JOBS[rid] = {"id": rid, "status": "running", "progress": 10,
-                                      "message": "скачивание %s" % name}
-                try:
-                    _strata_download(url, src)
-                except Exception as exc:
-                    raise RuntimeError("не удалось скачать артефакт Strata %s: %s" % (url, exc))
-            _INSTALL_JOBS[rid] = {"id": rid, "status": "running", "progress": 60,
-                                  "message": "проверка sha256: %s" % name}
-            h = hashlib.sha256()
-            with open(src, "rb") as fh:
-                for chunk in iter(lambda: fh.read(262144), b""):
-                    h.update(chunk)
-            if h.hexdigest() != sha:
-                try:
-                    os.remove(src)
-                except OSError:
-                    pass
-                raise RuntimeError("sha256 не совпал: %s (ожидается %s, получен %s)"
-                                   % (name, sha, h.hexdigest()))
-            _INSTALL_JOBS[rid] = {"id": rid, "status": "running", "progress": 80,
-                                  "message": "распаковка %s" % name}
-            with zipfile.ZipFile(src) as zf:
-                zf.extractall(dst)
+            try:
+                src = components.fetch_verified(url, sha256=sha, cache_dir=cache,
+                                                archive=name, job_cb=cb,
+                                                downloader=_strata_download)
+            except Exception as exc:
+                if "sha256" in str(exc).lower():
+                    raise
+                raise RuntimeError("не удалось скачать артефакт Strata %s: %s" % (url, exc))
+            cb(80, "распаковка %s" % name)
+            components.extract_archive(src, dst)
         exe = ""
         for root, _dirs, files in os.walk(os.path.join(HOME, "tools", "strata")):
             if "strata.exe" in files:
                 exe = os.path.join(root, "strata.exe")
                 break
-        _INSTALL_JOBS[rid] = {"id": rid, "status": "done", "exe": exe, "message": "установлено"}
+        job.update({"status": "done", "progress": 100, "exe": exe, "message": "установлено"})
     except Exception as exc:
-        _INSTALL_JOBS[rid] = {"id": rid, "status": "failed", "error": str(exc)}
+        job.update({"status": "failed", "error": str(exc)})
+
+
+def api_components():
+    """GET /api/components: реестр компонентов (latest — из часового кэша)."""
+    return components.list_components(home=HOME)
 
 HIST = 60                 # окно графиков, секунд (столько же ждёт app.js)
 REQ_KEEP = 200            # сколько запросов хранить в таблице Recent
@@ -2343,6 +2317,14 @@ def _stop_strata_runtime():
     return {"stopped": True, "running": True, "model": st.get("model") or ""}
 
 
+# Раздел компонентов стопает движок этим же кодом (без циклического импорта).
+components.set_hooks(
+    stop_llama=_stop_llama_runtime,
+    stop_strata=_stop_strata_runtime,
+    has_nvidia=lambda: bool(machine_info().get("gpu_count")),
+)
+
+
 def unload_model(confirm=False):
     """Stop the active engine/model cleanly."""
     if not confirm:
@@ -2387,6 +2369,13 @@ def load_model(path, confirm=False):
     target = os.path.normpath(str(path or "").strip())
     if not confirm:
         return {"ok": False, "error": "confirm required", "path": target}
+    # Идёт установка компонента движка (смена bin/, tools/strata): старт модели
+    # подрался бы за exe/порт с job-ом. 409 на уровне API.
+    busy = components.engine_job_running()
+    if busy:
+        return {"ok": False, "code": 409, "busy": True,
+                "error": "идёт установка компонента: %s" % (busy.get("component") or "?"),
+                "path": target}
     try:
         plan = plan_model_load(target)
     except ValueError as e:
@@ -3466,6 +3455,18 @@ class Handler(BaseHTTPRequestHandler):
             if not job:
                 return self._json({"error": {"message": "нет такой задачи: " + rid, "code": 404}}, 404)
             return self._json(job)
+        if path == "/api/components":
+            return self._json(api_components())
+        if path == "/api/components/check" and self.command == "POST":
+            return self.api_components_check(body)
+        if path == "/api/components/install" and self.command == "POST":
+            return self.api_components_install(body)
+        if path.startswith("/api/components/jobs/") and self.command == "GET":
+            rid = path[len("/api/components/jobs/"):].strip("/")
+            job = components.get_job(rid)
+            if not job:
+                return self._json({"error": {"message": "нет такой задачи: " + rid, "code": 404}}, 404)
+            return self._json(job)
         if path == "/api/setup/profile":
             return self.api_setup_profile()
         if path == "/api/setup/recommend" and self.command == "POST":
@@ -3687,6 +3688,37 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             st = {}
         return self._json({"ok": True, "health": health, "status": st})
+
+    def api_components_check(self, body):
+        """POST /api/components/check {id?}: фоновая проверка latest (кэш 1 ч)."""
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        ids = obj.get("ids")
+        if ids is None:
+            one = str(obj.get("id") or "").strip()
+            ids = [one] if one else None
+        elif not isinstance(ids, list):
+            return self._json({"error": {"message": "ids должен быть списком"}}, 400)
+        res = components.start_check(ids, home=HOME)
+        if res.get("error"):
+            return self._json({"ok": False, "error": {"message": res["error"]}}, 400)
+        return self._json(res)
+
+    def api_components_install(self, body):
+        """POST /api/components/install {id, confirm:true, target}: job установки."""
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if obj.get("confirm") is not True:
+            return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+        res = components.start_install(obj.get("id"), obj.get("target") or "pinned", home=HOME)
+        if res.get("busy"):
+            return self._json({"ok": False, "error": {"message": res.get("error") or "идёт установка компонента",
+                                                      "code": 409}, "job": res.get("job")}, 409)
+        if res.get("error"):
+            return self._json({"ok": False, "error": {"message": res["error"]}}, 400)
+        return self._json({"ok": True, "job": res["job"]})
 
     def api_models_load(self, body):
         obj = self._body_json(body)

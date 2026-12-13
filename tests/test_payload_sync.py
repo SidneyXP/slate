@@ -26,6 +26,7 @@ EXCLUDE_DIRS = {"__pycache__", "logs", "shots"}
 REQUIRED_MONITOR = [
     "slate.py", "slate_catalog.py", "slate_settings.py",
     "slate_provider.py", "slate_setup.py", "slate_bench.py",
+    "slate_components.py",
 ]
 
 

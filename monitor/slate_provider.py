@@ -43,8 +43,8 @@ def save(path, patch):
     return cfg
 
 
-def find_exe(cfg):
-    tools = os.path.join(HOME, "tools", "strata")
+def find_exe(cfg, home=None):
+    tools = os.path.join(home or HOME, "tools", "strata")
     for cand in (cfg.get("strata_exe"), os.path.join(tools, "strata.exe"),
                  shutil.which("strata"),
                  os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Strata", "strata.exe")):
