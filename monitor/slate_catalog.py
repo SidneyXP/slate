@@ -138,12 +138,27 @@ def is_draft(name):
     return bool(DRAFT_RE.search(low))
 
 
-AUX_RE = re.compile(r"(mmproj|vocab|refusal|tokenizer|projector)")
+AUX_RE = re.compile(r"(mmproj|vocab|refusal|tokenizer|projector|-ple-|\.strata$)")
 
 
 def is_aux(name):
     base = str(name or "").lower().replace("\\", "/").rsplit("/", 1)[-1]
     return bool(AUX_RE.search(base))
+
+
+# Архитектуры, которые llama.cpp не грузит вообще.
+FOREIGN_ARCH = {"strata-ple", "strata"}
+
+
+def engine_of(name="", arch=""):
+    """Какой движок умеет открыть файл: llama.cpp, strata или unknown."""
+    if str(name or "").lower().endswith(".strata"):
+        return "strata"
+    if str(arch or "").lower() in FOREIGN_ARCH:
+        return "strata"
+    if str(name or "").lower().endswith(".gguf"):
+        return "llama.cpp"
+    return "unknown"
 
 
 def detail(repo):
