@@ -30,6 +30,11 @@ def test_gitignore_runtime_state():
                 "/installer/payload/monitor/provider.json",
                 "/installer/payload/monitor/models-preset.ini",
                 "/installer/payload/monitor/router-engine.bat",
+                "/installer/payload/monitor/fit-results.json",
+                "/installer/payload/monitor/fit-results.md",
+                "/installer/payload/monitor/fitprobe.lock",
+                "/installer/payload/monitor/setup-bench-results-v2.json",
+                "/installer/payload/monitor/setup-bench-results-v2.md",
                 "Thumbs.db", ".DS_Store"):
         assert pat in patterns, pat
     if not GIT:
