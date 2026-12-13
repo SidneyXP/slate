@@ -85,6 +85,8 @@ class Provider:
                 "raw": data}
 
     def start(self, model=None):
+        if not self.exe:
+            raise RuntimeError("strata.exe не найден — укажите путь в настройки")
         args = ["launch", "--no-tui", "--port", str(self.cfg.get("strata_port") or 8081)]
         extra = [str(x) for x in (self.cfg.get("strata_args") or [])]
         model = str(model or self.cfg.get("strata_model") or "").strip()

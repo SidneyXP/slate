@@ -2241,7 +2241,11 @@ def _stop_strata_runtime():
     running = bool(st.get("running")) or bool(prov.health())
     if not running:
         return {"stopped": False, "running": False}
-    prov.stop()
+    try:
+        prov.stop()
+    except Exception as exc:
+        return {"stopped": False, "running": True, "model": st.get("model") or "",
+                "error": str(exc) or exc.__class__.__name__}
     for _ in range(30):
         if not prov.health():
             break
@@ -2269,8 +2273,12 @@ def _strata_args_for_model(model_path):
         if skip:
             skip = False
             continue
-        if a == "--model":
+        al = str(a).strip().lower()
+        if al == "--model":
             skip = True
+            continue
+        if al.startswith("--model="):
+            # склеенная форма --model=path (включая варианты регистра)
             continue
         if str(a).strip():
             extras.append(str(a))
@@ -2325,24 +2333,35 @@ def load_model(path, confirm=False):
     if eng == "strata":
         llama_stop = _stop_llama_runtime()
         result["stopped_llama"] = llama_stop
-        _set_provider_cfg("strata", {"strata_model": target, "strata_args": _strata_args_for_model(target)})
-        prov = provider.Provider(cfg=PROVIDER_CFG)
         try:
-            st = prov.status(timeout=3)
-        except Exception:
-            st = {}
-        running = bool(st.get("running")) or bool(prov.health())
-        same = str(st.get("model") or "").strip().lower() in (os.path.basename(target).lower(), target.lower())
-        if running and same:
-            result.update({"ok": True, "status": "already-loaded", "already": True, "engine_model": st.get("model") or ""})
+            _set_provider_cfg("strata", {"strata_model": target, "strata_args": _strata_args_for_model(target)})
+            prov = provider.Provider(cfg=PROVIDER_CFG)
+            try:
+                st = prov.status(timeout=3)
+            except Exception:
+                st = {}
+            running = bool(st.get("running")) or bool(prov.health())
+            reported = str(st.get("model") or "").strip()
+            # Сверяем полные пути без учёта регистра. Если CLI вернул только имя
+            # без разделителей пути, допустимо сравнение по basename.
+            if os.sep in reported or (os.path.altsep and os.path.altsep in reported):
+                same = (os.path.normcase(os.path.normpath(reported))
+                        == os.path.normcase(os.path.normpath(target)))
+            else:
+                same = reported.lower() == os.path.basename(target).lower()
+            if running and same:
+                result.update({"ok": True, "status": "already-loaded", "already": True, "engine_model": st.get("model") or ""})
+                return result
+            if running:
+                prov.stop()
+                for _ in range(30):
+                    if not prov.health():
+                        break
+                    time.sleep(0.5)
+            ok = prov.start(model=target)
+        except Exception as exc:
+            result.update({"ok": False, "status": "failed", "error": str(exc) or exc.__class__.__name__})
             return result
-        if running:
-            prov.stop()
-            for _ in range(30):
-                if not prov.health():
-                    break
-                time.sleep(0.5)
-        ok = prov.start(model=target)
         st2 = {}
         try:
             st2 = prov.status(timeout=3)
