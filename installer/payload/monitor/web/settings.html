@@ -23,7 +23,7 @@
   <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Slate</span></div>
   <div class="crumb">
     <span class="crumb-sep" aria-hidden="true">/</span>
-    <span class="model">флаги llama-server</span>
+    <span class="model">флаги сервера ЛЛМ</span>
   </div>
   <span class="grow"></span>
   <button type="button" class="theme" id="theme" title="Палитра">aA</button>
@@ -34,48 +34,10 @@
   <div class="page">
     <div class="page-head">
       <h1>Настройки движка</h1>
-      <p>Флаги запуска <code>llama-server</code>, сгруппированные по смыслу, с объяснением каждого параметра (кнопка «?»).
+      <p>Флаги запуска сервера ЛЛМ, сгруппированные по смыслу, с объяснением каждого параметра (кнопка «?»).
       Пустое значение = «не задавать»: движок применит свой дефолт. Почти все флаги вступают в силу только после
       рестарта движка; сэмплинг-значения ниже — лишь дефолты для клиентов, которые не прислали свои параметры в запросе.</p>
     </div>
-
-    <section class="param-group card" id="provider-card">
-      <div class="pg-head" style="display:flex;justify-content:space-between;gap:14px;align-items:start">
-        <div>
-          <h2>Движок (провайдер)</h2>
-          <p>Slate управляет запуском и прокси. Моделями Strata управляет сам Strata (Slate их не скачивает и не выбирает).</p>
-        </div>
-        <span class="note" id="prov-status" style="font-size:12.5px;color:var(--fg-3)"></span>
-      </div>
-      <div style="display:flex;flex-direction:column;gap:14px;padding:4px 0 2px">
-        <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start">
-          <label style="display:flex;gap:8px;align-items:flex-start;max-width:420px">
-            <input type="radio" name="prov-kind" value="llama.cpp" id="prov-llama" style="margin-top:4px">
-            <span><b>llama.cpp</b><br><span class="note">локальные GGUF, порт 8082</span></span>
-          </label>
-          <label style="display:flex;gap:8px;align-items:flex-start;max-width:420px">
-            <input type="radio" name="prov-kind" value="strata" id="prov-strata" style="margin-top:4px">
-            <span><b>Strata</b><br><span class="note">внешний движок, порт 8081</span></span>
-          </label>
-        </div>
-        <div id="prov-strata-fields" style="display:grid;grid-template-columns:160px minmax(0,1fr);gap:10px 14px;align-items:center">
-          <label for="prov-exe">Путь к strata.exe</label>
-          <input class="inp" id="prov-exe" type="text" placeholder="C:\...\strata.exe или пусто (автопоиск)">
-          <label for="prov-port">Порт</label>
-          <input class="inp" id="prov-port" type="number" min="1" max="65535" step="1" value="8081" style="max-width:140px">
-          <label for="prov-args">Доп. аргументы</label>
-          <input class="inp" id="prov-args" type="text" placeholder="например --no-tui">
-          <span></span>
-          <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="prov-autostart"> <span>Запускать при старте Slate</span></label>
-        </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-          <button type="button" class="btn" id="prov-save">Сохранить провайдера</button>
-          <button type="button" class="btn ghost" id="prov-test">Проверить</button>
-          <button type="button" class="btn ghost" id="prov-install">Установить Strata</button>
-          <span class="note" id="prov-msg" style="font-size:12.5px"></span>
-        </div>
-      </div>
-    </section>
 
     <div class="toolbar">
       <span class="note" style="font-size:12.5px;color:var(--fg-3)">Режим:</span>
@@ -133,7 +95,7 @@
             <button type="button" class="btn solid" id="apply">Применить к start-engine.bat…</button>
           </div>
           <p class="note" style="margin-top:10px">«Применить» сначала покажет дифф, потом запишет файл и оставит
-          бэкап <code>start-engine.bat.YYYYMMDD-HHMMSS</code>. Рестарт останавливает только llama-server
+          бэкап <code>start-engine.bat.YYYYMMDD-HHMMSS</code>. Рестарт останавливает только сервер ЛЛМ
           (Slate продолжит работать и подхватит движок, когда тот встанет). Формат команды при записи станет
           каноническим: длинные флаги, по одному на строку.</p>
         </div>
@@ -157,17 +119,6 @@
   </form>
 </dialog>
 
-
-<dialog id="confirm" class="price wide">
-  <form method="dialog" id="confirm-form">
-    <div class="price-head"><h3 id="confirm-title">Подтверждение</h3><p id="confirm-text"></p></div>
-    <div class="price-foot">
-      <span class="price-msg" id="confirm-msg"></span><span class="grow"></span>
-      <button type="button" class="price-ghost" id="confirm-no">Отмена</button>
-      <button type="submit" class="price-save" id="confirm-yes">Подтвердить</button>
-    </div>
-  </form>
-</dialog>
 
 </body>
 </html>

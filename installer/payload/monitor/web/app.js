@@ -1151,7 +1151,7 @@ function openSupport() {
     d.innerHTML = `<form method="dialog">
 <div class="price-head"><h3>О программе Slate</h3><p>Slate — это панель Basalt для llama.cpp. Интерфейс — форк
 <a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer">jesdga95/basalt</a> (MIT); цифры берутся из
-<code>--metrics</code>, <code>/slots</code>, <code>/props</code> сервера llama-server, NVML, psutil и собственного журнала запросов прокси.
+<code>--metrics</code>, <code>/slots</code>, <code>/props</code> сервера ЛЛМ, NVML, psutil и собственного журнала запросов прокси.
 llama.cpp не публикует распределение обращений по экспертам, поэтому карта показывает, где на самом деле лежат веса модели (VRAM / RAM).</p></div>
 <div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost">Закрыть</button></div></form>`;
     document.body.append(d);
