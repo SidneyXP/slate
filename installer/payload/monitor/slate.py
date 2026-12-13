@@ -42,26 +42,28 @@ import slate_settings as engine_settings  # noqa: E402
 
 # ---------------------------------------------------------------- конфигурация
 
+HOME = os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 CONF = {
     "listen_host": "127.0.0.1",
     "listen_port": 8090,
     "upstream_host": "127.0.0.1",
     "upstream_port": 8082,
-    "log_file": r"C:\llama\logs\server.log",
+    "log_file": os.path.join(HOME, "logs", "server.log"),
     "web_dir": os.path.join(os.path.dirname(os.path.abspath(__file__)), "web"),
     "state_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "slate.state.json"),
-    # llama-server запущен с --api-key-file: без этого ключа он отвечает 401.
+    # llama-server берёт ключ из --api-key-file: без этого любой POST -> 401.
     # Slate подставляет его в свои запросы (/props, /slots, /metrics, /health) и в
-    # проксируемые, если клиент не прислал свой Authorization.
-    "api_key_file": r"C:\llama\api.key",
-    # страницы Models / Settings: каталог GGUF, загрузка и боевой .bat движка
-    "models_dir": r"C:\llama\models",
-    "start_bat": r"C:\llama\start-engine.bat",
-    "engine_exe": r"C:\llama\bin\llama-server.exe",
+    # инспекторе, если юзер не задал свой Authorization.
+    "api_key_file": os.path.join(HOME, "api.key"),
+    # вкладки Models / Settings: скачать GGUF, запустить и править .bat движка
+    "models_dir": os.path.join(HOME, "models"),
+    "start_bat": os.path.join(HOME, "start-engine.bat"),
+    "engine_exe": os.path.join(HOME, "bin", "llama-server.exe"),
     "settings_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "slate.settings.json"),
-    # общие настройки + per-модель профили (метаданные моделей; удаляются с моделью)
+    # общий конструктор + per-модель профили (дополняют шаблон; параметры в шаблоне)
     "model_settings_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "model-settings.json"),
-    # пустой роутер: preset из локальных моделей + сгенерированный router-bat
+    # режим роутера: preset из активного профиля + сгенерированный router-bat
     "models_preset_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "models-preset.ini"),
     "router_bat": os.path.join(os.path.dirname(os.path.abspath(__file__)), "router-engine.bat"),
 }
@@ -106,6 +108,182 @@ def set_api_key(value):
 def new_api_key():
     return os.urandom(32).hex()
 
+
+# ---------------------------------------------------------------- Strata-провайдер
+
+import slate_provider as provider   # noqa: E402
+
+PROVIDER_CFG = provider.load(provider.config_path(os.path.dirname(os.path.abspath(__file__))))
+
+LLAMA_ONLY = ("/props", "/slots", "/load", "/unload", "/tokenize",
+              "/embeddings", "/infill", "/v1/embeddings", "/v1/infill")
+
+
+def upstream():
+    """(host, port, key) активного движка. При strata — порт Strata."""
+    if PROVIDER_CFG.get("provider") == "strata":
+        return "127.0.0.1", int(PROVIDER_CFG.get("strata_port") or 8081), provider_key()
+    return CONF["upstream_host"], CONF["upstream_port"], api_key()
+
+
+def up_fetch(path, timeout=2.0):
+    """Fetch через апстрим: host/port/key берутся из upstream()."""
+    uh, up_port, _key = upstream()
+    return fetch(uh, up_port, path, timeout)
+
+
+_provider_key_t = 0.0
+_provider_key = ""
+
+
+def provider_key():
+    global _provider_key_t, _provider_key
+    now = time.time()
+    if now - _provider_key_t < 60:
+        return _provider_key
+    key = ""
+    try:
+        key = provider.Provider(cfg=PROVIDER_CFG).show_key()
+    except Exception:
+        key = ""
+    _provider_key_t, _provider_key = now, key
+    return key
+
+
+def llama_only_blocked(path):
+    return PROVIDER_CFG.get("provider") == "strata" and str(path or "").split("?")[0] in LLAMA_ONLY
+
+
+def strata_control(action):
+    """Действия над Strata: запуск/остановка самой внешней программы."""
+    prov = provider.Provider(cfg=PROVIDER_CFG)
+    if action in ("start", "restart"):
+        st = prov.status()
+        if st.get("running"):
+            prov.stop()
+        ok = prov.start()
+        st = prov.status()
+        return {"ok": ok, "provider": "strata",
+                "up": bool(ok and st.get("running")),
+                "model": st.get("model") or ""}
+    if action in ("stop", "unload"):
+        prov.stop()
+        return {"ok": True, "provider": "strata", "up": False, "model": ""}
+    if action == "warm":
+        return {"ok": True, "skipped": "Strata прогревает модель сама"}
+    if action == "switch":
+        return {"error": "моделями управляет Strata: `strata launch --model …`"}
+    return {"error": "неизвестное действие: %s" % action}
+
+
+def provider_state():
+    """Статус провайдера для api/state: имя, up, model, port."""
+    name = PROVIDER_CFG.get("provider") or "llama.cpp"
+    if name != "strata":
+        uh, up_port = upstream()[:2]
+        ok = bool(fetch(uh, up_port, "/health", 1.5))
+        return {"name": name, "up": ok, "model": "", "port": up_port}
+    prov = provider.Provider(cfg=PROVIDER_CFG)
+    try:
+        st = prov.status()
+    except Exception:
+        st = {}
+    return {"name": "strata", "up": bool(prov.health()),
+            "model": st.get("model") or "",
+            "port": int(PROVIDER_CFG.get("strata_port") or 8081)}
+
+
+# установка Strata (пин-артефакт из плана 3) и задачи установки
+_STRATA_INSTALL_FILES = ["strata-control-0.1.79-windows-x86_64.zip"]
+_INSTALL_JOBS = {}
+
+
+def provider_status():
+    """GET /api/provider: config, exe, installed, running, version, model, key_set."""
+    prov = provider.Provider(cfg=PROVIDER_CFG)
+    exe = provider.find_exe(PROVIDER_CFG)
+    version = ""
+    if exe:
+        try:
+            cp = subprocess.run([exe, "--version"], capture_output=True, timeout=10)
+            out = (cp.stdout or b"").decode("utf-8", "replace")
+            version = out.strip().splitlines()[0].strip() if out.strip() else ""
+        except Exception:
+            version = ""
+    try:
+        st = prov.status(timeout=3)
+    except Exception:
+        st = {}
+    return {"config": PROVIDER_CFG, "exe": exe or "", "installed": bool(exe),
+            "running": bool(prov.health()), "version": version,
+            "model": st.get("model") or "", "key_set": bool(api_key())}
+
+
+def provider_apply(obj):
+    """POST /api/provider: смена конфига (требует confirm). Возвращает (status, json)."""
+    global PROVIDER_CFG, _provider_key_t, _provider_key
+    if not isinstance(obj, dict) or obj.get("confirm") is not True:
+        return 400, {"error": {"message": "нужно подтверждение (confirm)"}}
+    if obj.get("provider") not in ("llama.cpp", "strata"):
+        return 400, {"error": {"message": "provider должен быть llama.cpp или strata"}}
+    try:
+        port = int(obj.get("strata_port", PROVIDER_CFG.get("strata_port")))
+        if not (1 <= port <= 65535):
+            raise ValueError
+    except (TypeError, ValueError):
+        return 400, {"error": {"message": "порт должен быть от 1 до 65535"}}
+    exe = obj.get("strata_exe", "")
+    if exe and not os.path.isfile(exe):
+        return 400, {"error": {"message": "exe не найден: " + exe}}
+    patch = {"provider": obj["provider"], "strata_port": port}
+    if "strata_exe" in obj:
+        patch["strata_exe"] = exe
+    if "strata_args" in obj:
+        patch["strata_args"] = list(obj["strata_args"] or [])
+    if "strata_autostart" in obj:
+        patch["strata_autostart"] = bool(obj["strata_autostart"])
+    cfg_path = provider.config_path(os.path.dirname(os.path.abspath(__file__)))
+    cfg = provider.save(cfg_path, patch)
+    PROVIDER_CFG = cfg
+    _provider_key_t, _provider_key = 0.0, ""
+    return 200, {"ok": True, "config": cfg}
+
+
+def api_provider_install():
+    """POST /api/provider/install: запускает установку Strata (пин-артефакт)."""
+    rid = "provinst_%d" % int(time.time() * 1000)
+    _INSTALL_JOBS[rid] = {"id": rid, "status": "running", "progress": 0, "message": "установка началась"}
+    threading.Thread(target=_strata_install, args=(rid,), daemon=True).start()
+    return {"ok": True, "job": rid}
+
+
+def _strata_install(rid):
+    try:
+        app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        dst = os.path.join(app_dir, "tools", "strata")
+        src = None
+        for base in (os.path.join(app_dir, "tools", "strata-src"), app_dir, os.getcwd()):
+            for name in _STRATA_INSTALL_FILES:
+                cand = os.path.join(base, name)
+                if os.path.isfile(cand):
+                    src = cand
+                    break
+            if src:
+                break
+        if not src:
+            raise RuntimeError("артефакт Strata не найден (ожидается %s)" % ", ".join(_STRATA_INSTALL_FILES))
+        os.makedirs(dst, exist_ok=True)
+        import zipfile
+        with zipfile.ZipFile(src) as zf:
+            zf.extractall(dst)
+        exe = ""
+        for root, _dirs, files in os.walk(dst):
+            if "strata.exe" in files:
+                exe = os.path.join(root, "strata.exe")
+                break
+        _INSTALL_JOBS[rid] = {"id": rid, "status": "done", "exe": exe, "message": "установлено"}
+    except Exception as exc:
+        _INSTALL_JOBS[rid] = {"id": rid, "status": "failed", "error": str(exc)}
 
 HIST = 60                 # окно графиков, секунд (столько же ждёт app.js)
 REQ_KEEP = 200            # сколько запросов хранить в таблице Recent
@@ -332,7 +510,7 @@ def fetch(host, port, path, timeout=2.0):
     try:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
         headers = {"Accept": "*/*", "Connection": "close"}
-        key = api_key()
+        key = upstream()[2]
         if key:
             headers["Authorization"] = "Bearer " + key
         conn.request("GET", path, headers=headers)
@@ -415,13 +593,13 @@ class Metrics:
 
     def poll(self):
         got = False
-        m = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/metrics", 1.5)
+        m = fetch(*upstream()[:2], "/metrics", 1.5)
         if m and m[0] == 200:
             s, ser = parse_prom(m[1].decode("utf-8", "replace"))
             with self.lock:
                 self.sums, self.series = s, ser
             got = True
-        sl = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/slots", 1.5)
+        sl = fetch(*upstream()[:2], "/slots", 1.5)
         if sl and sl[0] == 200:
             try:
                 with self.lock:
@@ -436,14 +614,14 @@ class Metrics:
                 self._child_port = router_child_port()
                 self._child_t = now0
             if self._child_port:
-                csl = fetch(self.conf["upstream_host"], str(self._child_port), "/slots", 1.5)
+                csl = fetch(*upstream()[:2], str(self._child_port), "/slots", 1.5)
                 if csl and csl[0] == 200:
                     try:
                         with self.lock:
                             self.slots = json.loads(csl[1].decode("utf-8", "replace"))
                     except Exception:
                         pass
-                cm = fetch(self.conf["upstream_host"], str(self._child_port), "/metrics", 1.5)
+                cm = fetch(*upstream()[:2], str(self._child_port), "/metrics", 1.5)
                 if cm and cm[0] == 200:
                     s, ser = parse_prom(cm[1].decode("utf-8", "replace"))
                     with self.lock:
@@ -1067,12 +1245,29 @@ class State:
         self.reachable = False
         self.known = state_read(conf["state_file"]).get("model", {}) or {}
 
+    def _refresh_meta_strata(self):
+        """В режиме strata /props не существует: модель из Provider.status()."""
+        prov = provider.Provider(cfg=PROVIDER_CFG)
+        try:
+            self.reachable = bool(prov.health())
+            st = prov.status()
+        except Exception:
+            self.reachable = False
+            st = {}
+        self.props = {"model_path": "", "model_alias": (st.get("model") or "")}
+        self.loading = False
+        self.loaded = bool(self.reachable)
+        self.remember()
+
     def refresh_meta(self):
         now = time.time()
         if now - self.props_t < 5:
             return
         self.props_t = now
-        got = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/props", 1.5)
+        if PROVIDER_CFG.get("provider") == "strata":
+            self._refresh_meta_strata()
+            return
+        got = fetch(*upstream()[:2], "/props", 1.5)
         if got and got[0] == 200:
             try:
                 self.props = json.loads(got[1].decode("utf-8", "replace"))
@@ -1084,7 +1279,7 @@ class State:
                 # router /props не знает модель: спрашиваем child загруженной
                 cp = router_child_port()
                 if cp:
-                    cg = fetch(self.conf["upstream_host"], str(cp), "/props", 1.5)
+                    cg = fetch(*upstream()[:2], str(cp), "/props", 1.5)
                     if cg and cg[0] == 200:
                         try:
                             self.props = json.loads(cg[1].decode("utf-8", "replace"))
@@ -1094,7 +1289,7 @@ class State:
             # прошлые /props остаются в памяти - но выводить их как нынешние нельзя:
             # шапка рисует "Answering" по устаревшим данным, когда движок уже лёг
             self.reachable = False
-        h = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/health", 1.5)
+        h = fetch(*upstream()[:2], "/health", 1.5)
         txt = ""
         if h:
             try:
@@ -1102,7 +1297,7 @@ class State:
             except Exception:
                 txt = h[1].decode("utf-8", "replace")[:80]
         self.loading = "loading" in txt.lower()
-        self.loaded = bool(self.props) and not self.loading
+        self.loaded = bool(self.reachable and self.props) and not self.loading
         if self.props.get("model_path") and str(self.props["model_path"]).lower() not in ("none",) \
                 and not str(self.props["model_path"]).lower().endswith(".exe") \
                 and (self.weights is None or not self.weights.ok
@@ -1144,6 +1339,16 @@ class State:
         if not path:
             return self.known.get("name") or ""
         return re.sub(r"(-\d+-of-\d+)?\.gguf$", "", os.path.basename(path), flags=re.I)
+
+    def active_path(self):
+        """Путь, который движок держит прямо сейчас. После stop/unload —
+        пусто, даже если props остались от прошлого запуска."""
+        if not self.reachable:
+            return ""
+        path = str((self.props or {}).get("model_path") or "")
+        if not path or path.lower() == "none" or path.lower().endswith(".exe"):
+            return ""
+        return path
 
     def remember(self):
         """Сохранить путь и имя модели, чтобы шапка не пустела во время загрузки."""
@@ -1308,8 +1513,9 @@ class State:
             "hardware_static": self.hw.static,
             "models": models,
             "startup": {"state": "ready", "checked": 1, "total": 1, "failed": []},
-            "server": {"upstream": "%s:%s" % (self.conf["upstream_host"], self.conf["upstream_port"]),
+            "server": {"upstream": "%s:%s" % tuple(upstream()[:2]),
                        "metrics": bool(sums), "note": "Slate / llama.cpp"},
+            "provider": provider_state(),
         }
 
 
@@ -1540,8 +1746,13 @@ class Proxy:
     def __init__(self, conf, reqs, trans=None):
         self.conf, self.r, self.t = conf, reqs, trans or Transcripts()
 
+    def _llama_only_block(self, handler, path):
+        handler._json({"error": {"message": "Провайдер Strata не поддерживает %s: это ручка llama.cpp" % path}}, 501)
+
     def handle(self, handler, path, body):
         up_path = UI_REWRITE.get(path, path)
+        if llama_only_blocked(up_path):
+            return self._llama_only_block(handler, up_path)
         tracked = handler.command in ("POST", "PUT") and (
             up_path.startswith("/v1/") or up_path in ("/completion", "/completions", "/v1/messages"))
         api = "anthropic" if up_path.startswith("/v1/messages") else ("openai" if up_path.startswith("/v1/") else "native")
@@ -1554,7 +1765,7 @@ class Proxy:
             rid = self.r.begin(up_path, api, 0, estimate_prompt(body))
             if self.conf.get("transcripts", True):
                 self.t.begin(rid, up_path, api, body, model, stream, fmt)
-        host, port = self.conf["upstream_host"], self.conf["upstream_port"]
+        host, port = upstream()[:2]
         try:
             sock = socket.create_connection((host, port), timeout=1800)
             sock.sendall(self.build_request(handler, up_path, body))
@@ -1610,7 +1821,7 @@ class Proxy:
     def build_request(self, handler, up_path, body):
         """llama.cpp (cpp-httplib) требует Host: без него отвечает 400 с пустым телом."""
         lines = ["%s %s HTTP/1.1" % (handler.command, up_path)]
-        host = handler.headers.get("Host") or "%s:%s" % (self.conf["upstream_host"], self.conf["upstream_port"])
+        host = handler.headers.get("Host") or "%s:%s" % tuple(upstream()[:2])
         lines.append("Host: " + host)
         sent_auth = False
         for k, v in handler.headers.items():
@@ -1621,7 +1832,7 @@ class Proxy:
             lines.append("%s: %s" % (k, v))
         # клиент может прийти без ключа (старые скрипты, браузер Slate) - тогда
         # подставляем свой из файла; присланный клиентом ключ не перетираем
-        key = api_key()
+        key = upstream()[2]
         if key and not sent_auth:
             lines.append("Authorization: Bearer " + key)
         if body:
@@ -1895,21 +2106,317 @@ def model_meta_remote(repo, series="", quant=""):
     return meta, d
 
 
-def restart_engine(dry_run=False):
-    """Перезапуск llama-server через боевой start-engine.bat (WMI - вне дерева процессов Slate).
+def model_path_problem(path):
+    """Почему файл нельзя запустить в llama.cpp ('' — можно)."""
+    path = str(path or "")
+    if not path or not os.path.isfile(path):
+        return "файл модели не найден"
+    name = os.path.basename(path)
+    if catalog.is_aux(name):
+        return "это компаньон Strata (PLE/mmproj/токенизатор), llama.cpp его не открывает"
+    arch = ""
+    try:
+        arch = Weights(path).arch or ""
+    except Exception:
+        pass
+    if catalog.engine_of(name, arch) != "llama.cpp":
+        return "Модель запускается движком Strata, llama.cpp её не открывает"
+    return ""
 
-    Slate при этом не трогаем: он продолжит проксировать, когда движок встанет.
-    Реальный запуск - только по явному confirm из страницы Settings."""
-    bat = APP["conf"]["start_bat"]
+
+
+def engine_for_model(path="", arch=""):
+    """Engine that can run a model path/artifact: 'llama.cpp', 'strata' or 'unknown'."""
+    return catalog.engine_of(name=os.path.basename(str(path or "")), arch=arch, path=str(path or ""))
+
+
+def _model_load_problem(path, check_exists=False):
+    """Return human-readable reason why path cannot be loaded as a runnable model, else ''."""
+    path = str(path or "").strip()
+    if not path:
+        return "model path is empty"
+    name = os.path.basename(path)
+    eng = engine_for_model(path)
+    if eng == "llama.cpp":
+        if check_exists and not os.path.isfile(path):
+            return "model file not found: %s" % path
+        return ""
+    if eng == "strata":
+        # local .strata artifact must exist; non-path ids are allowed for stock Strata CLI
+        if check_exists and (path.lower().endswith(".strata") or os.path.sep in path or (os.path.altsep and os.path.altsep in path)):
+            if not os.path.exists(path):
+                return "model file not found: %s" % path
+        return ""
+    if catalog.is_aux(name):
+        return "unsupported auxiliary artifact (mmproj/tokenizer/projector/etc): %s" % name
+    return "unsupported model for llama.cpp/Strata: %s" % name
+
+
+def plan_model_load(path, arch=""):
+    """Validate and describe a model-load action (no side effects)."""
+    path = os.path.normpath(str(path or "").strip())
+    problem = _model_load_problem(path, check_exists=False)
+    if problem:
+        raise ValueError(problem)
+    eng = engine_for_model(path, arch=arch)
+    warnings = []
+    if not os.path.exists(path) and (eng == "llama.cpp" or (eng == "strata" and path.lower().endswith(".strata"))):
+        warnings.append("model file not found: %s" % path)
+    conf = APP.get("conf") or {}
+    llama_port = conf.get("upstream_port") or 8091
+    strata_port = int((PROVIDER_CFG or {}).get("strata_port") or 8081)
+    plan = {
+        "ok": True,
+        "engine": eng,
+        "path": path,
+        "model": path,
+        "port": llama_port if eng == "llama.cpp" else strata_port,
+        "warnings": warnings,
+    }
+    if eng == "llama.cpp":
+        vals = {}
+        try:
+            vals = draft_values() or bat_values()
+        except Exception:
+            vals = {}
+        if vals:
+            v = dict(vals)
+            v["model"] = path
+            v.setdefault("alias", os.path.splitext(os.path.basename(path))[0])
+            plan["applied_settings"] = {k: v[k] for k in ("model", "ctx_size", "gpu_layers", "threads", "parallel", "alias") if k in v}
+    elif eng == "strata":
+        plan["applied_settings"] = {"model": path}
+    return plan
+
+
+def _set_provider_cfg(name, patch=None):
+    global PROVIDER_CFG, _provider_key_t, _provider_key
+    patch = dict(patch or {})
+    patch["provider"] = name
+    cfg_path = provider.config_path(os.path.dirname(os.path.abspath(__file__)))
+    cfg = provider.save(cfg_path, patch)
+    PROVIDER_CFG = cfg
+    _provider_key_t, _provider_key = 0.0, ""
+    return cfg
+
+
+def _stop_llama_runtime():
+    """Stop llama.cpp runtime (router or single) if running."""
+    res = {"stopped": False, "mode": None}
+    llama_port = (APP.get("conf") or {}).get("upstream_port") or 8091
+    # Probe llama port directly (provider may currently point to strata).
+    lst = None
+    got = fetch("127.0.0.1", llama_port, "/models", 1.5)
+    if got and got[0] == 200:
+        try:
+            j = json.loads(got[1].decode("utf-8", "replace") or "{}")
+            data = j.get("data") or j.get("models") or []
+            if isinstance(data, list) and any(isinstance(x, dict) and "status" in x for x in data):
+                lst = data
+        except Exception:
+            lst = None
+    if lst is not None:
+        unloaded = []
+        for x in lst:
+            if isinstance(x, dict) and _model_status(x) == "loaded" and x.get("id"):
+                post_json("127.0.0.1", llama_port, "/models/unload", {"model": x["id"]}, timeout=60)
+                unloaded.append(x["id"])
+        s = stop_engine()
+        res.update({"stopped": True, "mode": "router", "unload": {"unloaded": unloaded}, "stop": s})
+        return res
+    running = bool(fetch("127.0.0.1", llama_port, "/health", 1.5)) or bool(engine_pids_on(llama_port))
+    if running:
+        s = stop_engine()
+        res.update({"stopped": True, "mode": "single", "stop": s})
+    return res
+
+
+def _stop_strata_runtime():
+    """Stop Strata runtime if running."""
+    prov = provider.Provider(cfg=PROVIDER_CFG)
+    try:
+        st = prov.status(timeout=3)
+    except Exception:
+        st = {}
+    running = bool(st.get("running")) or bool(prov.health())
+    if not running:
+        return {"stopped": False, "running": False}
+    try:
+        prov.stop()
+    except Exception as exc:
+        return {"stopped": False, "running": True, "model": st.get("model") or "",
+                "error": str(exc) or exc.__class__.__name__}
+    for _ in range(30):
+        if not prov.health():
+            break
+        time.sleep(0.5)
+    return {"stopped": True, "running": True, "model": st.get("model") or ""}
+
+
+def unload_model(confirm=False):
+    """Stop the active engine/model cleanly."""
+    if not confirm:
+        return {"ok": False, "error": "confirm required"}
+    llama = _stop_llama_runtime()
+    strata = _stop_strata_runtime()
+    stopped = bool(llama.get("stopped") or strata.get("stopped"))
+    return {"ok": True, "stopped": stopped, "llama": llama, "strata": strata, "status": "stopped" if stopped else "already-stopped"}
+
+
+def _strata_args_for_model(model_path):
+    """Build strata CLI args for loading a specific model (stock CLI)."""
+    model_path = str(model_path or "").strip()
+    existing = list(PROVIDER_CFG.get("strata_args") or [])
+    extras = []
+    skip = False
+    for a in existing:
+        if skip:
+            skip = False
+            continue
+        al = str(a).strip().lower()
+        if al == "--model":
+            skip = True
+            continue
+        if al.startswith("--model="):
+            # склеенная форма --model=path (включая варианты регистра)
+            continue
+        if str(a).strip():
+            extras.append(str(a))
+    out = []
+    if model_path:
+        out += ["--model", model_path]
+    out += extras
+    return out
+
+
+def load_model(path, confirm=False):
+    """Unified lifecycle: load a model by starting the matching engine.
+
+    Always stops current/previous engine before launching target.
+    """
+    target = os.path.normpath(str(path or "").strip())
+    if not confirm:
+        return {"ok": False, "error": "confirm required", "path": target}
+    try:
+        plan = plan_model_load(target)
+    except ValueError as e:
+        return {"ok": False, "error": str(e), "path": target}
+    problem = _model_load_problem(target, check_exists=True)
+    if problem:
+        return {"ok": False, "error": problem, "path": target, "engine": plan.get("engine")}
+
+    eng = plan["engine"]
+    result = {"ok": False, "engine": eng, "model": target, "path": target,
+              "port": plan["port"], "status": "failed", "applied_settings": plan.get("applied_settings") or {}}
+
+    if eng == "llama.cpp":
+        strata_stop = _stop_strata_runtime()
+        result["stopped_strata"] = strata_stop
+        if PROVIDER_CFG.get("provider") != "llama.cpp":
+            _set_provider_cfg("llama.cpp")
+        if is_router_engine():
+            res = load_router_model(target)
+            result.update({"ok": bool(res.get("ok")), "status": "loaded" if res.get("ok") else "failed",
+                           "mode": res.get("mode") or "router", "id": res.get("id"),
+                           "unloaded": res.get("unloaded") or [], "error": res.get("error") or ""})
+        else:
+            res = switch_model(target)
+            result.update({"ok": bool(res.get("ok")), "status": "loaded" if res.get("ok") else "failed",
+                           "mode": "single", "unloaded": bool(res.get("unloaded")),
+                           "already": bool(res.get("already")),
+                           "warnings": res.get("warnings") or plan.get("warnings") or [],
+                           "error": res.get("error") or ""})
+        if result["ok"]:
+            result["status"] = "loaded"
+        return result
+
+    if eng == "strata":
+        llama_stop = _stop_llama_runtime()
+        result["stopped_llama"] = llama_stop
+        try:
+            _set_provider_cfg("strata", {"strata_model": target, "strata_args": _strata_args_for_model(target)})
+            prov = provider.Provider(cfg=PROVIDER_CFG)
+            try:
+                st = prov.status(timeout=3)
+            except Exception:
+                st = {}
+            running = bool(st.get("running")) or bool(prov.health())
+            reported = str(st.get("model") or "").strip()
+            # Сверяем полные пути без учёта регистра. Если CLI вернул только имя
+            # без разделителей пути, допустимо сравнение по basename.
+            if os.sep in reported or (os.path.altsep and os.path.altsep in reported):
+                same = (os.path.normcase(os.path.normpath(reported))
+                        == os.path.normcase(os.path.normpath(target)))
+            else:
+                same = reported.lower() == os.path.basename(target).lower()
+            if running and same:
+                result.update({"ok": True, "status": "already-loaded", "already": True, "engine_model": st.get("model") or ""})
+                return result
+            if running:
+                prov.stop()
+                for _ in range(30):
+                    if not prov.health():
+                        break
+                    time.sleep(0.5)
+            ok = prov.start(model=target)
+        except Exception as exc:
+            result.update({"ok": False, "status": "failed", "error": str(exc) or exc.__class__.__name__})
+            return result
+        st2 = {}
+        try:
+            st2 = prov.status(timeout=3)
+        except Exception:
+            pass
+        result.update({"ok": bool(ok), "status": "loaded" if ok else "failed",
+                       "engine_model": st2.get("model") or target,
+                       "error": "" if ok else "Strata failed to start for model"})
+        return result
+
+    result["error"] = "unsupported engine: %s" % eng
+    return result
+
+
+def restart_engine(dry_run=False):
+    """Запуск/перезапуск llama-server из сохранённых настроек Slate.
+
+    Источник правды — сохранённые настройки (draft/bat fallback), а не ручной
+    запуск bat. start-engine.bat остаётся артефактом/ручным fallback, но не
+    используется как control-plane запуск.
+    """
+    conf = APP["conf"]
+    bat = conf["start_bat"]
     cur = engine_settings.current_from_process()
     plan = {"bat": bat, "old_pid": cur["pid"] if cur else None, "dry_run": bool(dry_run)}
-    if dry_run:
-        return plan
-    up_port = str(APP["conf"]["upstream_port"])
+    up_port = str(conf["upstream_port"])
     if cur and cur.get("port") and cur["port"] != up_port:
-        plan["error"] = ("запущен llama-server на порту %s, а Slate проксирует на %s - "
-                         "это чужой/тестовый движок (fitprobe?), его не трогаем"
+        plan["error"] = ("Запущен llama-server на порту %s, а Slate управляет %s - "
+                         "это чужой/тестовый процесс (fitprobe?), его не трогаем"
                          % (cur["port"], up_port))
+        return plan
+    values = launch_values()
+    if not values:
+        plan["error"] = "Нет сохранённых настроек запуска: сначала сохраните/примените настройки"
+        return plan
+    exe = conf.get("engine_exe") or engine_settings.EXE_DEFAULT
+    launch = engine_settings.build_launch(values, exe=exe)
+    argv = launch["argv"]
+    plan["command"] = launch["command"]
+    plan["argv"] = argv
+    plan["exe"] = exe
+    plan["values_source"] = "draft" if draft_values() else "bat"
+    model = str(values.get("model") or "").strip()
+    hf_repo = str(values.get("hf_repo") or "").strip()
+    if not hf_repo and not model:
+        plan["error"] = "В настройках запуска не выбрана модель (--model/--hf-repo)"
+        return plan
+    if not hf_repo and model and not os.path.isfile(model):
+        plan["error"] = "Файл модели из настроек не найден: %s" % model
+        return plan
+    if not os.path.isfile(exe):
+        plan["error"] = "Не найден llama-server.exe: %s" % exe
+        return plan
+    if dry_run:
+        plan["ok"] = True
         return plan
     if cur and cur.get("pid"):
         import psutil
@@ -1919,32 +2426,40 @@ def restart_engine(dry_run=False):
             proc.wait(timeout=8)
         except Exception:
             proc.kill()
-    # скрытый запуск: pythonw + CREATE_NO_WINDOW (как в llama-tray), без окна cmd на рабочем столе
-    import shutil
-    pythonw = shutil.which("pythonw") or os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine-start.pyw")
-    ps = ("$a=@{CommandLine='\"%s\" \"%s\" \"%s\"';CurrentDirectory='C:\\llama'};"
-          "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $a;"
-          "Write-Output $r.ReturnValue" % (pythonw, launcher, bat))
-    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                         capture_output=True, text=True, timeout=30)
-    plan["wmi"] = (out.stdout or "").strip()
-    plan["wmi_err"] = (out.stderr or "").strip()[:300]
+    popen_kwargs = {
+        "cwd": HOME,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    try:
+        child = subprocess.Popen(argv, **popen_kwargs)
+        plan["pid"] = child.pid
+    except Exception as exc:
+        plan["error"] = "Не удалось запустить движок: %s" % exc
+        plan["ok"] = False
+        return plan
     waited = 0.0
     status = ""
     while waited < 90:
-        got = fetch(APP["conf"]["upstream_host"], APP["conf"]["upstream_port"], "/health", 2.0)
+        got = fetch(*upstream()[:2], "/health", 2.0)
         if got and got[0] == 200:
             try:
                 status = json.loads(got[1].decode("utf-8", "replace")).get("status", "ok")
             except Exception:
                 status = "ok"
             break
+        # если процесс сразу умер - не ждём 90 секунд
+        if child.poll() is not None and waited >= 2:
+            plan["exit_code"] = child.returncode
+            break
         time.sleep(1.0)
         waited += 1.0
     plan.update({"health": status, "waited_s": waited, "ok": bool(status)})
+    if not status and child.poll() is not None:
+        plan.setdefault("error", "llama-server завершился сразу после запуска (код %s)" % child.returncode)
     return plan
-
 
 def engine_pids_on(port):
     """PID llama-server, слушающего именно наш порт (--port без значения тоже наш)."""
@@ -2009,7 +2524,7 @@ def stop_engine(dry_run=False):
 
 
 def bat_values():
-    """Значения из start-engine.bat ({} если файла нет или он не читается)."""
+    """Значения из start-engine.bat ({} если файла нет или не читается)."""
     bat = APP["conf"]["start_bat"]
     if not os.path.exists(bat):
         return {}
@@ -2020,6 +2535,25 @@ def bat_values():
     except Exception:
         return {}
 
+
+def draft_values():
+    """Сохранённые значения из slate.settings.json (черновик/последняя применённая конфигурация)."""
+    try:
+        with open(APP["conf"]["settings_file"], encoding="utf-8") as fh:
+            d = json.load(fh)
+        if isinstance(d, dict) and isinstance(d.get("values"), dict):
+            return dict(d["values"])
+    except Exception:
+        pass
+    return {}
+
+
+def launch_values():
+    """Единый источник значений для запуска: draft -> bat (legacy fallback)."""
+    vals = draft_values()
+    if vals:
+        return vals
+    return bat_values()
 
 def effective_model_values(path):
     """Эффективные значения для модели: общие настройки + её per-модель профиль.
@@ -2081,12 +2615,24 @@ def switch_model(path):
     vals = bat_values()
     plan["old_path"] = vals.get("model") or ""
     if engine_settings.profile_key(plan["old_path"]) == engine_settings.profile_key(target):
-        plan["already"] = True
-        if bool(fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0)):
+        if bool(fetch(*upstream()[:2], "/health", 2.0)):
+            plan["already"] = True
             plan["ok"] = True
-        else:
-            plan["error"] = "эта модель уже прописана, но движок остановлен - нажмите «Запустить»"
-        return plan
+            return plan
+        # Движок остановлен: загрузка той же модели сама запускает его
+        # (отдельной кнопки запуска в UI нет). Быстрый путь допустим, только
+        # если источник запуска (draft -> bat) указывает именно на эту модель:
+        # черновик мог разойтись с bat («Сохранить черновик» bat не трогает).
+        if engine_settings.profile_key(launch_values().get("model")) == engine_settings.profile_key(target):
+            plan["already"] = True
+            start_res = restart_engine(dry_run=False)
+            plan["start"] = start_res
+            plan["ok"] = bool(start_res.get("ok"))
+            if not plan["ok"]:
+                plan["error"] = start_res.get("error") or "движок с этой моделью не ответил за 90 с"
+            return plan
+        # Источник запуска указывает на другую модель: полный switch ниже
+        # (apply_bat + draft/профиль), чтобы запустилась именно выбранная.
     new_values, has_profile = effective_model_values(target)
     plan["has_profile"] = has_profile
     _al = str(new_values.get("alias") or "").strip()
@@ -2101,7 +2647,7 @@ def switch_model(path):
         plan["error"] = "; ".join(errors)
         return plan
     # 1) выгрузка текущей модели: остановка движка (llama.cpp не умеет иначе)
-    if bool(fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0)) \
+    if bool(fetch(*upstream()[:2], "/health", 2.0)) \
             or engine_pids_on(conf["upstream_port"]):
         stop_res = stop_engine()
         plan["stop"] = stop_res
@@ -2115,6 +2661,13 @@ def switch_model(path):
     res = engine_settings.apply_bat(bat, new_values, confirm=True, exe=conf["engine_exe"])
     plan["backup"] = res.get("backup")
     plan["changed"] = res.get("changed")
+    # Сохраняем как источник правды для запуска (restart_engine читает draft).
+    try:
+        with open(conf["settings_file"], "w", encoding="utf-8") as fh:
+            json.dump({"values": new_values, "saved_at": time.time()}, fh, ensure_ascii=False, indent=1)
+        engine_settings.put_model_profile(conf["model_settings_file"], target, new_values)
+    except Exception:
+        pass
     # 3) запуск движка с выбранной моделью (restart_engine ждёт /health)
     start_res = restart_engine(dry_run=False)
     plan["start"] = start_res
@@ -2265,7 +2818,7 @@ def build_router_preset():
 def router_models_list(timeout=3.0):
     """GET /models: список записей либо None. У одиночного сервера записей без status."""
     conf = APP["conf"]
-    got = fetch(conf["upstream_host"], conf["upstream_port"], "/models", timeout)
+    got = fetch(*upstream()[:2], "/models", timeout)
     if not got or got[0] != 200:
         return None
     try:
@@ -2357,53 +2910,69 @@ def start_router_engine(dry_run=False):
     rendered = _eol.join(_header + _rlines[_idx:]) + _eol
     with open(router_bat, "w", encoding=codec, newline="") as fh:
         fh.write(rendered)
+    exe = conf.get("engine_exe") or engine_settings.EXE_DEFAULT
+    launch = engine_settings.build_launch(rvals, exe=exe)
+    argv = launch["argv"]
+    plan["command"] = launch["command"]
+    plan["argv"] = argv
+    plan["exe"] = exe
+    plan["values_source"] = "router-settings"
     if dry_run:
+        plan["ok"] = True
         return plan
     cur = engine_settings.current_from_process()
     waited_clear = 0
     while cur and cur.get("pid") and waited_clear < 30:
-        # Остановленный Slate движок (роутер+воркер) может ещё завершаться:
-        # ждём, пока процесс реально исчезнет, а не отказываемся с первого взгляда.
+        # Останавливаемый Slate движок (лёд+дерево) может ещё дожираться:
+        # пидов нет, когда память реально отжалась, а не откатилась в первый секунду.
         time.sleep(1)
         waited_clear += 1
         cur = engine_settings.current_from_process()
     plan["waited_clear_s"] = waited_clear
     if cur and cur.get("pid"):
-        plan["error"] = "движок уже работает (pid %s); роутер поверх не стартуем" % cur["pid"]
+        plan["error"] = "Движок уже работает (pid %s); старый движок не трогаем" % cur["pid"]
         return plan
-    import shutil
-    pythonw = shutil.which("pythonw") or os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine-start.pyw")
-    cwd = os.path.dirname(os.path.abspath(bat)).replace("'", "")
-    ps = ("$a=@{CommandLine='\"%s\" \"%s\" \"%s\"';CurrentDirectory='%s'};"
-          "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $a;"
-          "Write-Output $r.ReturnValue" % (pythonw, launcher, router_bat, cwd))
-    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                         capture_output=True, text=True, timeout=30)
-    plan["wmi"] = (out.stdout or "").strip()
+    if not os.path.isfile(exe):
+        plan["error"] = "Не найден llama-server.exe: %s" % exe
+        return plan
+    popen_kwargs = {
+        "cwd": HOME,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    try:
+        child = subprocess.Popen(argv, **popen_kwargs)
+        plan["pid"] = child.pid
+    except Exception as exc:
+        plan["error"] = "Не удалось запустить роутер-движок: %s" % exc
+        plan["ok"] = False
+        return plan
     waited, status = 0.0, ""
     while waited < 90:
-        got = fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0)
+        got = fetch(*upstream()[:2], "/health", 2.0)
         if got and got[0] == 200:
             try:
                 status = json.loads(got[1].decode("utf-8", "replace")).get("status", "ok")
             except Exception:
                 status = "ok"
             break
+        if child.poll() is not None and waited >= 2:
+            plan["exit_code"] = child.returncode
+            break
         time.sleep(1.0)
         waited += 1.0
     plan.update({"health": status, "waited_s": waited, "ok": bool(status)})
     if not status:
-        plan["error"] = "роутер не ответил за 90 с (проверьте models-preset.ini и лог движка)"
+        plan.setdefault("error", "Роутер не ответил за 90 с (проверьте models-preset.ini и пути моделей)")
     return plan
-
-
 def load_router_model(path):
     """Загрузить модель в роутере: сначала выгрузить загруженные отличные, потом
     /models/load выбранной. Движок остановлен -> сначала пустой роутер.
     Одиночный режим -> существующий switch_model."""
     conf = APP["conf"]
-    host, port = conf["upstream_host"], conf["upstream_port"]
+    host, port = upstream()[:2]
     target = os.path.normpath(str(path or "").strip())
     plan = {"path": target, "ok": False, "id": "", "unloaded": [], "mode": "router"}
     if not target.lower().endswith(".gguf") or not os.path.isfile(target):
@@ -2500,7 +3069,7 @@ def unload_router_models():
     if not is_router_engine():
         return None
     conf = APP["conf"]
-    host, port = conf["upstream_host"], conf["upstream_port"]
+    host, port = upstream()[:2]
     unloaded = []
     for mid in list(router_loaded_ids()):
         post_json(host, port, "/models/unload", {"model": mid}, timeout=60)
@@ -2517,7 +3086,7 @@ def post_json(host, port, path, obj, timeout=120.0):
     try:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
         headers = {"Content-Type": "application/json", "Accept": "application/json", "Connection": "close"}
-        key = api_key()
+        key = upstream()[2]
         if key:
             headers["Authorization"] = "Bearer " + key
         payload = json.dumps(obj).encode("utf-8")
@@ -2535,7 +3104,7 @@ def post_json(host, port, path, obj, timeout=120.0):
 
 def warm_engine():
     """Короткий запрос, чтобы движок поднял веса в VRAM (после старта или сна)."""
-    host, port = APP["conf"]["upstream_host"], APP["conf"]["upstream_port"]
+    host, port = upstream()[:2]
     status, body = post_json(host, port, "/v1/chat/completions",
                              {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 1},
                              timeout=300.0)
@@ -2741,8 +3310,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_key_info()
         if path == "/api/settings/api-key/issue" and self.command == "POST":
             return self.api_key_issue(body)
+        if path == "/api/models/load" and self.command == "POST":
+            return self.api_models_load(body)
+        if path == "/api/models/unload" and self.command == "POST":
+            return self.api_models_unload(body)
         if path == "/api/engine/control" and self.command == "POST":
             return self.api_engine_control(body)
+        if path == "/api/provider" and self.command in ("GET", "POST"):
+            return self.api_provider(body if self.command == "POST" else None)
+        if path == "/api/provider/test" and self.command == "POST":
+            return self.api_provider_test(body)
+        if path == "/api/provider/install" and self.command == "POST":
+            return self._json(api_provider_install())
+        if path.startswith("/api/provider/install") and self.command == "GET":
+            rid = (q.get("id") or [""])[0]
+            job = _INSTALL_JOBS.get(rid)
+            if not job:
+                return self._json({"error": {"message": "нет такой задачи: " + rid, "code": 404}}, 404)
+            return self._json(job)
         if path == "/api/setup/profile":
             return self.api_setup_profile()
         if path == "/api/setup/recommend" and self.command == "POST":
@@ -2768,6 +3353,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/catalog/delete-local" and self.command == "POST":
             return self.api_catalog_delete(body)
         if path.startswith(PROXY_PREFIX):
+            up_path = UI_REWRITE.get(path, path)
+            if llama_only_blocked(up_path):
+                return self._json({"error": {"message": "Провайдер Strata не поддерживает %s: это ручка llama.cpp" % up_path}}, 501)
             return APP["proxy"].handle(self, path, body)
         return self._json({"error": {"message": "not found", "type": "not_found_error", "code": 404}}, 404)
 
@@ -2864,12 +3452,16 @@ class Handler(BaseHTTPRequestHandler):
         if obj is None:
             return self._json({"error": {"message": "bad json"}}, 400)
         values = obj.get("values") or {}
+        problem = model_path_problem(values.get("model") or "")
+        if problem:
+            return self._json({"error": {"message": problem}, "errors": [problem]}, 400)
         errors, warnings = engine_settings.validate(values, APP["conf"]["upstream_port"], gpu_count=machine_info().get("gpu_count") or None)
         if errors:
             return self._json({"error": {"message": "; ".join(errors)}, "errors": errors,
                                "warnings": warnings}, 400)
         res = self._settings_result(values, confirm=bool(obj.get("confirm")))
-        if obj.get("confirm") and res.get("backup"):
+        if obj.get("confirm") and (res.get("backup") or res.get("missing_bat") or res.get("changed") is False):
+            # Сохраняем draft как источник правды для запуска (даже если bat не менялся/отсутствует).
             self.api_settings_save(json.dumps({"values": values}).encode("utf-8"))
             try:
                 engine_settings.put_model_profile(
@@ -2916,7 +3508,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_router_state(self):
         """Роутер ли движок и какие модели загружены (id пресета -> путь на диске)."""
         conf = APP["conf"]
-        if not fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0):
+        if not fetch(*upstream()[:2], "/health", 2.0):
             return self._json({"router": False, "loaded": [], "up": False})
         lst = router_models_list()
         router = bool(lst) and any(isinstance(x, dict) and "status" in x for x in lst)
@@ -2927,21 +3519,74 @@ class Handler(BaseHTTPRequestHandler):
                 loaded.append({"id": mid, "path": by_id.get(mid, "")})
         return self._json({"router": router, "loaded": loaded, "up": True})
 
-    def api_engine_control(self, body):
-        """Кнопки главной панели: start / stop / restart / warm / unload.
+    def strata_control(self, action, confirm=False):
+        """В режиме strata: управление внешней программой Strata."""
+        if action == "switch":
+            return self._json({"error": {"message": "моделями управляет Strata: `strata launch --model …`"}}, 400)
+        if action in ("stop", "unload", "restart") and not confirm:
+            return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+        res = strata_control(action)
+        if isinstance(res, dict) and res.get("error"):
+            return self._json({"error": {"message": res["error"]}}, 400)
+        return self._json(res)
 
-        Опасные действия (stop, restart, unload) требуют confirm=true: страница
-        спрашивает пользователя и только потом шлёт запрос. Модель в llama.cpp
-        b13146 нельзя выгрузить отдельно от процесса, поэтому unload = stop с
-        отдельным именем и другим текстом ответа."""
+    def api_provider(self, body):
+        """GET /api/provider — статус; POST {provider,...} — смена конфига."""
+        if body is None:
+            return self._json(provider_status())
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        status, res = provider_apply(obj)
+        return self._json(res, status)
+
+    def api_provider_test(self, body):
+        """POST /api/provider/test: health + status Strata (не дольше ~5 с)."""
+        prov = provider.Provider(cfg=PROVIDER_CFG)
+        health = bool(prov.health())
+        try:
+            st = prov.status(timeout=3)
+        except Exception:
+            st = {}
+        return self._json({"ok": True, "health": health, "status": st})
+
+    def api_models_load(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if not obj.get("confirm"):
+            return self._json({"error": {"message": "confirm required"}}, 400)
+        target = obj.get("path") or obj.get("id") or obj.get("model") or ""
+        res = load_model(target, confirm=True)
+        code = 200 if res.get("ok") else 409
+        err = str(res.get("error") or "")
+        if not res.get("ok") and ("not found" in err.lower() or "unsupported" in err.lower() or "empty" in err.lower() or "auxiliary" in err.lower()):
+            code = 400
+        return self._json(res, code)
+
+    def api_models_unload(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if not obj.get("confirm"):
+            return self._json({"error": {"message": "confirm required"}}, 400)
+        res = unload_model(confirm=True)
+        return self._json(res, 200 if res.get("ok") else 409)
+
+    def api_engine_control(self, body):
+        """Control engine lifecycle. load/switch use unified model lifecycle."""
         obj = self._body_json(body)
         if obj is None:
             return self._json({"error": {"message": "bad json"}}, 400)
         action = (obj.get("action") or "").strip().lower()
         confirm = bool(obj.get("confirm"))
-        host, port = APP["conf"]["upstream_host"], APP["conf"]["upstream_port"]
+        if PROVIDER_CFG.get("provider") == "strata" and action not in ("switch", "load", "unload", "stop", "restart", "start", "warm", "start-router"):
+            return self.strata_control(action, confirm)
+        host, port = upstream()[:2]
         up = bool(fetch(host, port, "/health", 2.0))
         if action == "start":
+            if PROVIDER_CFG.get("provider") == "strata":
+                return self.strata_control(action, confirm)
             if up:
                 return self._json({"ok": True, "action": action, "already": True,
                                    "state": "running"})
@@ -2949,50 +3594,53 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": bool(res.get("ok")), "action": action, "state": "started"
                                if res.get("ok") else "failed", "waited_s": res.get("waited_s"),
                                "error": res.get("error") or (None if res.get("ok") else
-                                                             res.get("health") or "движок не ответил")})
-        if action in ("stop", "unload"):
+                                                             res.get("health") or "failed to start")})
+        if action in ("stop", "restart") and PROVIDER_CFG.get("provider") == "strata":
+            return self.strata_control(action, confirm)
+        if action == "stop":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
-            if action == "unload":
-                ures = unload_router_models()
-                if ures is not None:
-                    ures.update({"action": action, "state": "unloaded" if ures.get("ok") else "failed"})
-                    return self._json(ures)
+                return self._json({"error": {"message": "confirm required"}}, 400)
             res = stop_engine(dry_run=bool(obj.get("dry_run")))
             res.update({"ok": True, "action": action,
                         "state": "dry-run" if res.get("dry_run") else
                                  "stopped" if res.get("stopped") else "already-stopped"})
-            if action == "unload":
-                res["note"] = ("llama.cpp не умеет выгружать модель из живого процесса: "
-                               "движок остановлен, VRAM и RAM свободны")
+            return self._json(res)
+        if action == "unload":
+            if not confirm:
+                return self._json({"error": {"message": "confirm required"}}, 400)
+            res = unload_model(confirm=True)
+            res.update({"action": action, "state": "unloaded" if res.get("stopped") else "already-stopped"})
             return self._json(res)
         if action == "restart":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+                return self._json({"error": {"message": "confirm required"}}, 400)
             res = restart_engine(dry_run=False)
             return self._json({"ok": bool(res.get("ok")), "action": action,
                                "state": "restarted" if res.get("ok") else "failed",
                                "old_pid": res.get("old_pid"), "waited_s": res.get("waited_s"),
                                "error": res.get("error") or (None if res.get("ok") else
-                                                             res.get("health") or "движок не ответил")})
+                                                             res.get("health") or "failed to restart")})
         if action == "switch":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
-            res = switch_model(obj.get("path") or "")
+                return self._json({"error": {"message": "confirm required"}}, 400)
+            res = load_model(obj.get("path") or "", confirm=True)
             code = 200 if res.get("ok") else 409
-            err = res.get("error") or ""
-            if not res.get("ok") and ("не найден" in err or "вне папки" in err):
+            err = str(res.get("error") or "")
+            if not res.get("ok") and ("not found" in err.lower() or "unsupported" in err.lower() or "empty" in err.lower() or "auxiliary" in err.lower()):
                 code = 400
             return self._json({"ok": bool(res.get("ok")), "action": action,
                                "state": "switched" if res.get("ok") else "failed",
-                               "path": res.get("path"), "old_path": res.get("old_path"),
-                               "unloaded": bool(res.get("unloaded")),
+                               "path": res.get("path") or res.get("model"), "old_path": res.get("old_path"),
+                               "unloaded": res.get("unloaded"),
                                "already": bool(res.get("already")),
                                "backup": res.get("backup"), "warnings": res.get("warnings"),
+                               "engine": res.get("engine"), "model": res.get("model"),
+                               "port": res.get("port"), "status": res.get("status"),
+                               "applied_settings": res.get("applied_settings"),
                                "error": err}, code)
         if action == "start-router":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+                return self._json({"error": {"message": "confirm required"}}, 400)
             if up:
                 return self._json({"ok": True, "action": action, "already": True,
                                    "state": "running", "router": is_router_engine()})
@@ -3003,22 +3651,31 @@ class Handler(BaseHTTPRequestHandler):
                                "error": res.get("error")}, 200 if res.get("ok") else 409)
         if action == "load":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
-            res = load_router_model(obj.get("path") or "")
+                return self._json({"error": {"message": "confirm required"}}, 400)
+            res = load_model(obj.get("path") or "", confirm=True)
+            code = 200 if res.get("ok") else 409
+            err = str(res.get("error") or "")
+            if not res.get("ok") and ("not found" in err.lower() or "unsupported" in err.lower() or "empty" in err.lower() or "auxiliary" in err.lower()):
+                code = 400
             return self._json({"ok": bool(res.get("ok")), "action": action,
                                "state": "loaded" if res.get("ok") else "failed",
                                "id": res.get("id"), "mode": res.get("mode"),
                                "unloaded": res.get("unloaded") or [],
-                               "error": res.get("error") or ""},
-                              200 if res.get("ok") else 409)
+                               "engine": res.get("engine"), "model": res.get("model"),
+                               "path": res.get("path"), "port": res.get("port"),
+                               "status": res.get("status"),
+                               "applied_settings": res.get("applied_settings"),
+                               "error": err}, code)
         if action == "warm":
+            if PROVIDER_CFG.get("provider") == "strata":
+                return self.strata_control(action, confirm)
             if not up:
                 start = restart_engine(dry_run=False)
                 if not start.get("ok"):
                     return self._json({"ok": False, "action": action, "state": "failed",
-                                       "error": start.get("error") or "движок не поднялся"}, 409)
+                                       "error": start.get("error") or "failed to start"}, 409)
             return self._json({"ok": True, "action": action, "state": "warm", **warm_engine()})
-        return self._json({"error": {"message": "неизвестное действие: " + (action or "(пусто)")}}, 400)
+        return self._json({"error": {"message": "unknown action: " + (action or "(empty)")}}, 400)
 
     # ------------------------------------------------------- setup API
     def api_setup_profile(self):
@@ -3045,6 +3702,9 @@ class Handler(BaseHTTPRequestHandler):
                 path = spec.get("path") or ""
                 if not path or not os.path.isfile(path):
                     return self._json({"error": {"message": "локальный файл не найден: " + path}}, 400)
+                problem = model_path_problem(path)
+                if problem:
+                    return self._json({"error": {"message": problem}}, 400)
                 meta = model_meta_local(path)
                 label = meta["name"] + (" · " + meta["quant"] if meta.get("quant") else "")
                 source = {"model": path, "hf_repo": ""}
@@ -3055,7 +3715,7 @@ class Handler(BaseHTTPRequestHandler):
                 hf = repo + (":" + meta["quant"] if meta.get("quant") else "")
                 source = {"model": "", "hf_repo": hf}
             else:
-                path = (APP["state"].props or {}).get("model_path") or ""
+                path = APP["state"].active_path()
                 if not path or not os.path.isfile(path):
                     return self._json({"error": {"message": "движок сейчас не отдаёт /props - укажите локальный файл модели"}}, 400)
                 meta = model_meta_local(path)
@@ -3089,7 +3749,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------- catalog API
     def api_catalog_local(self):
         st = APP["state"]
-        active = (st.props or {}).get("model_path") or ""
+        active = st.active_path()
         models = catalog.scan_local(APP["conf"]["models_dir"], Weights, active)
         return self._json({"models": models, "models_dir": APP["conf"]["models_dir"],
                            "machine": machine_info(), "active_path": active})
@@ -3392,33 +4052,26 @@ class Handler(BaseHTTPRequestHandler):
         obj = self._body_json(body)
         if obj is None or not obj.get("confirm"):
             return self._json({"error": {"message": "нужно явное подтверждение (confirm)"}}, 400)
-        base = os.path.normpath(APP["conf"]["models_dir"]).lower()
-        active = (APP["state"].props or {}).get("model_path") or ""
-        deleted, freed = [], 0
-        for raw in obj.get("paths") or []:
-            path = os.path.normpath(str(raw))
-            if not path.lower().startswith(base + os.sep) or not path.lower().endswith(".gguf"):
-                return self._json({"error": {"message": "путь вне models_dir: " + str(raw)}}, 400)
-            if active and os.path.normpath(active).lower() == path.lower():
-                return self._json({"error": {"message": "нельзя удалить активную модель: " + str(raw)}}, 400)
-            if active and os.path.dirname(path).lower() == os.path.dirname(os.path.normpath(active)).lower() \
-                    and catalog.series_of(os.path.basename(path)).lower() == catalog.series_of(os.path.basename(active)).lower():
-                return self._json({"error": {"message": "нельзя удалить серию активной модели"}}, 400)
-        for raw in obj.get("paths") or []:
-            path = os.path.normpath(str(raw))
-            if os.path.isfile(path):
-                freed += os.path.getsize(path)
-                os.remove(path)
-                deleted.append(path)
-        dropped_settings = 0
-        if deleted:
+        st = APP["state"]
+        st.refresh_meta()                       # не доверяем устаревшему props
+        res = catalog.delete_model_files(APP["conf"]["models_dir"], obj.get("paths") or [],
+                                         st.active_path())
+        dropped = 0
+        if res["deleted"]:
             try:
-                dropped_settings = engine_settings.drop_model_profiles(
-                    APP["conf"]["model_settings_file"], deleted)
+                dropped = engine_settings.drop_model_profiles(
+                    APP["conf"]["model_settings_file"], res["deleted"])
             except Exception:
                 pass
-        return self._json({"ok": True, "deleted": deleted, "freed_bytes": freed,
-                           "dropped_model_settings": dropped_settings})
+        out = {"ok": not (res["blocked"] or res["errors"]),
+               "deleted": res["deleted"], "freed_bytes": res["freed_bytes"],
+               "dropped_model_settings": dropped,
+               "blocked": res["blocked"], "errors": res["errors"]}
+        if not out["ok"]:
+            first = (res["blocked"] or res["errors"])[0]
+            out["error"] = {"message": first["error"] + ": " + os.path.basename(first["path"])}
+            return self._json(out, 409)
+        return self._json(out)
 
     # ------------------------------------------------------------------ SSE handlers
     def stream_state(self):
@@ -3534,6 +4187,19 @@ def main(argv):
     state = State(args, metrics, hw, reqs)
     load_state(reqs)
     bcast = Broadcaster()
+    # автозапуск внешнего провайдера Strata (если настроен)
+    if PROVIDER_CFG.get("provider") == "strata" and PROVIDER_CFG.get("strata_autostart"):
+        def _start_strata():
+            try:
+                prov = provider.Provider(cfg=PROVIDER_CFG)
+                if not prov.health():
+                    res = prov.start()
+                    print("[slate] Strata autostart: %s" % res)
+                else:
+                    print("[slate] Strata already running, skip autostart")
+            except Exception as e:
+                print("[slate] Strata autostart failed: %s" % e)
+        threading.Thread(target=_start_strata, daemon=True, name="strata-autostart").start()
     APP.update({"conf": args, "metrics": metrics, "hw": hw, "reqs": reqs, "logs": logs, "trans": trans,
                 "state": state, "bcast": bcast, "proxy": Proxy(args, reqs, trans),
                 "downloads": catalog.Downloads(args["models_dir"]),

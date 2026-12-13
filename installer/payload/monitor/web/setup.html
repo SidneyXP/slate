@@ -139,7 +139,6 @@
         <span class="grow"></span>
         <button type="button" class="btn ghost" id="copy-rec">Копировать команду</button>
         <button type="button" class="btn solid" id="apply-rec">Скачать и настроить</button>
-        <button type="button" class="btn danger" id="restart-rec" hidden>Перезапустить движок</button>
       </div>
     </section>
   </div>
@@ -160,15 +159,6 @@
   </form>
 </dialog>
 
-<dialog id="restart-dlg" class="price wide">
-  <form method="dialog" id="restart-form">
-    <div class="price-head"><h3>Перезапустить llama-server?</h3>
-    <p>Движок будет остановлен и поднят с новыми флагами. На время загрузки запросы через Slate получат 502, активные генерации прервутся. Сам Slate не перезапускается.</p></div>
-    <div class="price-foot"><span class="price-msg" id="restart-msg"></span><span class="grow"></span>
-      <button type="button" class="price-ghost" id="restart-no">Отмена</button>
-      <button type="submit" class="price-save">Перезапустить движок</button></div>
-  </form>
-</dialog>
 
 </body>
 </html>
