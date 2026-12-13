@@ -1,4 +1,3 @@
-# tests/test_catalog.py
 from pathlib import Path
 import sys
 
@@ -19,6 +18,24 @@ def test_aux_not_runnable():
     assert catalog.is_aux("mmproj-model-f16.gguf") is True
     assert catalog.is_runnable_local("C:/m/mmproj-model-f16.gguf") is False
     assert catalog.is_runnable_local("C:/m/model-Q4_K_M.gguf") is True
+
+
+def test_aux_engine_of_is_unknown():
+    assert catalog.engine_of(name="mmproj-model-f16.gguf") == "unknown"
+    assert catalog.engine_of(name="tokenizer.gguf") == "unknown"
+    assert catalog.engine_of(name="model-vocab.gguf") == "unknown"
+
+
+def test_downloadable_kind_rejects_aux():
+    assert catalog.downloadable_kind({"name": "mmproj-f16.gguf", "arch": ""}) == ""
+    assert catalog.downloadable_kind({"name": "mmproj-f16.gguf", "siblings": [{"rfilename": "mmproj-f16.gguf"}]}) == ""
+    assert catalog.downloadable_kind({"name": "tokenizer.gguf", "siblings": [{"rfilename": "tokenizer.gguf"}]}) == ""
+    # non-aux gguf metadata remains downloadable as llama.cpp
+    assert catalog.downloadable_kind({"name": "Model-Q4_K_M.gguf", "arch": "qwen35moe"}) == "llama.cpp"
+    assert catalog.downloadable_kind({"siblings": [{"rfilename": "Model-Q4_K_M.gguf"}]}) == "llama.cpp"
+    # strata stays strata
+    assert catalog.downloadable_kind({"name": "x.strata"}) == "strata"
+    assert catalog.downloadable_kind({"arch": "strata-ple"}) == "strata"
 
 
 if __name__ == "__main__":

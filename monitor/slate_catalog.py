@@ -151,12 +151,19 @@ FOREIGN_ARCH = {"strata-ple", "strata"}
 
 
 def engine_of(name="", arch="", path=""):
-    """Какой движок умеет открыть файл: llama.cpp, strata или unknown."""
-    ref = str(path or name or "")
+    """Какой движок умеет открыть файл: llama.cpp, strata или unknown.
+
+    AUX/companion артефакты (mmproj/vocab/tokenizer/projector/refusal/...) не являются
+    runnable/downloadable target'ами — возвращаем unknown. Strata-артефакты
+    (.strata / strata-ple arch / PLE в имени) классифицируются как strata.
+    """
+    ref = str(name or path or "")
     low = ref.lower().replace("\\", "/").rsplit("/", 1)[-1]
     arch_low = str(arch or "").lower()
     if low.endswith(".strata") or arch_low in FOREIGN_ARCH or "-ple-" in low:
         return "strata"
+    if is_aux(low):
+        return "unknown"
     if low.endswith(".gguf"):
         return "llama.cpp"
     return "unknown"
@@ -173,40 +180,57 @@ def is_runnable_local(path="", arch=""):
 
 
 def downloadable_kind(meta):
-    """К какому движку относится удалённый каталоговый элемент: llama.cpp/strata/''."""
+    """Классифицирует удалённый/каталожный артефакт: 'llama.cpp', 'strata' или ''.
+
+    Пустая строка означает "не цель загрузки/запуска Slate" (AUX, неизвестное, и т.п.).
+    Никаких эвристик по размеру. AUX-имена отклоняются даже при наличии GGUF siblings.
+    """
     meta = meta or {}
-    arch = str(meta.get("arch") or meta.get("architecture") or meta.get("general.architecture") or "").lower()
-    name = str(meta.get("name") or meta.get("id") or meta.get("repo") or "")
-    # явные strata-признаки
-    if arch in FOREIGN_ARCH or "-ple-" in name.lower() or str(name).lower().endswith(".strata"):
-        return "strata"
-    packs = meta.get("strata_packs") or meta.get("packs") or []
-    if packs:
-        return "strata"
-    engine = str(meta.get("engine") or "").lower()
-    if engine == "strata":
-        return "strata"
-    if engine == "llama.cpp":
-        return "llama.cpp"
-    # GGUF-признаки
-    groups = meta.get("groups")
-    if isinstance(groups, list) and groups:
-        return "llama.cpp"
-    gguf_total = meta.get("gguf_total") or 0
-    if gguf_total:
-        if meta.get("runnable") is False and not engine:
+    arch = str(meta.get("arch") or meta.get("architecture") or meta.get("general.architecture") or "")
+    engine = str(meta.get("engine") or "")
+    name = str(meta.get("name") or meta.get("filename") or meta.get("file") or meta.get("repo") or "")
+    low = name.lower().replace("\\", "/").rsplit("/", 1)[-1]
+
+    # Явный AUX/companion filename (mmproj/vocab/tokenizer/projector/PLE/...) — никогда не downloadable.
+    if low and is_aux(low):
+        # .strata и PLE уже относятся к strata по правилам ниже/выше по смыслу, но is_aux их тоже ловит.
+        # Strata-pack (.strata) — это downloadable strata-артефакт; PLE — нет.
+        if not low.endswith(".strata"):
             return ""
-        return "llama.cpp"
-    siblings = meta.get("siblings") or []
-    has_gguf = any(str(s.get("rfilename") or s.get("name") or "").lower().endswith(".gguf") for s in siblings)
-    has_strata = any(str(s.get("rfilename") or s.get("name") or "").lower().endswith(".strata") for s in siblings)
-    if has_strata and not has_gguf:
+
+    if engine == "strata" or arch.lower() in FOREIGN_ARCH or "-ple-" in low or low.endswith(".strata"):
+        # PLE/прочие AUX strata-артефакты не downloadable (не цель llama.cpp и не самостоятельный .strata pack).
+        if low and is_aux(low) and not low.endswith(".strata"):
+            return ""
         return "strata"
+
+    # Признаки нормального GGUF.
+    if str(meta.get("kind") or "").lower() == "gguf":
+        return "llama.cpp"
+    if low.endswith(".gguf") and not is_aux(low):
+        return "llama.cpp"
+    siblings = meta.get("siblings") or meta.get("files") or []
+    has_gguf = False
+    for s in siblings:
+        if isinstance(s, dict):
+            n = str(s.get("rfilename") or s.get("name") or s.get("path") or "")
+        else:
+            n = str(s)
+        nlow = n.lower()
+        if nlow.endswith(".gguf") and not is_aux(n):
+            has_gguf = True
+            break
     if has_gguf:
         return "llama.cpp"
-    tags = [str(t).lower() for t in (meta.get("tags") or [])]
-    if "gguf" in tags:
+    # repo-level metadata: gguf groups/total может означать llama.cpp репо
+    groups = meta.get("groups") or meta.get("gguf_groups") or []
+    if groups:
         return "llama.cpp"
+    if meta.get("gguf_total") and not meta.get("runnable") is False and engine != "strata":
+        # осторожно: gguf_total без явного runnable=false/strata — считаем llama.cpp
+        return "llama.cpp"
+    if meta.get("gguf_total") and meta.get("runnable") is False and engine == "":
+        return ""
     return ""
 
 
