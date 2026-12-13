@@ -190,6 +190,99 @@ def provider_state():
             "model": st.get("model") or "",
             "port": int(PROVIDER_CFG.get("strata_port") or 8081)}
 
+
+# установка Strata (пин-артефакт из плана 3) и задачи установки
+_STRATA_INSTALL_FILES = ["strata-control-0.1.79-windows-x86_64.zip"]
+_INSTALL_JOBS = {}
+
+
+def provider_status():
+    """GET /api/provider: config, exe, installed, running, version, model, key_set."""
+    prov = provider.Provider(cfg=PROVIDER_CFG)
+    exe = provider.find_exe(PROVIDER_CFG)
+    version = ""
+    if exe:
+        try:
+            cp = subprocess.run([exe, "--version"], capture_output=True, timeout=10)
+            out = (cp.stdout or b"").decode("utf-8", "replace")
+            version = out.strip().splitlines()[0].strip() if out.strip() else ""
+        except Exception:
+            version = ""
+    try:
+        st = prov.status(timeout=3)
+    except Exception:
+        st = {}
+    return {"config": PROVIDER_CFG, "exe": exe or "", "installed": bool(exe),
+            "running": bool(prov.health()), "version": version,
+            "model": st.get("model") or "", "key_set": bool(api_key())}
+
+
+def provider_apply(obj):
+    """POST /api/provider: смена конфига (требует confirm). Возвращает (status, json)."""
+    global PROVIDER_CFG, _provider_key_t, _provider_key
+    if not isinstance(obj, dict) or obj.get("confirm") is not True:
+        return 400, {"error": {"message": "нужно подтверждение (confirm)"}}
+    if obj.get("provider") not in ("llama.cpp", "strata"):
+        return 400, {"error": {"message": "provider должен быть llama.cpp или strata"}}
+    try:
+        port = int(obj.get("strata_port", PROVIDER_CFG.get("strata_port")))
+        if not (1 <= port <= 65535):
+            raise ValueError
+    except (TypeError, ValueError):
+        return 400, {"error": {"message": "порт должен быть от 1 до 65535"}}
+    exe = obj.get("strata_exe", "")
+    if exe and not os.path.isfile(exe):
+        return 400, {"error": {"message": "exe не найден: " + exe}}
+    patch = {"provider": obj["provider"], "strata_port": port}
+    if "strata_exe" in obj:
+        patch["strata_exe"] = exe
+    if "strata_args" in obj:
+        patch["strata_args"] = list(obj["strata_args"] or [])
+    if "strata_autostart" in obj:
+        patch["strata_autostart"] = bool(obj["strata_autostart"])
+    cfg_path = provider.config_path(os.path.dirname(os.path.abspath(__file__)))
+    cfg = provider.save(cfg_path, patch)
+    PROVIDER_CFG = cfg
+    _provider_key_t, _provider_key = 0.0, ""
+    return 200, {"ok": True, "config": cfg}
+
+
+def api_provider_install():
+    """POST /api/provider/install: запускает установку Strata (пин-артефакт)."""
+    rid = "provinst_%d" % int(time.time() * 1000)
+    _INSTALL_JOBS[rid] = {"id": rid, "status": "running", "progress": 0, "message": "установка началась"}
+    threading.Thread(target=_strata_install, args=(rid,), daemon=True).start()
+    return {"ok": True, "job": rid}
+
+
+def _strata_install(rid):
+    try:
+        app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        dst = os.path.join(app_dir, "tools", "strata")
+        src = None
+        for base in (os.path.join(app_dir, "tools", "strata-src"), app_dir, os.getcwd()):
+            for name in _STRATA_INSTALL_FILES:
+                cand = os.path.join(base, name)
+                if os.path.isfile(cand):
+                    src = cand
+                    break
+            if src:
+                break
+        if not src:
+            raise RuntimeError("артефакт Strata не найден (ожидается %s)" % ", ".join(_STRATA_INSTALL_FILES))
+        os.makedirs(dst, exist_ok=True)
+        import zipfile
+        with zipfile.ZipFile(src) as zf:
+            zf.extractall(dst)
+        exe = ""
+        for root, _dirs, files in os.walk(dst):
+            if "strata.exe" in files:
+                exe = os.path.join(root, "strata.exe")
+                break
+        _INSTALL_JOBS[rid] = {"id": rid, "status": "done", "exe": exe, "message": "установлено"}
+    except Exception as exc:
+        _INSTALL_JOBS[rid] = {"id": rid, "status": "failed", "error": str(exc)}
+
 HIST = 60                 # окно графиков, секунд (столько же ждёт app.js)
 REQ_KEEP = 200            # сколько запросов хранить в таблице Recent
 LOG_KEEP = 2000           # строк буфера журнала (столько же держит Basalt)
@@ -2877,6 +2970,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_key_issue(body)
         if path == "/api/engine/control" and self.command == "POST":
             return self.api_engine_control(body)
+        if path == "/api/provider" and self.command in ("GET", "POST"):
+            return self.api_provider(body if self.command == "POST" else None)
+        if path == "/api/provider/test" and self.command == "POST":
+            return self.api_provider_test(body)
+        if path == "/api/provider/install" and self.command == "POST":
+            return self._json(api_provider_install())
+        if path.startswith("/api/provider/install") and self.command == "GET":
+            rid = (q.get("id") or [""])[0]
+            job = _INSTALL_JOBS.get(rid)
+            if not job:
+                return self._json({"error": {"message": "нет такой задачи: " + rid, "code": 404}}, 404)
+            return self._json(job)
         if path == "/api/setup/profile":
             return self.api_setup_profile()
         if path == "/api/setup/recommend" and self.command == "POST":
@@ -3077,6 +3182,26 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(res, dict) and res.get("error"):
             return self._json({"error": {"message": res["error"]}}, 400)
         return self._json(res)
+
+    def api_provider(self, body):
+        """GET /api/provider — статус; POST {provider,...} — смена конфига."""
+        if body is None:
+            return self._json(provider_status())
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        status, res = provider_apply(obj)
+        return self._json(res, status)
+
+    def api_provider_test(self, body):
+        """POST /api/provider/test: health + status Strata (не дольше ~5 с)."""
+        prov = provider.Provider(cfg=PROVIDER_CFG)
+        health = bool(prov.health())
+        try:
+            st = prov.status(timeout=3)
+        except Exception:
+            st = {}
+        return self._json({"ok": True, "health": health, "status": st})
 
     def api_engine_control(self, body):
         """Кнопки главной панели: start / stop / restart / warm / unload.
