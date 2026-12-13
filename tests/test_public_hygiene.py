@@ -107,6 +107,18 @@ def test_no_personal_paths_in_tests_or_tracked_files():
     assert not bad, "личные пути в индексе: " + ", ".join(bad)
 
 
+def test_purge_prep_is_documented_and_safe_by_default():
+    script = (ROOT / "scripts/purge-history.ps1").read_text(encoding="utf-8")
+    doc = (ROOT / "docs/HISTORY-PURGE.md").read_text(encoding="utf-8")
+    assert "PREPARE ONLY" in script
+    assert "--invert-paths" in script
+    assert "monitor/slate.out" in script and "monitor/bench-install.dir" in script
+    assert "$Push -and -not $Yes" in script, "force-push должен требовать -Yes"
+    assert "DRY RUN" in script
+    assert "PREP ONLY" in doc and "force-push" in doc.lower()
+    assert "scripts/purge-history.ps1" in doc
+
+
 def test_build_installer_excludes_local_state():
     ps = (ROOT / "installer/build-installer.ps1").read_text(encoding="utf-8")
     assert "Test-ExcludedName" in ps
