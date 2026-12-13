@@ -150,15 +150,64 @@ def is_aux(name):
 FOREIGN_ARCH = {"strata-ple", "strata"}
 
 
-def engine_of(name="", arch=""):
+def engine_of(name="", arch="", path=""):
     """Какой движок умеет открыть файл: llama.cpp, strata или unknown."""
-    if str(name or "").lower().endswith(".strata"):
+    ref = str(path or name or "")
+    low = ref.lower().replace("\\", "/").rsplit("/", 1)[-1]
+    arch_low = str(arch or "").lower()
+    if low.endswith(".strata") or arch_low in FOREIGN_ARCH or "-ple-" in low:
         return "strata"
-    if str(arch or "").lower() in FOREIGN_ARCH:
-        return "strata"
-    if str(name or "").lower().endswith(".gguf"):
+    if low.endswith(".gguf"):
         return "llama.cpp"
     return "unknown"
+
+
+def is_runnable_local(path="", arch=""):
+    """Локальный артефакт можно запускать через llama.cpp (не AUX, не Strata)."""
+    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if not name:
+        return False
+    if is_aux(name):
+        return False
+    return engine_of(name=name, arch=arch, path=path) == "llama.cpp"
+
+
+def downloadable_kind(meta):
+    """К какому движку относится удалённый каталоговый элемент: llama.cpp/strata/''."""
+    meta = meta or {}
+    arch = str(meta.get("arch") or meta.get("architecture") or meta.get("general.architecture") or "").lower()
+    name = str(meta.get("name") or meta.get("id") or meta.get("repo") or "")
+    # явные strata-признаки
+    if arch in FOREIGN_ARCH or "-ple-" in name.lower() or str(name).lower().endswith(".strata"):
+        return "strata"
+    packs = meta.get("strata_packs") or meta.get("packs") or []
+    if packs:
+        return "strata"
+    engine = str(meta.get("engine") or "").lower()
+    if engine == "strata":
+        return "strata"
+    if engine == "llama.cpp":
+        return "llama.cpp"
+    # GGUF-признаки
+    groups = meta.get("groups")
+    if isinstance(groups, list) and groups:
+        return "llama.cpp"
+    gguf_total = meta.get("gguf_total") or 0
+    if gguf_total:
+        if meta.get("runnable") is False and not engine:
+            return ""
+        return "llama.cpp"
+    siblings = meta.get("siblings") or []
+    has_gguf = any(str(s.get("rfilename") or s.get("name") or "").lower().endswith(".gguf") for s in siblings)
+    has_strata = any(str(s.get("rfilename") or s.get("name") or "").lower().endswith(".strata") for s in siblings)
+    if has_strata and not has_gguf:
+        return "strata"
+    if has_gguf:
+        return "llama.cpp"
+    tags = [str(t).lower() for t in (meta.get("tags") or [])]
+    if "gguf" in tags:
+        return "llama.cpp"
+    return ""
 
 
 def detail(repo):
