@@ -1,0 +1,84 @@
+# tests/test_public_hygiene.py
+"""Public-repo hygiene: runtime state stays out of git and out of the installer.
+
+Task 11d regressions:
+- monitor/slate.out (243 KB runtime log with personal paths) and
+  monitor/bench-install.dir were tracked;
+- .gitignore missed results/provider.json/OS junk;
+- build-installer.ps1 copied provider.json, presets, router bat and bench
+  results from the live monitor tree into the tracked payload.
+"""
+import shutil
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+GIT = shutil.which("git")
+
+
+def _git(*args):
+    return subprocess.run([GIT, *args], cwd=ROOT, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace")
+
+
+def test_gitignore_runtime_state():
+    patterns = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    for pat in ("/monitor/slate.out", "*.out", "*.out.old", "*.dir", "*.err",
+                "*.tmp", "/monitor/provider.json", "/monitor/fit-results.json",
+                "/monitor/fit-results.md", "/monitor/fitprobe.lock",
+                "/monitor/setup-bench-results-v2.md",
+                "/installer/payload/monitor/provider.json",
+                "/installer/payload/monitor/models-preset.ini",
+                "/installer/payload/monitor/router-engine.bat",
+                "Thumbs.db", ".DS_Store"):
+        assert pat in patterns, pat
+    if not GIT:
+        print("SKIP git check-ignore: git not found")
+        return
+    ignored = ["monitor/slate.out", "monitor/slate.out.old",
+               "monitor/bench-install.dir", "monitor/provider.json",
+               "monitor/fit-results.json", "monitor/fit-results.md",
+               "monitor/fitprobe.lock", "monitor/setup-bench-results-v2.json",
+               "monitor/setup-bench-results-v2.md",
+               "installer/payload/monitor/provider.json",
+               "installer/payload/monitor/models-preset.ini",
+               "installer/payload/monitor/router-engine.bat",
+               "monitor/slate.state.json", "monitor/components-state.json",
+               "Thumbs.db", ".DS_Store"]
+    for rel in ignored:
+        res = _git("check-ignore", "--no-index", "-q", rel)
+        assert res.returncode == 0, "не игнорируется: " + rel
+    for rel in ("monitor/README.md", "monitor/slate.py",
+                "installer/payload/monitor/slate.py",
+                "installer/payload/monitor/web/app.js"):
+        res = _git("check-ignore", "--no-index", "-q", rel)
+        assert res.returncode != 0, "лишний ignore: " + rel
+
+
+def test_runtime_artifacts_untracked():
+    if not GIT:
+        print("SKIP git ls-files: git not found")
+        return
+    tracked = set(_git("ls-files").stdout.splitlines())
+    for bad in ("monitor/slate.out", "monitor/bench-install.dir"):
+        assert bad not in tracked, "runtime-артефакт в индексе: " + bad
+
+
+def test_build_installer_excludes_local_state():
+    ps = (ROOT / "installer/build-installer.ps1").read_text(encoding="utf-8")
+    assert "Test-ExcludedName" in ps
+    for name in ("provider.json", "models-preset.ini", "slate.state.json",
+                 "router-engine.bat", "components-state.json", "update-backup.json",
+                 "fit-*", "setup-bench-*", "*.jsonl", "*.out", "*.out.old",
+                 "*.dir", "*.err", "*.tmp", "*.log", "Thumbs.db", ".DS_Store"):
+        assert name in ps, "build-installer не исключает: " + name
+    # logs directory must not be mirrored either
+    assert "'logs'" in ps
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok", name)
+    print("PUBLIC HYGIENE OK")

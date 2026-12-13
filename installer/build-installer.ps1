@@ -68,13 +68,29 @@ $slateDst = Join-Path $payloadDir 'monitor'
 if (-not (Test-Path -LiteralPath $slateSrc)) { throw "нет канонического каталога Slate: $slateSrc" }
 if (Test-Path -LiteralPath $slateDst) { Remove-Item -LiteralPath $slateDst -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $slateDst | Out-Null
-$excludedDirs = @('__pycache__', 'shots')
+$excludedDirs = @('__pycache__', 'shots', 'logs')
 # slate-run.bat: канонический портативный fallback лежит в payload\monitor
 # (живой может хардкодить C:\llama - синхронизация его не перезаписывает)
-$excludedNames = @('slate.out', 'api.key', 'slate.settings.json', 'model-settings.json', 'slate-run.bat')
+$excludedNames = @(
+  'slate.out', 'api.key', 'slate.settings.json', 'model-settings.json', 'slate-run.bat',
+  'provider.json', 'models-preset.ini', 'slate.state.json', 'router-engine.bat',
+  'components-state.json', 'update-backup.json', '.update-argv.json',
+  'Thumbs.db', '.DS_Store'
+)
+$excludedPatterns = @(
+  'fit-*', 'setup-bench-*', '*.jsonl', '*.out', '*.out.old', '*.dir', '*.err',
+  '*.tmp', '*.log', '.update-backup-*',
+  'slate.settings.json.*', 'slate.state.json.*', 'model-settings.json.*',
+  'start-engine.bat.*'
+)
+function Test-ExcludedName([string]$Name) {
+  if ($excludedNames -contains $Name) { return $true }
+  foreach ($pat in $excludedPatterns) { if ($Name -like $pat) { return $true } }
+  return $false
+}
 $slateFiles = @(Get-ChildItem -LiteralPath $slateSrc -Recurse -File -Force | Where-Object {
   $_.Name -notlike '*.bak' -and $_.Name -notlike '*-bak' -and
-  $excludedNames -notcontains $_.Name -and
+  -not (Test-ExcludedName $_.Name) -and
   -not (($_.FullName.Substring($slateSrc.Length) -split '\\' | Where-Object { $excludedDirs -contains $_ }).Count)
 })
 foreach ($f in $slateFiles) {
