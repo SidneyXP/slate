@@ -65,6 +65,41 @@ def test_pins_python_extract():
         ".iss: [UninstallDelete] не покрывает {app}\\runtime (embedded python)"
 
 
+def test_start_bat_tpl_placeholders():
+    """7d: шаблон полный, плейсхолдеры ровно те, что подставляет Write-StartBat."""
+    tpl = _text(PAY / "start-engine.bat.tpl")
+    core = _text(CORE)
+    m = re.search(r"\$vars\s*=\s*@\{(.*?)\}", core, re.S)
+    assert m, "install-core: не найден блок $vars для Write-StartBat"
+    var_keys = set(re.findall(r"^\s*([A-Z_]+)\s*=", m.group(1), re.M))
+    tpl_keys = set(re.findall(r"\{\{([A-Z_]+)\}\}", tpl))
+    assert tpl_keys == var_keys, \
+        f"tpl плейсхолдеры {sorted(tpl_keys)} != набор подстановки {sorted(var_keys)}"
+    # реальная команда запуска, а не обрезанный комментарий
+    assert re.search(r'(?m)^"?\{\{ENGINE_EXE\}\}"?\s*\^', tpl), "tpl: нет строки запуска движка"
+    assert "--model" in tpl and "{{MODEL}}" in tpl and "--port {{PORT}}" in tpl
+
+
+def test_no_elision_markers():
+    """7d: ни один файл installer/ не содержит маркер AI-обрезки [slim: ...]."""
+    bad = []
+    for f in sorted(INST.rglob("*")):
+        if not f.is_file() or "dist" in f.relative_to(INST).parts:
+            continue  # dist - артефакт сборки, не tracked
+        if b"[slim:" in f.read_bytes():
+            bad.append(str(f.relative_to(ROOT)))
+    assert not bad, "обрезанные файлы с маркером [slim: " + ", ".join(bad)
+
+
+def test_payload_uninstall_intact():
+    """7d: payload/uninstall.ps1 восстановлен (рабочий откат, не обрубок)."""
+    p = PAY / "uninstall.ps1"
+    t = _text(p)
+    assert p.stat().st_size > 2000, f"payload/uninstall.ps1 подозрительно мал: {p.stat().st_size} B"
+    for token in ("Remove-IfExists", "StopStack", "RemoveFiles", "llama-tray.py"):
+        assert token in t, f"payload/uninstall.ps1: нет {token}"
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):

@@ -373,6 +373,7 @@ try {
         ENGINE_EXE = (Join-Path $InstallDir 'bin\llama-server.exe')
         MODEL = $model
         PORT = "$EnginePort"
+        SLATE_PORT = "$SlatePort"
         API_KEY_FILE = (Join-Path $InstallDir 'api.key')
         SLATE_HOME = $InstallDir
       }
