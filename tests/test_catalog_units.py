@@ -88,6 +88,20 @@ def test_scan_local_gguf_is_runnable():
         assert rows[0]["total_size"] == 4
 
 
+def test_scan_local_ple_only_dir_shows_row():
+    with tempfile.TemporaryDirectory() as tmp:
+        d = os.path.join(tmp, "strata-engine__Qwen4-35B-A3B-Strata")
+        os.makedirs(d)
+        with open(os.path.join(d, "Qwen4-35B-A3B-PLE-Q4.gguf"), "wb") as f:
+            f.write(b"GGUF")
+        rows = catalog.scan_local(tmp)
+        assert len(rows) == 1, rows
+        r = rows[0]
+        assert r["engine"] == "strata", r
+        assert r["runnable"] is False, r
+        assert r["files"][0]["name"].endswith("PLE-Q4.gguf"), r
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

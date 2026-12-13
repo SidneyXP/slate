@@ -280,6 +280,18 @@ def scan_local(models_dir, weights_cls=None, active_path=""):
             if not g["quant"]:
                 g["quant"] = quant_of(name)
     rows = []
+    seen_dirs = {os.path.normpath(g["dir"]).lower() for g in out.values()}
+    for root, clist in sorted(companions.items()):
+        if root.lower() in seen_dirs:
+            continue
+        row = {"series": clist[0]["name"], "dir": root,
+               "files": clist,
+               "total_size": sum(f["size"] for f in clist), "quant": "",
+               "header": None, "draft": False, "aux": True, "engine": "strata",
+               "runnable": False,
+               "reason": "PLE-файл — модель собрана движком Strata, llama.cpp её не открывает",
+               "active": False}
+        rows.append(row)
     for g in out.values():
         g["files"].sort(key=lambda f: f["name"])
         g["shards"] = len(g["files"])

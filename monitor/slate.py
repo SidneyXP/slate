@@ -1911,6 +1911,8 @@ def model_path_problem(path):
     if not path or not os.path.isfile(path):
         return "файл модели не найден"
     name = os.path.basename(path)
+    if catalog.is_aux(name):
+        return "это компаньон Strata (PLE/mmproj/токенизатор), llama.cpp его не открывает"
     arch = ""
     try:
         arch = Weights(path).arch or ""
@@ -1918,8 +1920,6 @@ def model_path_problem(path):
         pass
     if catalog.engine_of(name, arch) != "llama.cpp":
         return "Модель запускается движком Strata, llama.cpp её не открывает"
-    if catalog.is_aux(name):
-        return "это вспомогательный файл (PLE/mmproj/токенизатор), а не модель"
     return ""
 
 
@@ -3089,7 +3089,7 @@ class Handler(BaseHTTPRequestHandler):
                 hf = repo + (":" + meta["quant"] if meta.get("quant") else "")
                 source = {"model": "", "hf_repo": hf}
             else:
-                path = (APP["state"].props or {}).get("model_path") or ""
+                path = APP["state"].active_path()
                 if not path or not os.path.isfile(path):
                     return self._json({"error": {"message": "движок сейчас не отдаёт /props - укажите локальный файл модели"}}, 400)
                 meta = model_meta_local(path)
