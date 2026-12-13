@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 install.ps1 - установщик пакета "Llama Tray" (скрытый запуск llama-server + Slate).
 
@@ -7,7 +7,7 @@ install.ps1 - установщик пакета "Llama Tray" (скрытый з�
      WindowsApps отбрасывается). Проверяет версию (3.12+) и разрядность (64),
      путь пишет в <InstallDir>\python.path
   2) ставит зависимости трея и панели: pystray pillow psutil pynvml nvidia-ml-py
-  3) проверяет порты: -SlatePort (по умолчанию 8080) и -EnginePort (8082).
+  3) проверяет порты: -SlatePort (по умолчанию 8090) и -EnginePort (8082).
      Занятый порт чужого процесса не отбирается: установщик показывает владельца
      (pid, процесс) и берёт свободный (-AutoPort) или спрашивает пользователя.
      Свои процессы (llama-server из <InstallDir>\bin, python со slate.py или
@@ -28,7 +28,7 @@ bat не переписывается без -FixBat: с ним установщ
 --cors-origins под Slate (бэкап делается). Модель, квант, --n-cpu-moe и прочее
 в bat не трогаются никогда - это делает slate_setup.py --write.
 
-Параметры: -InstallDir C:\llama | -PythonExe PATH | -SlatePort 8080 | -EnginePort 8082
+Параметры: -InstallDir C:\llama | -PythonExe PATH | -SlatePort 8090 | -EnginePort 8082
            -AutoPort | -WhatIf | -NoLaunch | -NoShortcuts | -WithAutostart
            -Mode balanced|speed|quality | -SkipModelSetup | -Benchmark | -ApplyModel
            -FixBat | -RotateApiKey
@@ -37,7 +37,7 @@ bat не переписывается без -FixBat: с ним установщ
 param(
   [string]$InstallDir = 'C:\llama',
   [string]$PythonExe = '',
-  [int]$SlatePort = 8080,
+  [int]$SlatePort = 8090,
   [int]$EnginePort = 8082,
   [switch]$AutoPort,
   [switch]$WhatIf,
@@ -293,7 +293,7 @@ function Set-FilePorts([string]$Path, [int]$OldSlate, [int]$OldEngine, [int]$New
   $text = [Text.Encoding]::UTF8.GetString($raw)
   if ($hasBom -and $text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
   $orig = $text
-  # сначала в маркеры, потом в новые числа: иначе 8080->8082 и 8082->X перекраивали бы друг друга
+  # сначала в маркеры, потом в новые числа: иначе 8090->8082 и 8082->X перекраивали бы друг друга
   if ($OldSlate -gt 0) { $text = [regex]::Replace($text, "(?<!\d)$OldSlate(?!\d)", '{{SLATE_PORT}}') }
   if ($OldEngine -gt 0) { $text = [regex]::Replace($text, "(?<!\d)$OldEngine(?!\d)", '{{ENGINE_PORT}}') }
   $text = $text.Replace('{{SLATE_PORT}}', [string]$NewSlate).Replace('{{ENGINE_PORT}}', [string]$NewEngine)
@@ -436,6 +436,8 @@ $slate = Resolve-OnePort $SlatePort 'slate' 'Slate' @()
 $engine = Resolve-OnePort $EnginePort 'engine' 'Движок' @($slate)
 if ($slate -eq $engine) { throw "Slate и движок не могут слушать один порт ($slate)" }
 Write-Host "  итог: Slate :$slate, движок :$engine" -ForegroundColor Green
+# сдвинутый порт движка доезжает до офлайн-подбора/замера (slate_setup/slate_bench)
+$env:LLAMA_ENGINE_PORT = "$engine"
 
 Write-Step '3. api.key'
 $keyExists = Test-Path $ApiKeyPath

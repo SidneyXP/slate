@@ -11,7 +11,7 @@
      если никто не проходит - рекомендуем эталон (текущую конфигурацию), а не новую;
   4. результат пишется в setup-selection.json; bat НЕ переписывается (это делает --write отдельно).
 
-Прод (порт 8082) не трогаем без явного stop_engine=True: VRAM одна на всех, и замер при
+Прод (PROD_PORT: LLAMA_ENGINE_PORT или 8082) не трогаем без явного stop_engine=True: VRAM одна на всех, и замер при
 работающем движке врёт. Если движок был запущен и мы его остановили - поднимаем обратно тем же bat.
 """
 import json
@@ -31,7 +31,9 @@ import slate_settings as S       # noqa: E402
 
 EXE = r"C:\llama\bin\llama-server.exe"
 BAT = r"C:\llama\start-engine.bat"
-PROD_PORT = 8082
+# Прод-порт: LLAMA_ENGINE_PORT (выставляет установщик при сдвиге порта), иначе 8082.
+PROD_PORT = S.configured_upstream_port()
+ENGINE_DEFAULT_PORT = 8082   # дефолт самого llama-server без --port (не наш конфиг)
 BENCH_PORT = 8092
 LAUNCHER = os.path.join(HERE, "engine-start.pyw")
 SELECTION = os.path.join(HERE, "setup-selection.json")
@@ -127,7 +129,8 @@ def engine_pids(port):
             if ("--port" in cmd and str(port) == cmd[cmd.index("--port") + 1]) or \
                ("--port=%d" % port) in cmd:
                 out.append(p.pid)
-            elif port == PROD_PORT and "--port" not in cmd:
+            elif port == ENGINE_DEFAULT_PORT and "--port" not in cmd:
+                # без --port llama-server слушает свой дефолт (8082), а не сдвинутый PROD_PORT
                 out.append(p.pid)
     return out
 

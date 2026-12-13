@@ -748,6 +748,22 @@ BAT_DEFAULT = os.path.join(os.environ.get("SLATE_HOME") or os.path.dirname(os.pa
 UPSTREAM_PORT_DEFAULT = 8082
 
 
+def configured_upstream_port(base=None, default=UPSTREAM_PORT_DEFAULT):
+    """Порт движка для офлайн-проверок (slate_setup/slate_bench, без запущенного Slate).
+
+    Источники: LLAMA_ENGINE_PORT (его выставляет установщик при сдвиге порта) ->
+    --port из bat/значений (base) -> default. Slate UI передаёт порт из CONF явно.
+    Схема validate не меняется: default остаётся UPSTREAM_PORT_DEFAULT.
+    """
+    env = str(os.environ.get("LLAMA_ENGINE_PORT") or "")
+    if env.isdigit() and 1 <= int(env) <= 65535:
+        return int(env)
+    port = str((base or {}).get("port") or "")
+    if port.isdigit() and 1 <= int(port) <= 65535:
+        return int(port)
+    return default
+
+
 # ----------------------------------------------------------------- парсинг
 
 def _takes_value(p):

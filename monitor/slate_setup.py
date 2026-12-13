@@ -188,7 +188,8 @@ def plan(mode="balanced", models_dir=MODELS_DIR, profile=None, models=None):
     values = dict(base)
     values.update({"model": chosen["meta"]["path"], "hf_repo": ""})
     values.update(rec["values"])
-    errors, warnings = settings.validate(values, 8082, gpu_count=profile.get("gpu_count") or None)
+    errors, warnings = settings.validate(values, settings.configured_upstream_port(values),
+                                         gpu_count=profile.get("gpu_count") or None)
     # bat мог указывать на квант, которого на этой машине нет (типичный случай: bat
     # приехал с другой машины). Это предупреждение, а не ошибка: план строится по
     # найденным GGUF, но пользователь должен знать, что сейчас запустится не то.
@@ -259,7 +260,8 @@ def write_from_bench(args):
     if not args.yes:
         print("Запись не выполнена: нужен --yes. Выбрано замером: %s" % name)
         return 2
-    errs, _w = settings.validate(values, 8082, gpu_count=(measure_profile(args.models_dir).get("gpu_count") or None))
+    errs, _w = settings.validate(values, settings.configured_upstream_port(values),
+                                 gpu_count=(measure_profile(args.models_dir).get("gpu_count") or None))
     if errs:
         print("Запись отменена: " + "; ".join(errs))
         return 3

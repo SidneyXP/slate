@@ -9,7 +9,7 @@ uninstall.ps1 - откат пакета "Llama Tray" (см. install.ps1).
     llama.cpp, модели и логи - не собственность этого пакета.
 
 Опции:
-  -StopStack    дополнительно остановить llama-server (:8082) и Slate (:8080)
+  -StopStack    дополнительно остановить llama-server (:8082) и Slate (:8090)
                 (порты можно задать: -SlatePort 8090 -EnginePort 8082)
   -RemoveFiles  дополнительно удалить llama-tray.py/.vbs/.ico из -InstallDir
                 (stack-up.ps1 и slate-restart.ps1 остаются; вернуть старые
@@ -17,7 +17,7 @@ uninstall.ps1 - откат пакета "Llama Tray" (см. install.ps1).
 #>
 param(
   [string]$InstallDir = 'C:\llama',
-  [int]$SlatePort = 8080,
+  [int]$SlatePort = 8090,
   [int]$EnginePort = 8082,
   [switch]$StopStack,
   [switch]$RemoveFiles
