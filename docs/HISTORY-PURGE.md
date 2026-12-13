@@ -11,6 +11,11 @@ root-коммитом `4be3352`:
 - `monitor/slate.out` — лог на 243 КБ, 766 вхождений личного пути;
 - `monitor/bench-install.dir` — путь к временному каталогу замера.
 
+Расширенный объём (утверждено пользователем): внутренние заметки не должны
+оставаться и в истории публичной репы, поэтому дополнительно вычищаются
+`docs/superpowers`, `installer/docs`, `installer/stage` (в HEAD они уже
+untracked+ignored, локальные копии на диске сохраняются).
+
 В Task 11d оба файла убраны из HEAD (`git rm`) и закрыты `.gitignore`, но в
 истории они остаются. Проверка до очистки:
 
@@ -53,11 +58,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\purge-history.ps1 -E
 git clone --mirror https://github.com/SidneyXP/slate.git slate-purge.git
 cd slate-purge.git
 git bundle create ..\pre-purge.bundle --all
-git filter-repo --invert-paths --path monitor/slate.out --path monitor/bench-install.dir
+git filter-repo --invert-paths --path monitor/slate.out --path monitor/bench-install.dir --path docs/superpowers --path installer/docs --path installer/stage
 
 # проверки: все три команды должны быть пустыми
-git log --all --oneline -- monitor/slate.out monitor/bench-install.dir
-git rev-list --objects --all | Select-String 'monitor/slate.out|monitor/bench-install.dir'
+git log --all --oneline -- monitor/slate.out monitor/bench-install.dir docs/superpowers installer/docs installer/stage
+git rev-list --objects --all | Select-String 'monitor/slate.out|monitor/bench-install.dir|docs/superpowers|installer/docs|installer/stage'
 git log --all --oneline -S $needle
 
 # push (filter-repo убирает origin — добавляем заново)
@@ -78,7 +83,7 @@ git push --force --tags github
 
 ## Критерии готовности
 
-- `git log --all -- monitor/slate.out monitor/bench-install.dir` — пусто;
+- `git log --all -- monitor/slate.out monitor/bench-install.dir docs/superpowers installer/docs installer/stage` — пусто;
 - `git rev-list --objects --all` не содержит этих путей;
 - `git log --all -S $needle` — пусто;
 - в HEAD остаются `LICENSE`, `NOTICE` и публичный код; `.gitignore` не даёт

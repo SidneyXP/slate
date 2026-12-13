@@ -118,6 +118,8 @@ def test_purge_prep_is_documented_and_safe_by_default():
     assert "PREPARE ONLY" in script
     assert "--invert-paths" in script
     assert "monitor/slate.out" in script and "monitor/bench-install.dir" in script
+    for ext in ("docs/superpowers", "installer/docs", "installer/stage"):
+        assert ext in script, "purge scope missing " + ext
     assert "$Push -and -not $Yes" in script, "force-push должен требовать -Yes"
     assert "DRY RUN" in script
     assert "PREP ONLY" in doc and "force-push" in doc.lower()
