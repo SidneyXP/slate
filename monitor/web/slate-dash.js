@@ -6,12 +6,14 @@
    hero и вкладки, так что своя полоса живёт отдельно и обновляется своим таймером.
 
    Кнопки:
-     Движок  Запустить / Перезапустить / Остановить
-     Модель  Загрузить (старт + прогрев) / Выгрузить
-   Выгрузка модели = остановка движка: в llama.cpp b13146 нет ни /load, ни /unload
+     Модель  Загрузить (старт движка + загрузка) / Выгрузить
+   Кнопки запуска/перезапуска/остановки движка убраны: загрузка модели сама
+   запускает нужный движок и останавливает предыдущий. Выгрузка модели = остановка
+   активного движка (llama.cpp или Strata): в llama.cpp b13146 нет ни /load, ни /unload
    (проверено на живом сервере - оба 404), модель живёт вместе с процессом.
 
-   Warm/unload use /api/engine/control (compat). Model load uses /api/models/load.
+   Загрузка/смена и warm идут в POST /api/models/load {path, confirm:true},
+   выгрузка - в POST /api/models/unload {confirm:true}; confirm требуется
    и на странице, и на сервере. */
 
 "use strict";
@@ -24,6 +26,8 @@ const DASH = (() => {
   const gib = v => n(v) ? (v / GIB).toFixed(1) : "-";
   const clamp01 = v => Math.max(0, Math.min(1, n(v) ? v : 0));
   const int = v => n(v) ? Math.round(v).toLocaleString("en-US") : "-";
+  // единый esc-помощник, как на остальных страницах (app.js, models.js, settings.js)
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   let busy = null;          // выполняющееся действие: кнопки гаснут, пока сервер отвечает
   let note = null;          // результат последнего действия, гаснет сам
@@ -38,17 +42,19 @@ const DASH = (() => {
   // что спросить перед опасным действием: без confirm сервер откажет
   const ASK = {
     unload: "Выгрузить модель?\n\nllama.cpp не умеет выгружать модель из живого процесса, "
+          + "поэтому активный движок (llama.cpp или Strata) будет остановлен. "
+          + "VRAM и RAM освободятся, Slate останется на месте."
   };
 
   function card(k, v, sub, opts) {
     const o = opts || {};
     const hot = o.hot ? ` data-hot="${o.hot}"` : "";
     const off = o.off ? ` data-off="1"` : "";
-    const title = o.title ? ` title="${String(o.title).replace(/"/g, "&quot;")}"` : "";
+    const title = o.title ? ` title="${esc(o.title)}"` : "";
     const bar = o.share == null ? ""
       : `<div class="bar"><i style="width:${(clamp01(o.share) * 100).toFixed(1)}%"></i></div>`;
-    return `<div class="dcard"${hot}${off}${title}><span class="k">${k}</span>`
-      + `<div class="v">${v}${sub ? `<small>${sub}</small>` : ""}</div>${bar}</div>`;
+    return `<div class="dcard"${hot}${off}${title}><span class="k">${esc(k)}</span>`
+      + `<div class="v">${esc(v)}${sub ? `<small>${esc(sub)}</small>` : ""}</div>${bar}</div>`;
   }
 
   function cards() {
@@ -106,19 +112,19 @@ const DASH = (() => {
     if (!M) return "";
     const live = M.live || {}, eng = M.engine || {}, srv = M.server || {};
     const prov = M.provider || {};
-    const isStrata = prov.provider === "strata";
+    const isStrata = prov.name === "strata" || prov.provider === "strata";
     const bits = [];
-    if (isStrata) bits.push(`<b>Strata</b> · порт ${prov.port || 8081}`);
-    if (eng.model) bits.push(`<b>${eng.model}</b>`);
+    if (isStrata) bits.push(`<b>Strata</b> · порт ${esc(prov.port || 8081)}`);
+    if (eng.model) bits.push(`<b>${esc(eng.model)}</b>`);
     else if (!isStrata && dashLoadedPath) {
       const lm = dashModels.find(m => normP(m.first_path) === normP(dashLoadedPath));
-      bits.push(`<b>${lm ? lm.series : dashLoadedPath.split(/[\\\\/]/).pop()}</b>`);
+      bits.push(`<b>${esc(lm ? lm.series : dashLoadedPath.split(/[\\/]/).pop())}</b>`);
     } else if (!isStrata && dashRouter && live.state !== "offline") bits.push("Router");
-    if (srv.upstream) bits.push(srv.upstream);
-    if (live.tok_s) bits.push(`${live.tok_s} tok/s`);
+    if (srv.upstream) bits.push(esc(srv.upstream));
+    if (live.tok_s) bits.push(`${esc(live.tok_s)} tok/s`);
     if (live.state === "offline") bits.push(isStrata ? "Strata не запущена" : "движок не отвечает");
-    if (busy) bits.push((ACT[busy] ? ACT[busy].label : busy) + "…");
-    else if (note) bits.push(note);
+    if (busy) bits.push(esc((ACT[busy] ? ACT[busy].label : busy) + "…"));
+    else if (note) bits.push(esc(note));
     return bits.join(" · ");
   }
 
@@ -140,7 +146,7 @@ const DASH = (() => {
     const live = (M && M.live) || {};
     const up = !!M && live.state !== "offline";
     const prov = (M && M.provider) || {};
-    const isStrata = prov.provider === "strata";
+    const isStrata = prov.name === "strata" || prov.provider === "strata";
     const working = up && (live.state === "generating" || live.state === "reading" || live.queued > 0);
     const off = a => a === "warm" ? working : (!up || working);
     const b = (a, extra, labelOverride) => {
@@ -148,15 +154,17 @@ const DASH = (() => {
       const label = labelOverride || (ACT[a] && ACT[a].label) || a;
       return `<button type="button" data-act="${a}"${dis ? " disabled" : ""}`
         + `${busy === a ? ' data-busy="1"' : ""}${extra ? " " + extra : ""}>`
-        + `${busy === a ? label + "?" : label}</button>`;
+        + `${busy === a ? label + "…" : label}</button>`;
     };
+    // Strata прогревает модель сама: warm скрыт, но выгрузка останавливает любой движок
     if (isStrata) {
-      return { eng: "", warm: "", unload: "" };
+      return { eng: "", warm: "",
+        unload: b("unload", `title="${esc("Выгрузить модель: Strata будет остановлена, VRAM и RAM освободятся")}"`) };
     }
     return {
       eng: "",
-      warm: b("warm", 'title="????????? ??????, ????????? ? ?????? ??? ???????: ??????? ??????? ???????????, ????? ???????? ?????????"'),
-      unload: b("unload", 'title="????????? ??????: llama.cpp ?? ????? ????????? ? ?? ?????? ????????, ??????? ?????? ????? ??????????"')
+      warm: b("warm", `title="${esc("Загрузить модель, выбранную в списке под кнопкой: текущая сначала выгружается, затем грузится выбранная")}"`),
+      unload: b("unload", `title="${esc("Выгрузить модель: llama.cpp не умеет выгружать её из живого процесса, поэтому движок будет остановлен")}"`)
     };
   }
 
@@ -180,30 +188,140 @@ const DASH = (() => {
     syncDashModelSel();
   }
 
-  async function post(action) {
+  // unload -> api/models/unload {confirm:true}; load/warm/switch -> api/models/load {path, confirm:true}
+  async function post(action, path) {
     if (busy) return;
+    const noteEl = el("dash-model-note");
+    const unload = action === "unload";
     busy = action; note = null; render();
     try {
-      const r = await fetch("api/models/load", {
+      const r = await fetch(unload ? "api/models/unload" : "api/models/load", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path, confirm: true })
+        body: JSON.stringify(unload ? { confirm: true } : { path: path || "", confirm: true })
       });
       const j = await r.json().catch(() => ({}));
       const errMsg = (j.error && (j.error.message || (typeof j.error === "string" ? j.error : JSON.stringify(j.error))))
         || (!r.ok ? `HTTP ${r.status}` : "")
-        || (j.ok === false ? "load failed" : "");
+        || (j.ok === false ? "сервер отказал в действии" : "");
       if (errMsg) throw new Error(errMsg);
-      if (noteEl) noteEl.textContent = (j.unloaded && j.unloaded.length)
-        ? `Выгружено: ${j.unloaded.join(", ")}. Загружено: ${j.id || "выбранная модель"}.`
-        : `Выбранная модель загружена${j.id ? " (" + j.id + ")" : ""}.`;
+      if (unload) {
+        note = j.status === "already-stopped" ? "движок уже остановлен" : ACT.unload.ok;
+        if (noteEl) noteEl.textContent = j.status === "already-stopped"
+          ? "Движок уже остановлен." : "Модель выгружена: движок остановлен, VRAM свободна.";
+      } else {
+        const loaded = j.id || j.engine_model || j.model || "выбранная модель";
+        note = (ACT[action] || ACT.load).ok;
+        if (noteEl) noteEl.textContent = (Array.isArray(j.unloaded) && j.unloaded.length)
+          ? `Выгружено: ${j.unloaded.join(", ")}. Загружено: ${loaded}.`
+          : j.already ? `Модель уже загружена (${loaded}).`
+          : `Выбранная модель загружена (${loaded}).`;
+      }
     } catch (e) {
-      if (noteEl) noteEl.textContent = "Смена модели: " + (e && e.message ? e.message : String(e));
+      const msg = ((ACT[action] || {}).label || action) + ": " + (e && e.message ? e.message : String(e));
+      note = msg;
+      if (noteEl) noteEl.textContent = msg;
     } finally {
       busy = null;
       dashPendingPath = "";
       await loadDashModels();
       render();
+      setTimeout(() => { note = null; render(); }, 8000);
     }
+  }
+
+  /* ---- селектор моделей: загрузка/смена через /api/models/load, выгрузка через /api/models/unload ---- */
+  let dashModels = [], dashBatPath = "", dashProfileKeys = new Set(), dashPendingPath = "", dashLoadedPath = "", dashRouter = false;
+  const normP = p => String(p || "").replace(/\//g, "\\").replace(/[\\]+$/, "").toLowerCase();
+  const baseP = p => String(p || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
+  const gbDash = n => (!n && n !== 0) ? "" : `${(Number(n) / 1073741824).toFixed(1)} ГиБ`;
+  const isDraftModel = m => !!m.draft || !!m.aux || /dflash|-mtp|mtp[-_.]|eagle|draft|vocab|mmproj|refusal/i.test(String(m.series || "") + " " + String(m.first_path || ""));
+
+  function currentDashPath() {
+    if (dashLoadedPath) return dashLoadedPath;
+    const eng = ((state() || {}).engine || {}).model || "";
+    if (eng) {
+      const hit = dashModels.find(m => normP(m.first_path) === normP(eng) || baseP(m.first_path) === baseP(eng));
+      if (hit) return hit.first_path;
+    }
+    const act = dashModels.find(m => m.active);
+    return (act && act.first_path) || dashBatPath || "";
+  }
+
+  async function loadDashModels() {
+    const sel = el("dash-model-sel");
+    if (!sel) return;
+    let models = [], batPath = "", profiles = {};
+    try {
+      const d = await (await fetch("api/catalog/local", { cache: "no-store" })).json();
+      models = d.models || [];
+    } catch (_) {}
+    try {
+      const s = await (await fetch("api/settings", { cache: "no-store" })).json();
+      batPath = (s.bat && s.bat.values && s.bat.values.model) || "";
+      profiles = (s.model_meta && s.model_meta.profiles) || {};
+    } catch (_) {}
+    try {
+      const rs = await (await fetch("api/engine/router-state")).json();
+      dashLoadedPath = (rs.loaded && rs.loaded[0] && rs.loaded[0].path) || "";
+      dashRouter = !!rs.router;
+    } catch (_) { dashLoadedPath = ""; dashRouter = false; }
+    dashModels = models.filter(m => !isDraftModel(m));
+    dashBatPath = batPath;
+    dashProfileKeys = new Set(Object.keys(profiles).map(normP));
+    sel.innerHTML = dashModels.length
+      ? dashModels.map(m => {
+          const label = `${m.series}${m.quant ? " · " + m.quant : ""} · ${gbDash(m.total_size)}`
+            + (m.active ? " — загружена" : "")
+            + (dashProfileKeys.has(normP(m.first_path)) ? " · есть настройки" : "");
+          return `<option value="${esc(m.first_path)}">${esc(label)}</option>`;
+        }).join("")
+      : `<option value="">— нет загруженных моделей —</option>`;
+    const cur = currentDashPath();
+    const want = (dashPendingPath && dashModels.some(m => normP(m.first_path) === normP(dashPendingPath)))
+      ? dashPendingPath : cur;
+    if (want && dashModels.some(m => normP(m.first_path) === normP(want))) sel.value = want;
+    render();
+  }
+
+  function syncDashModelSel() {
+    const sel = el("dash-model-sel");
+    if (!sel) return;
+    const s = state() || {};
+    const live = s.live || {};
+    const working = live.state === "generating" || live.state === "reading" || live.queued > 0;
+    sel.disabled = !!busy || working;
+    if (document.activeElement === sel || busy === "switch") return;
+    const want = dashPendingPath || currentDashPath();
+    if (want && sel.value !== want && [...sel.options].some(o => normP(o.value) === normP(want))) sel.value = want;
+  }
+
+  async function switchDashModel(path) {
+    const sel = el("dash-model-sel"), noteEl = el("dash-model-note");
+    const cur = currentDashPath();
+    const st0 = state() || {};
+    const up0 = st0.live && st0.live.state !== "offline";
+    if (!path) {
+      if (noteEl) noteEl.textContent = "Сначала выберите модель в списке под кнопкой.";
+      return;
+    }
+    if (up0 && normP(path) === normP(cur)) {
+      if (dashLoadedPath) { if (noteEl) noteEl.textContent = "Модель уже загружена."; return; }
+      if (!dashRouter) { post("warm", path); return; }
+      // пустой роутер: грузим через load ниже
+    }
+    const opt = sel && sel.querySelector(`option[value="${CSS.escape(path)}"]`);
+    const label = opt ? opt.textContent : path;
+    const qtext = (up0 && cur && normP(path) !== normP(cur))
+      ? `Загрузить модель:\n${label}\n\nТекущая модель сначала будет выгружена, и только после этого загрузится выбранная (~10-90 с).`
+      : (up0 && dashRouter && !dashLoadedPath)
+        ? `Загрузить модель:\n${label}\n\nРоутер уже запущен без модели — выбранная модель загрузится в него (~10-90 с).`
+        : `Загрузить модель:\n${label}\n\nДвижок запустится (пустой роутер) и загрузит выбранную модель (~10-90 с).`;
+    if (!window.confirm(qtext)) {
+      if (sel) sel.value = path;
+      return;
+    }
+    if (noteEl) noteEl.textContent = up0 ? "Выгружаем текущую модель…" : "Загружаем выбранную модель…";
+    await post("load", path);
   }
 
   function pickDashModel(path) {
@@ -235,12 +353,11 @@ const DASH = (() => {
     const up = st.live && st.live.state !== "offline";
     if (up && normP(path) === normP(cur)) {
       if (dashLoadedPath) { if (noteEl) noteEl.textContent = "Модель уже загружена."; return; }
-      if (!dashRouter) { post("warm"); return; }
+      if (!dashRouter) { post("warm", path); return; }
       // роутер поднят, но модель не загружена: грузим через load
     }
     switchDashModel(path);
   }
-
 
   function wire() {
     const a = el("dash-actions");
