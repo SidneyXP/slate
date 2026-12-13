@@ -124,6 +124,12 @@ def upstream():
     return CONF["upstream_host"], CONF["upstream_port"], api_key()
 
 
+def up_fetch(path, timeout=2.0):
+    """Fetch через апстрим: host/port/key берутся из upstream()."""
+    uh, up_port, _key = upstream()
+    return fetch(uh, up_port, path, timeout)
+
+
 _provider_key_t = 0.0
 _provider_key = ""
 
@@ -145,6 +151,44 @@ def provider_key():
 def llama_only_blocked(path):
     return PROVIDER_CFG.get("provider") == "strata" and str(path or "").split("?")[0] in LLAMA_ONLY
 
+
+def strata_control(action):
+    """Действия над Strata: запуск/остановка самой внешней программы."""
+    prov = provider.Provider(cfg=PROVIDER_CFG)
+    if action in ("start", "restart"):
+        st = prov.status()
+        if st.get("running"):
+            prov.stop()
+        ok = prov.start()
+        st = prov.status()
+        return {"ok": ok, "provider": "strata",
+                "up": bool(ok and st.get("running")),
+                "model": st.get("model") or ""}
+    if action in ("stop", "unload"):
+        prov.stop()
+        return {"ok": True, "provider": "strata", "up": False, "model": ""}
+    if action == "warm":
+        return {"ok": True, "skipped": "Strata прогревает модель сама"}
+    if action == "switch":
+        return {"error": "моделями управляет Strata: `strata launch --model …`"}
+    return {"error": "неизвестное действие: %s" % action}
+
+
+def provider_state():
+    """Статус провайдера для api/state: имя, up, model, port."""
+    name = PROVIDER_CFG.get("provider") or "llama.cpp"
+    if name != "strata":
+        uh, up_port = upstream()[:2]
+        ok = bool(fetch(uh, up_port, "/health", 1.5))
+        return {"name": name, "up": ok, "model": "", "port": up_port}
+    prov = provider.Provider(cfg=PROVIDER_CFG)
+    try:
+        st = prov.status()
+    except Exception:
+        st = {}
+    return {"name": "strata", "up": bool(prov.health()),
+            "model": st.get("model") or "",
+            "port": int(PROVIDER_CFG.get("strata_port") or 8081)}
 
 HIST = 60                 # окно графиков, секунд (столько же ждёт app.js)
 REQ_KEEP = 200            # сколько запросов хранить в таблице Recent
@@ -1106,11 +1150,28 @@ class State:
         self.reachable = False
         self.known = state_read(conf["state_file"]).get("model", {}) or {}
 
+    def _refresh_meta_strata(self):
+        """В режиме strata /props не существует: модель из Provider.status()."""
+        prov = provider.Provider(cfg=PROVIDER_CFG)
+        try:
+            self.reachable = bool(prov.health())
+            st = prov.status()
+        except Exception:
+            self.reachable = False
+            st = {}
+        self.props = {"model_path": "", "model_alias": (st.get("model") or "")}
+        self.loading = False
+        self.loaded = bool(self.reachable)
+        self.remember()
+
     def refresh_meta(self):
         now = time.time()
         if now - self.props_t < 5:
             return
         self.props_t = now
+        if PROVIDER_CFG.get("provider") == "strata":
+            self._refresh_meta_strata()
+            return
         got = fetch(*upstream()[:2], "/props", 1.5)
         if got and got[0] == 200:
             try:
@@ -1359,6 +1420,7 @@ class State:
             "startup": {"state": "ready", "checked": 1, "total": 1, "failed": []},
             "server": {"upstream": "%s:%s" % tuple(upstream()[:2]),
                        "metrics": bool(sums), "note": "Slate / llama.cpp"},
+            "provider": provider_state(),
         }
 
 
@@ -3005,6 +3067,17 @@ class Handler(BaseHTTPRequestHandler):
                 loaded.append({"id": mid, "path": by_id.get(mid, "")})
         return self._json({"router": router, "loaded": loaded, "up": True})
 
+    def strata_control(self, action, confirm=False):
+        """В режиме strata: управление внешней программой Strata."""
+        if action == "switch":
+            return self._json({"error": {"message": "моделями управляет Strata: `strata launch --model …`"}}, 400)
+        if action in ("stop", "unload", "restart") and not confirm:
+            return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+        res = strata_control(action)
+        if isinstance(res, dict) and res.get("error"):
+            return self._json({"error": {"message": res["error"]}}, 400)
+        return self._json(res)
+
     def api_engine_control(self, body):
         """Кнопки главной панели: start / stop / restart / warm / unload.
 
@@ -3017,6 +3090,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": {"message": "bad json"}}, 400)
         action = (obj.get("action") or "").strip().lower()
         confirm = bool(obj.get("confirm"))
+        if PROVIDER_CFG.get("provider") == "strata":
+            return self.strata_control(action, confirm)
         host, port = upstream()[:2]
         up = bool(fetch(host, port, "/health", 2.0))
         if action == "start":
