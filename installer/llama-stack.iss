@@ -1,4 +1,4 @@
-; llama-stack.iss - мастер установки Llama Stack (трей + Slate) для Windows.
+﻿; llama-stack.iss - мастер установки Llama Stack (трей + Slate) для Windows.
 ;
 ; Собирается ISCC.exe (Inno Setup 6). Результат: dist\LlamaStack-Setup.exe -
 ; обычный установщик с окнами: приветствие, папка, задачи, порты, прогресс,
@@ -102,8 +102,18 @@ Type: filesandordirs; Name: "{app}\bin"
 Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\tools"
 Type: filesandordirs; Name: "{app}\installer"
-; monitor кладёт install-core (не Inno), поэтому удаляем каталог целиком
-Type: filesandordirs; Name: "{app}\monitor"
+; monitor кладёт install-core (не Inno): удаляем только поставленный код.
+; Runtime-state (slate.settings.json, model-settings.json, slate.state.json,
+; models-preset.ini, provider.json, router-engine.bat, api.key, логи/вывод,
+; бэкапы .<дата-время>) переживает деинсталляцию - зеркало excludeNames/
+; excludeExt install-core.ps1; каталог остаётся, если в нём есть state.
+Type: files; Name: "{app}\monitor\*.py"
+Type: files; Name: "{app}\monitor\*.pyw"
+Type: files; Name: "{app}\monitor\*.ps1"
+Type: files; Name: "{app}\monitor\slate-run.bat"
+Type: files; Name: "{app}\monitor\README.md"
+Type: filesandordirs; Name: "{app}\monitor\web"
+Type: dirifempty; Name: "{app}\monitor"
 Type: dirifempty; Name: "{app}"
 
 [Code]

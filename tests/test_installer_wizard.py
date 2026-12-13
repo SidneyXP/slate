@@ -33,9 +33,46 @@ def test_iss_monitor_payload():
         ".iss: нет Source payload\\monitor -> {tmp}\\llamapayload\\monitor"
     assert 'DestDir: "{app}\\monitor"' not in iss, \
         ".iss: прямая копия monitor в {app} минует install-core (бэкапы/порты)"
-    # monitor теперь кладёт ядро, а не Inno: деинсталлятор должен покрыть каталог
-    assert 'Type: filesandordirs; Name: "{app}\\monitor"' in iss, \
-        ".iss: [UninstallDelete] не покрывает {app}\\monitor"
+    # monitor теперь кладёт ядро, а не Inno: деинсталлятор должен покрыть код
+    # (точечно, без оптового удаления каталога - см. test_uninstall_preserves_runtime_state)
+    assert 'Type: files; Name: "{app}\\monitor\\*.py"' in iss, \
+        ".iss: [UninstallDelete] не покрывает код {app}\\monitor"
+
+
+def test_uninstall_preserves_runtime_state():
+    """Fix round: деинсталляция monitor удаляет поставленный код, но НЕ runtime-state.
+
+    Регрессия: filesandordirs {app}\\monitor стирал пользовательские
+    slate.settings.json/model-settings.json/slate.state.json/provider.json/
+    models-preset.ini/router-engine.bat/api.key и логи. Зеркалим excludeNames/
+    excludeExt install-core: что ядро сохраняет при копировании, то переживает
+    и деинсталляцию.
+    """
+    iss = _text(ISS)
+    assert 'Type: filesandordirs; Name: "{app}\\monitor"' not in iss, \
+        ".iss: оптовое удаление {app}\\monitor стирает пользовательский runtime-state"
+    # поставленный код удаляется точечно, каталог остаётся если в нём есть state
+    for line in ('Type: files; Name: "{app}\\monitor\\*.py"',
+                 'Type: files; Name: "{app}\\monitor\\*.pyw"',
+                 'Type: files; Name: "{app}\\monitor\\*.ps1"',
+                 'Type: files; Name: "{app}\\monitor\\slate-run.bat"',
+                 'Type: filesandordirs; Name: "{app}\\monitor\\web"',
+                 'Type: dirifempty; Name: "{app}\\monitor"'):
+        assert line in iss, f".iss: нет точечного удаления: {line}"
+    # runtime-state из excludeNames install-core не должен попадать под удаление
+    core = _text(CORE)
+    m = re.search(r"\$excludeNames\s*=\s*@\(([^)]*)\)", core)
+    assert m, "install-core: не найден $excludeNames"
+    names = re.findall(r"'([^']+)'", m.group(1))
+    assert names, "install-core: пустой $excludeNames"
+    for name in names:
+        assert f'Name: "{{app}}\\monitor\\{name}"' not in iss, \
+            f".iss: деинсталляция удаляет runtime-state {name}"
+    # никаких оптовых масок под monitor, которые зацепили бы state/логи/бэкапы
+    for mask in ("*", "*.json", "*.ini", "*.bat", "*.log", "*.out", "*.err", "*.pid", "*.jsonl"):
+        assert f'Type: files; Name: "{{app}}\\monitor\\{mask}"' not in iss, \
+            f".iss: маска {mask} под monitor задела бы runtime-state"
+    assert 'Name: "{app}\\monitor\\logs"' not in iss, ".iss: удаляются пользовательские логи monitor"
 
 
 def test_set_fileports_called():
