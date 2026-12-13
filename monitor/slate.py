@@ -176,6 +176,21 @@ def strata_control(action):
     return {"error": "неизвестное действие: %s" % action}
 
 
+def _strata_probe(prov):
+    """(status, cli_running, health, foreign) провайдера Strata.
+
+    foreign: порт отвечает на /health, но CLI говорит «не запущена» — это
+    сторонний сервис на порту Strata, а не наша программа; трогать его нельзя.
+    """
+    try:
+        st = prov.status(timeout=3)
+    except Exception:
+        st = {}
+    healthy = bool(prov.health())
+    cli = bool(st.get("running"))
+    return st, cli, healthy, (healthy and not cli)
+
+
 def provider_state():
     """Статус провайдера для api/state: имя, up, model, port."""
     name = PROVIDER_CFG.get("provider") or "llama.cpp"
@@ -184,13 +199,13 @@ def provider_state():
         ok = bool(fetch(uh, up_port, "/health", 1.5))
         return {"name": name, "up": ok, "model": "", "port": up_port}
     prov = provider.Provider(cfg=PROVIDER_CFG)
-    try:
-        st = prov.status()
-    except Exception:
-        st = {}
-    return {"name": "strata", "up": bool(prov.health()),
-            "model": st.get("model") or "",
-            "port": int(PROVIDER_CFG.get("strata_port") or 8081)}
+    st, _cli, healthy, foreign = _strata_probe(prov)
+    port = int(PROVIDER_CFG.get("strata_port") or 8081)
+    if foreign:
+        return {"name": "strata", "up": False, "model": "", "port": port,
+                "warning": "порт %d занят сторонним процессом - Strata не запущена" % port}
+    return {"name": "strata", "up": healthy,
+            "model": st.get("model") or "", "port": port}
 
 
 # установка Strata (пин-артефакт) и задачи установки.
@@ -219,12 +234,10 @@ def provider_status():
             version = out.strip().splitlines()[0].strip() if out.strip() else ""
         except Exception:
             version = ""
-    try:
-        st = prov.status(timeout=3)
-    except Exception:
-        st = {}
+    st, _cli, healthy, foreign = _strata_probe(prov)
     return {"config": PROVIDER_CFG, "exe": exe or "", "installed": bool(exe),
-            "running": bool(prov.health()), "version": version,
+            "running": healthy and not foreign, "foreign": foreign,
+            "version": version,
             "model": st.get("model") or "", "key_set": bool(api_key())}
 
 
@@ -244,6 +257,18 @@ def provider_apply(obj):
     exe = obj.get("strata_exe", "")
     if exe and not os.path.isfile(exe):
         return 400, {"error": {"message": "exe не найден: " + exe}}
+    # предупреждение о занятом порте Strata (не блок: пользователь может
+    # осознанно переиспользовать порт, например самой Strata)
+    warning = ""
+    if obj["provider"] == "strata":
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            warning = ("порт %d уже занят другим процессом - если это не Strata, "
+                       "запуск может не удаться" % port)
+        finally:
+            probe.close()
     patch = {"provider": obj["provider"], "strata_port": port}
     if "strata_exe" in obj:
         patch["strata_exe"] = exe
@@ -255,7 +280,7 @@ def provider_apply(obj):
     cfg = provider.save(cfg_path, patch)
     PROVIDER_CFG = cfg
     _provider_key_t, _provider_key = 0.0, ""
-    return 200, {"ok": True, "config": cfg}
+    return 200, {"ok": True, "config": cfg, "warning": warning}
 
 
 def api_provider_install():
@@ -2297,14 +2322,14 @@ def _stop_llama_runtime():
 
 
 def _stop_strata_runtime():
-    """Stop Strata runtime if running."""
+    """Stop Strata runtime if running. Сторонний сервис на порту Strata не трогаем."""
     prov = provider.Provider(cfg=PROVIDER_CFG)
-    try:
-        st = prov.status(timeout=3)
-    except Exception:
-        st = {}
-    running = bool(st.get("running")) or bool(prov.health())
-    if not running:
+    st, cli_running, _healthy, foreign = _strata_probe(prov)
+    if foreign:
+        port = int(PROVIDER_CFG.get("strata_port") or 8081)
+        return {"stopped": False, "running": False, "foreign": True,
+                "warning": "порт %d занят сторонним процессом - Strata не запущена, не останавливаю" % port}
+    if not cli_running:
         return {"stopped": False, "running": False}
     try:
         prov.stop()
@@ -2396,16 +2421,25 @@ def load_model(path, confirm=False):
         return result
 
     if eng == "strata":
+        # Проверка владельца порта ДО остановки llama/смены конфига: чужой сервис
+        # на порту Strata (CLI: not running, health: up) - чистая ошибка, не трогаем.
+        try:
+            prov = provider.Provider(cfg=PROVIDER_CFG)
+            st, cli_running, _healthy, foreign = _strata_probe(prov)
+        except Exception as exc:
+            result.update({"ok": False, "status": "failed", "error": str(exc) or exc.__class__.__name__})
+            return result
+        if foreign:
+            result.update({"ok": False, "status": "failed", "foreign": True,
+                           "error": "порт %s занят сторонним процессом - Strata не запущена, запуск не выполняю"
+                                    % plan["port"]})
+            return result
         llama_stop = _stop_llama_runtime()
         result["stopped_llama"] = llama_stop
         try:
             _set_provider_cfg("strata", {"strata_model": target, "strata_args": _strata_args_for_model(target)})
             prov = provider.Provider(cfg=PROVIDER_CFG)
-            try:
-                st = prov.status(timeout=3)
-            except Exception:
-                st = {}
-            running = bool(st.get("running")) or bool(prov.health())
+            running = cli_running
             reported = str(st.get("model") or "").strip()
             # Сверяем полные пути без учёта регистра. Если CLI вернул только имя
             # без разделителей пути, допустимо сравнение по basename.
@@ -4222,6 +4256,18 @@ def server_start_time():
     return time.time()
 
 
+def _make_httpd(args):
+    """HTTP-сервер Slate. Занятый порт - понятная ошибка в stderr (уходит в
+    slate.out через slate-run.bat) и выход с кодом 1, а не тихая смерть."""
+    try:
+        return ThreadingHTTPServer((args["listen_host"], args["listen_port"]), Handler)
+    except OSError as exc:
+        print("Slate: не удалось слушать %s:%s - %s. Порт занят другим процессом: "
+              "освободите его или запустите с другим портом: python slate.py --port <номер>."
+              % (args["listen_host"], args["listen_port"], exc), file=sys.stderr, flush=True)
+        return None
+
+
 def main(argv):
     args = dict(CONF)
     i = 1
@@ -4275,7 +4321,9 @@ def main(argv):
         threading.Thread(target=target, daemon=True).start()
     Publisher(state, bcast).start()
 
-    httpd = ThreadingHTTPServer((args["listen_host"], args["listen_port"]), Handler)
+    httpd = _make_httpd(args)
+    if httpd is None:
+        return 1
     httpd.daemon_threads = True
     print("Slate: http://%s:%d/  ->  llama-server %s:%s   (лог: %s)"
           % (args["listen_host"], args["listen_port"], args["upstream_host"], args["upstream_port"], args["log_file"]),
