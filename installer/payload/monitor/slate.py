@@ -349,6 +349,37 @@ def api_components():
     """GET /api/components: реестр компонентов (latest — из часового кэша)."""
     return components.list_components(home=HOME)
 
+
+def _slate_listen_port():
+    conf = APP.get("conf") or CONF
+    try:
+        return int(conf.get("listen_port") or CONF["listen_port"])
+    except (TypeError, ValueError):
+        return int(CONF["listen_port"])
+
+
+def _slate_update_ctx():
+    """Всё, что нужно апдейтер-у: текущий argv, интерпретатор, pid и порт."""
+    return {"home": HOME, "argv": list(sys.argv[1:]), "python": sys.executable,
+            "port": _slate_listen_port(), "pid": os.getpid()}
+
+
+def _slate_exit_soon(delay=0.6):
+    """Выйти сразу после ответа клиенту: detached-апдейтер ждёт pid и порт."""
+    def _bye():
+        try:
+            save = APP.get("save_state")
+            if save:
+                save()
+        except Exception:
+            pass
+        os._exit(0)
+
+    timer = threading.Timer(delay, _bye)
+    timer.daemon = True
+    timer.start()
+    return timer
+
 HIST = 60                 # окно графиков, секунд (столько же ждёт app.js)
 REQ_KEEP = 200            # сколько запросов хранить в таблице Recent
 LOG_KEEP = 2000           # строк буфера журнала (столько же держит Basalt)
@@ -2376,6 +2407,12 @@ def load_model(path, confirm=False):
         return {"ok": False, "code": 409, "busy": True,
                 "error": "идёт установка компонента: %s" % (busy.get("component") or "?"),
                 "path": target}
+    # Панель перезапускается после самообновления: старт модели raced бы выход
+    # процесса и порт. 409 на уровне API (ruling Task 10).
+    if components.self_update_restarting():
+        return {"ok": False, "code": 409, "restarting": True,
+                "error": "панель перезапускается: подождите несколько секунд",
+                "path": target}
     try:
         plan = plan_model_load(target)
     except ValueError as e:
@@ -3461,6 +3498,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_components_check(body)
         if path == "/api/components/install" and self.command == "POST":
             return self.api_components_install(body)
+        if path == "/api/components/slate/rollback" and self.command == "POST":
+            return self.api_components_slate_rollback(body)
+        if path == "/api/components/slate/restart" and self.command == "POST":
+            return self.api_components_slate_restart(body)
         if path.startswith("/api/components/jobs/") and self.command == "GET":
             rid = path[len("/api/components/jobs/"):].strip("/")
             job = components.get_job(rid)
@@ -3712,6 +3753,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": {"message": "bad json"}}, 400)
         if obj.get("confirm") is not True:
             return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+        if str(obj.get("id") or "").strip() == "slate":
+            return self.api_components_slate_update(obj)
         res = components.start_install(obj.get("id"), obj.get("target") or "pinned", home=HOME)
         if res.get("busy"):
             return self._json({"ok": False, "error": {"message": res.get("error") or "идёт установка компонента",
@@ -3719,6 +3762,81 @@ class Handler(BaseHTTPRequestHandler):
         if res.get("error"):
             return self._json({"ok": False, "error": {"message": res["error"]}}, 400)
         return self._json({"ok": True, "job": res["job"]})
+
+    def api_components_slate_update(self, obj):
+        """Самообновление Slate: merge/stage, detached-апдейтер, выход панели.
+
+        Ответ уходит до выхода: клиент видит {ok, restarting:true}, апдейтер ждёт
+        pid+порт, применяет stage и поднимает slate.py с сохранённым argv. Движок
+        и модель не затрагиваются.
+        """
+        ctx = _slate_update_ctx()
+        res = components.start_self_update(target=obj.get("target") or "latest",
+                                           home=HOME, argv=ctx["argv"],
+                                           python=ctx["python"], port=ctx["port"],
+                                           pid=ctx["pid"])
+        if res.get("busy"):
+            return self._json({"ok": False, "job": res.get("job"),
+                               "error": {"message": res.get("error") or "идёт установка компонента",
+                                         "code": 409}}, 409)
+        if res.get("error"):
+            code = int(res.get("code") or 400)
+            return self._json({"ok": False,
+                               "error": {"message": res["error"], "code": code}}, code)
+        resp = self._json(res)
+        if res.get("restarting"):
+            _slate_exit_soon()
+        return resp
+
+    def api_components_slate_rollback(self, body):
+        """Откат последнего самообновления Slate + перезапуск панели."""
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if obj.get("confirm") is not True:
+            return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+        if components.self_update_restarting():
+            return self._json({"ok": False, "error": {
+                "message": "панель уже перезапускается", "code": 409}}, 409)
+        res = components.rollback_slate(home=HOME)
+        if res.get("error"):
+            return self._json({"ok": False,
+                               "error": {"message": res["error"], "code": 400}}, 400)
+        ctx = _slate_update_ctx()
+        restart = components.start_restart("restart", home=HOME, argv=ctx["argv"],
+                                           python=ctx["python"], port=ctx["port"],
+                                           pid=ctx["pid"])
+        if restart.get("error"):
+            return self._json({"ok": False, "rolled_back": True,
+                               "error": {"message": restart["error"], "code": 500}}, 500)
+        resp = self._json({"ok": True, "restarting": True, "mode": res.get("mode") or "",
+                           "version": res.get("version") or "",
+                           "message": "откат выполнен; панель перезапускается"})
+        _slate_exit_soon()
+        return resp
+
+    def api_components_slate_restart(self, body):
+        """Перезапуск панели через апдейтер (например применить staged Python)."""
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if obj.get("confirm") is not True:
+            return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+        mode = str(obj.get("mode") or "restart").strip()
+        if mode not in ("restart", "python"):
+            return self._json({"ok": False,
+                               "error": {"message": "mode должен быть restart или python"}}, 400)
+        ctx = _slate_update_ctx()
+        res = components.start_restart(mode, home=HOME, argv=ctx["argv"],
+                                       python=ctx["python"], port=ctx["port"],
+                                       pid=ctx["pid"])
+        if res.get("error"):
+            code = int(res.get("code") or 400)
+            return self._json({"ok": False,
+                               "error": {"message": res["error"], "code": code}}, code)
+        resp = self._json(res)
+        _slate_exit_soon()
+        return resp
 
     def api_models_load(self, body):
         obj = self._body_json(body)

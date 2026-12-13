@@ -18,7 +18,7 @@ STAGE = ROOT / "installer" / "stage"
 EXCLUDE_NAMES = {
     "slate.settings.json", "slate.state.json", "model-settings.json",
     "provider.json", "models-preset.ini", "router-engine.bat", "api.key",
-    "components-state.json",
+    "components-state.json", "update-backup.json",
 }
 EXCLUDE_EXT = {".out", ".log", ".err", ".pid", ".jsonl", ".bak"}
 EXCLUDE_DIRS = {"__pycache__", "logs", "shots"}
@@ -27,7 +27,7 @@ EXCLUDE_DIRS = {"__pycache__", "logs", "shots"}
 REQUIRED_MONITOR = [
     "slate.py", "slate_catalog.py", "slate_settings.py",
     "slate_provider.py", "slate_setup.py", "slate_bench.py",
-    "slate_components.py",
+    "slate_components.py", "slate_update.py",
 ]
 
 

@@ -27,6 +27,7 @@ import urllib.request
 import zipfile
 
 import slate_provider as provider
+import slate_update as updater
 
 AGENT = "Slate-Components/1.0"
 CACHE_TTL = 3600.0            # час: реже дёргаем GitHub/PyPI
@@ -107,6 +108,8 @@ _GH_LLAMA = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
 _GH_STRATA = "https://api.github.com/repos/Niko1221/Strata/releases/latest"
 _GH_PYTHON = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
 _GH_SLATE = "https://api.github.com/repos/SidneyXP/slate/releases/latest"
+_GH_SLATE_TAGS = "https://api.github.com/repos/SidneyXP/slate/tags"
+_GH_SLATE_ZIPBALL = "https://api.github.com/repos/SidneyXP/slate/zipball/%s"
 _PYPI = "https://pypi.org/pypi/%s/json"
 
 # ---------------------------------------------------------------- состояние jobs
@@ -117,6 +120,16 @@ _CHECK_LOCK = threading.Lock()
 _ACTIVE = {"install": "", "check": ""}
 _HOOKS = {}
 _LOG_KEEP = 200
+# Самообновление Slate: панель уже перезапускается (см. start_self_update).
+_RESTARTING = {"value": False, "mode": "", "since": 0.0}
+
+
+class SlateUpdateError(RuntimeError):
+    """Понятная ошибка самообновления (код уходит в HTTP-ответ)."""
+
+    def __init__(self, message, code=400):
+        RuntimeError.__init__(self, message)
+        self.code = int(code)
 
 
 def set_home(path):
@@ -340,10 +353,10 @@ def cached_latest(comp, home=None, fresh=True):
 
 # ---------------------------------------------------------------- пробы installed
 
-def _cmd(args, timeout=10):
+def _cmd(args, timeout=10, env=None):
     """(returncode, stdout+stderr) без исключений на таймауте/отсутствии файла."""
     try:
-        cp = subprocess.run(args, capture_output=True, timeout=timeout)
+        cp = subprocess.run(args, capture_output=True, timeout=timeout, env=env)
     except Exception as exc:
         return -1, "%s: %s" % (exc.__class__.__name__, exc)
     out = cp.stdout or b""
@@ -463,6 +476,184 @@ def probe_slate(home=None):
     return {"installed": True, "version": "zip"}
 
 
+# ---------------------------------------------------------------- самообновление Slate
+
+def install_type(home=None):
+    """git-режим при наличии HOME/.git (каталог или файл linked worktree), иначе zip."""
+    home = home or HOME
+    return "git" if os.path.exists(os.path.join(home, ".git")) else "zip"
+
+
+def _git(args, home=None, timeout=30):
+    """git в HOME без интерактивных запросов пароля (detached-панель не должна висеть)."""
+    home = home or HOME
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.pop("GIT_ASKPASS", None)
+    return _cmd(["git", "-C", home] + [str(a) for a in args], timeout, env=env)
+
+
+def _git_tail(text, limit=3):
+    lines = [x.strip() for x in str(text or "").strip().splitlines() if x.strip()]
+    return "\n".join(lines[-limit:]) or "без вывода"
+
+
+def _git_branch(home):
+    rc, text = _git(["rev-parse", "--abbrev-ref", "HEAD"], home)
+    branch = (text or "").strip().splitlines()[0].strip() if rc == 0 and (text or "").strip() else ""
+    return branch
+
+
+def _git_short(sha):
+    return str(sha or "").strip()[:7]
+
+
+def _git_counts(home, branch, local, remote):
+    """(ahead, behind) по rev-list после fetch; None, если git не смог."""
+    rc, text = _git(["rev-list", "--left-right", "--count",
+                     "HEAD...origin/" + branch], home)
+    if rc == 0 and text.strip():
+        parts = text.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            return int(parts[0]), int(parts[1])
+    if local and remote:
+        # fallback без rev-list: знаем только «сдвинулись ли» и в какую сторону
+        return (0, 1) if local != remote else (0, 0)
+    return None
+
+
+def slate_check_git(home=None):
+    """Проверка git-установки: ветка, SHA, dirty, ls-remote, fetch + ahead/behind."""
+    home = home or HOME
+    out = {"mode": "git", "status": "unknown", "error": "", "warning": "",
+           "branch": "", "installed": "", "installed_short": "", "remote": "",
+           "remote_short": "", "ahead": 0, "behind": 0, "dirty": False,
+           "version": "", "upstream": ""}
+    branch = _git_branch(home)
+    if not branch or branch == "HEAD":
+        out["error"] = ("не удалось определить текущую ветку git (detached HEAD?): "
+                        "обновление доступно только из ветки")
+        return out
+    out["branch"] = branch
+    out["upstream"] = "origin/" + branch
+    rc, head = _git(["rev-parse", "HEAD"], home)
+    if rc != 0 or not head.strip():
+        out["error"] = "git rev-parse HEAD: " + _git_tail(head)
+        return out
+    out["installed"] = head.strip().splitlines()[0].strip()
+    out["installed_short"] = _git_short(out["installed"])
+    rc, status = _git(["status", "--porcelain"], home)
+    if rc != 0:
+        out["error"] = "git status: " + _git_tail(status)
+        return out
+    out["dirty"] = bool(status.strip())
+    if out["dirty"]:
+        out["warning"] = ("есть незакоммиченные изменения: обновление запрещено, "
+                          "пока рабочее дерево не станет чистым")
+    rc, remote = _git(["ls-remote", "origin", "refs/heads/" + branch], home, timeout=30)
+    if rc != 0 or not remote.strip():
+        out["error"] = "git ls-remote origin: " + _git_tail(remote)
+        return out
+    out["remote"] = remote.strip().splitlines()[0].split()[0].strip()
+    out["remote_short"] = _git_short(out["remote"])
+    rc, _txt = _git(["fetch", "--quiet", "origin", branch], home, timeout=60)
+    counts = None
+    if rc == 0:
+        counts = _git_counts(home, branch, out["installed"], out["remote"])
+    else:
+        out["warning"] = ("не удалось обновить ссылки (git fetch): ahead/behind "
+                          "по ls-remote")
+        counts = ((0, 1) if out["installed"] != out["remote"] else (0, 0))
+    if counts is None:
+        out["error"] = "git rev-list: не удалось посчитать ahead/behind"
+        return out
+    out["ahead"], out["behind"] = counts
+    if out["ahead"] > 0:
+        out["status"] = "diverged"
+        out["error"] = ("локальная ветка %s разошлась с origin/%s (впереди на %d): "
+                        "автообновление только fast-forward" % (branch, branch, out["ahead"]))
+        return out
+    if out["dirty"]:
+        out["status"] = "dirty"
+        out["version"] = out["remote_short"]
+        return out
+    if out["behind"] > 0:
+        out["status"] = "update-available"
+        out["version"] = out["remote_short"]
+        return out
+    out["status"] = "up-to-date"
+    return out
+
+
+def _get_json_soft(url):
+    """JSON или None на 404 (нет релизов/тегов — это не ошибка сети)."""
+    try:
+        return _get_json(url)
+    except RuntimeError as exc:
+        if "HTTP 404" in str(exc):
+            return None
+        raise
+
+
+def _release_version(rel):
+    return str((rel or {}).get("tag_name") or "").strip().lstrip("vV")
+
+
+def _slate_zip_source():
+    """(version, zipball, digest, error): release/latest -> tags -> «релизов нет»."""
+    rel = _get_json_soft(_GH_SLATE)
+    if isinstance(rel, dict) and rel.get("tag_name"):
+        version = _release_version(rel)
+        zipball = str(rel.get("zipball_url") or "").strip() or (_GH_SLATE_ZIPBALL % version)
+        return version, zipball, "", ""
+    tags = _get_json_soft(_GH_SLATE_TAGS)
+    if isinstance(tags, list):
+        for tag in tags:
+            if isinstance(tag, dict) and tag.get("name"):
+                version = str(tag["name"]).strip().lstrip("vV")
+                zipball = str(tag.get("zipball_url") or "").strip() or (_GH_SLATE_ZIPBALL % tag["name"])
+                return version, zipball, "", ""
+    return "", "", "", "релизов нет: у SidneyXP/slate нет ни релизов, ни тегов"
+
+
+def _installed_zip_tag(home):
+    rec = read_update_backup(home)
+    if rec.get("mode") == "zip":
+        return str(rec.get("tag") or "")
+    return ""
+
+
+def slate_check_zip(home=None):
+    """Проверка zip-установки: releases/latest -> tags -> unknown (мягко)."""
+    home = home or HOME
+    out = {"mode": "zip", "status": "unknown", "error": "", "warning": "",
+           "branch": "", "installed": _installed_zip_tag(home), "installed_short": "",
+           "remote": "", "remote_short": "", "ahead": 0, "behind": 0, "dirty": False,
+           "version": "", "upstream": "", "zipball": "", "sha256": ""}
+    try:
+        version, zipball, digest, error = _slate_zip_source()
+    except Exception as exc:
+        out["error"] = "не удалось проверить релизы Slate: %s" % exc
+        return out
+    if error:
+        out["error"] = error
+        return out
+    out.update({"version": version, "zipball": zipball, "sha256": digest})
+    if out["installed"] and out["installed"] == version:
+        out["status"] = "up-to-date"
+    else:
+        out["status"] = "update-available"
+    return out
+
+
+def slate_check(home=None):
+    """Проверка обновления Slate: git-режим или zip-режим."""
+    home = home or HOME
+    if install_type(home) == "git":
+        return slate_check_git(home)
+    return slate_check_zip(home)
+
+
 # ---------------------------------------------------------------- latest (сеть)
 
 def _get_json(url):
@@ -543,9 +734,9 @@ def check_latest(comp, home=None):
             got = _check_python_asset(rel, home)
             return {"version": got["version"], "assets": got["assets"], "error": ""}
         if comp == "slate":
-            rel = _get_json(_GH_SLATE)
-            return {"version": str(rel.get("tag_name") or "").strip().lstrip("vV"),
-                    "assets": _release_assets(rel), "error": ""}
+            info = slate_check(home)
+            return {"version": str(info.get("version") or ""), "assets": [],
+                    "error": str(info.get("error") or ""), "slate": info}
         if comp == "packages":
             versions, errors = {}, []
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(PACKAGES)) as pool:
@@ -578,6 +769,8 @@ def _check_worker(job, ids, home):
                 entry = {"checked_at": time.time(), "version": result.get("version") or "",
                          "assets": result.get("assets") or [],
                          "error": result.get("error") or ""}
+                if result.get("slate") is not None:
+                    entry["slate"] = result.get("slate") or {}
                 if comp == "packages":
                     entry["packages"] = result.get("packages") or {}
                 latest[comp] = entry
@@ -602,6 +795,8 @@ def _check_worker(job, ids, home):
 def start_check(ids=None, home=None):
     """Проверка latest в фоне. ids=None — все компоненты (пакеты — параллельно внутри)."""
     home = home or HOME
+    if self_update_restarting():
+        return {"error": "панель перезапускается: проверка недоступна"}
     if ids is None:
         ids = [c["id"] for c in COMPONENTS]
     ids = [str(x or "").strip() for x in ids if str(x or "").strip()]
@@ -1063,7 +1258,7 @@ def _install_python(job, target, home):
             if os.path.exists(stage):
                 shutil.rmtree(stage, ignore_errors=True)
             message = ("Python %s подготовлен в runtime/python.new: применится при "
-                       "перезапуске (Task 10)" % (entry.get("version") or target))
+                       "перезапуске панели (самообновление Slate)" % (entry.get("version") or target))
             _set_job(job, progress=95, message=message)
             return {"staged": new_dir, "applied": False}
         backup = _backup_dir(target_dir)
@@ -1129,7 +1324,10 @@ def start_install(comp, target="pinned", home=None):
     if comp not in BY_ID:
         return {"error": "неизвестный компонент: " + (comp or "(пусто)")}
     if comp == "slate":
-        return {"error": "самообновление подключается отдельно (Task 10)"}
+        return {"error": "самообновление Slate перезапускает панель: используется "
+                         "start_self_update (роут /api/components/install)"}
+    if self_update_restarting():
+        return {"busy": True, "error": "панель перезапускается: подождите несколько секунд"}
     if target not in ("pinned", "latest"):
         return {"error": "target должен быть pinned или latest"}
     if target == "latest" and comp not in ("packages",):
@@ -1151,6 +1349,361 @@ def start_install(comp, target="pinned", home=None):
         _ACTIVE["install"] = job["id"]
     threading.Thread(target=_install_worker, args=(job, comp, target, home), daemon=True).start()
     return {"ok": True, "job": job["id"]}
+
+
+# ---------------------------------------------------------------- самообновление Slate
+
+def self_update_restarting():
+    """Панель уже перезапускается: load_model и новые установки отвечают 409."""
+    return bool(_RESTARTING.get("value"))
+
+
+def reset_self_update(home=None):
+    """Сброс флага перезапуска (тесты и ручное восстановление после сбоя spawn)."""
+    _RESTARTING.update({"value": False, "mode": "", "since": 0.0})
+
+
+def update_backup_path(home=None):
+    return os.path.join(home or HOME, "monitor", updater.BACKUP_JSON)
+
+
+def read_update_backup(home=None):
+    """Точка отката из monitor/update-backup.json ({} если нет/битая/устарела)."""
+    home = home or HOME
+    path = update_backup_path(home)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    mode = str(data.get("mode") or "")
+    if mode == "git":
+        return data if data.get("sha") else {}
+    if mode == "zip":
+        rel = str(data.get("dir") or "")
+        if not rel or not os.path.isdir(os.path.join(home, "monitor", rel)):
+            return {}
+        return data
+    return {}
+
+
+def _clear_update_backup(home=None):
+    try:
+        os.remove(update_backup_path(home))
+    except OSError:
+        pass
+
+
+def _backup_label(rec):
+    if not rec:
+        return ""
+    if rec.get("mode") == "git":
+        return "git " + _git_short(rec.get("sha"))
+    if rec.get("mode") == "zip":
+        return ("zip " + str(rec.get("tag") or "")).strip()
+    return str(rec.get("mode") or "")
+
+
+def _finish_install(job):
+    with _INSTALL_LOCK:
+        if _ACTIVE.get("install") == job.get("id"):
+            _ACTIVE["install"] = ""
+
+
+def write_update_argv(home, argv, python="", port=0, pid=0):
+    """Сохранить argv Slate для апдейтера: он поднимет панель с теми же аргументами."""
+    home = home or HOME
+    path = os.path.join(home, "monitor", updater.ARGV_JSON)
+    data = {"argv": [str(a) for a in (argv or [])], "python": str(python or sys.executable),
+            "port": int(port or 0), "pid": int(pid or 0), "saved_at": time.time()}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+    return path
+
+
+def updater_command(python_exe, home, pid=0, port=0, mode="git", stage="", backup="",
+                    argv_json="", timeout=None):
+    """Команда detached-апдейтера; pythonw — если он есть рядом с python.exe."""
+    python_exe = str(python_exe or sys.executable)
+    script = os.path.join(home or HOME, "monitor", "slate_update.py")
+    exe = python_exe
+    if python_exe.lower().endswith("python.exe"):
+        pyw = python_exe[:-len("python.exe")] + "pythonw.exe"
+        if os.path.isfile(pyw):
+            exe = pyw
+    cmd = [exe, script,
+           "--pid", str(int(pid or 0)), "--port", str(int(port or 0)),
+           "--mode", str(mode or "git"), "--home", str(home or HOME),
+           "--python", python_exe,
+           "--timeout", str(int(timeout or updater.WAIT_TIMEOUT))]
+    if stage:
+        cmd += ["--stage", stage]
+    if backup:
+        cmd += ["--backup", backup]
+    if argv_json:
+        cmd += ["--argv-json", argv_json]
+    return cmd
+
+
+def spawn_updater(home=None, python="", pid=0, port=0, mode="git", stage="", backup="",
+                  argv_json="", popen=None, timeout=None):
+    """Запустить апдейтер отдельным процессом без консоли и без ожидания."""
+    home = home or HOME
+    cmd = updater_command(python or sys.executable, home, pid=pid, port=port, mode=mode,
+                          stage=stage, backup=backup, argv_json=argv_json, timeout=timeout)
+    flags = 0
+    if os.name == "nt":
+        flags = (updater.CREATE_NO_WINDOW | updater.DETACHED_PROCESS
+                 | updater.CREATE_NEW_PROCESS_GROUP)
+    proc = (popen or subprocess.Popen)(
+        cmd, cwd=os.path.join(home, "monitor"),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=flags, close_fds=True)
+    return proc
+
+
+def _undo_update(home, mode, info):
+    """Апдейтер не запустился: вернуть прежнее состояние, чтобы панель не осталась «полуобновлённой»."""
+    try:
+        if mode == "git" and info.get("backup"):
+            _git(["reset", "--hard", info["backup"]], home)
+            _clear_update_backup(home)
+        elif info.get("stage"):
+            shutil.rmtree(info["stage"], ignore_errors=True)
+    except Exception:
+        pass
+
+
+def slate_git_update(job, home):
+    """git-обновление: чистый tracked-дерево + fetch + merge --ff-only; движок не трогаем."""
+    home = home or HOME
+    _set_job(job, progress=5, message="проверяю состояние git")
+    rc, out = _git(["status", "--porcelain", "-uno"], home)
+    if rc != 0:
+        raise SlateUpdateError("git недоступен: " + _git_tail(out))
+    if out.strip():
+        raise SlateUpdateError("есть незакоммиченные изменения в файлах под git: "
+                               "обновление отменено (закоммитьте или отмените их)")
+    branch = _git_branch(home)
+    if not branch or branch == "HEAD":
+        raise SlateUpdateError("не удалось определить ветку git (detached HEAD): "
+                               "обновление доступно только из ветки")
+    rc, head = _git(["rev-parse", "HEAD"], home)
+    if rc != 0 or not head.strip():
+        raise SlateUpdateError("git rev-parse HEAD: " + _git_tail(head))
+    head = head.strip().splitlines()[0].strip()
+    _set_job(job, progress=15, message="git fetch origin %s" % branch)
+    rc, out = _git(["fetch", "--quiet", "origin", branch], home, timeout=120)
+    if rc != 0:
+        raise SlateUpdateError("git fetch origin %s не удался: %s" % (branch, _git_tail(out)))
+    counts = _git_counts(home, branch, head, "")
+    if counts is None:
+        raise SlateUpdateError("не удалось посчитать ahead/behind для origin/" + branch)
+    ahead, behind = counts
+    if ahead:
+        raise SlateUpdateError("локальная ветка %s разошлась с origin/%s (впереди на %d): "
+                               "автообновление только fast-forward, обновитесь вручную"
+                               % (branch, branch, ahead))
+    if not behind:
+        _set_job(job, progress=100, message="обновлений нет: ветка %s актуальна" % branch)
+        return {"mode": "git", "up_to_date": True,
+                "message": "обновлений нет: ветка %s актуальна" % branch}
+    _set_job(job, progress=30, message="точка отката: git %s" % _git_short(head))
+    path = update_backup_path(home)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"mode": "git", "sha": head, "branch": branch, "at": time.time()},
+                  fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+    _set_job(job, progress=55, message="merge --ff-only origin/%s (за %d)" % (branch, behind))
+    rc, out = _git(["merge", "--ff-only", "origin/" + branch], home, timeout=120)
+    if rc != 0:
+        _clear_update_backup(home)
+        raise SlateUpdateError("fast-forward не удался: %s" % _git_tail(out))
+    rc, new_head = _git(["rev-parse", "--short", "HEAD"], home)
+    short = new_head.strip().splitlines()[0].strip() if rc == 0 and new_head.strip() else ""
+    return {"mode": "git", "backup": head, "behind": behind, "version": short,
+            "message": "обновлено до %s (git %s)" % (branch, short or "HEAD")}
+
+
+def slate_zip_update(job, home):
+    """zip-обновление: скачать zipball релиза, staged overlay только кода/ассетов."""
+    home = home or HOME
+    entry = cached_latest("slate", home=home, fresh=False)
+    info = (entry or {}).get("slate") or {}
+    version = str(info.get("version") or (entry or {}).get("version") or "")
+    url = str(info.get("zipball") or "")
+    if not url:
+        raise SlateUpdateError("сначала проверьте обновление: нет ссылки на архив релиза")
+    _set_job(job, progress=10, message="скачивание Slate %s" % (version or "latest"))
+    archive = "slate-%s.zip" % re.sub(r"[^\w.\-]+", "_", version or "latest")
+    src = fetch_verified(url, sha256=str(info.get("sha256") or ""),
+                         cache_dir=os.path.join(home, "tools", "slate-src"),
+                         archive=archive, job_cb=_job_cb(job))
+    extract_root = os.path.join(home, "tools", "slate-src",
+                                "extract-%d" % int(time.time() * 1000))
+    stage = os.path.join(home, "monitor", updater.STAGE_DIR)
+    try:
+        _set_job(job, progress=55, message="распаковка %s" % archive)
+        extract_archive(src, extract_root)
+        try:
+            root = updater.find_repo_root(extract_root)
+        except RuntimeError as exc:
+            raise SlateUpdateError(str(exc))
+        _set_job(job, progress=70, message="подготовка обновления (только код и ассеты)")
+        got = updater.stage_overlay(root, stage, home, meta={"tag": version, "url": url})
+    finally:
+        shutil.rmtree(extract_root, ignore_errors=True)
+    if not got["files"]:
+        raise SlateUpdateError("в архиве релиза нет файлов кода Slate "
+                               "(monitor/*.py, monitor/web/**)")
+    backup_dir = os.path.join(home, "monitor",
+                              updater.BACKUP_PREFIX + time.strftime("%Y%m%d-%H%M%S"))
+    _set_job(job, progress=85, message="подготовлено файлов: %d" % len(got["files"]))
+    return {"mode": "zip", "stage": stage, "backup_dir": backup_dir,
+            "files": len(got["files"]), "version": version,
+            "message": "подготовлено файлов: %d" % len(got["files"])}
+
+
+def start_self_update(target="latest", home=None, argv=None, python="", port=0, pid=0,
+                      popen=None):
+    """Обновить Slate и перезапустить панель detached-апдейтером.
+
+    Merge/stage выполняются здесь же (пока Slate работает), затем апдейтер ждёт
+    выхода, применяет файлы и поднимает панель с сохранённым argv. Движок и
+    модель не затрагиваются.
+    """
+    home = home or HOME
+    if self_update_restarting():
+        return {"error": "панель уже перезапускается", "code": 409}
+    with _INSTALL_LOCK:
+        active = _active_install_job()
+        if active:
+            return {"busy": True, "code": 409, "job": _job_summary(active),
+                    "error": "идёт установка компонента: %s" % (active.get("component") or "?")}
+        job = _new_job("install", component="slate", target=target)
+        job["kind"] = "self-update"
+        job["started_at"] = time.time()
+        _ACTIVE["install"] = job["id"]
+    mode = install_type(home)
+    try:
+        info = slate_git_update(job, home) if mode == "git" else slate_zip_update(job, home)
+    except SlateUpdateError as exc:
+        _set_job(job, status="failed", message=str(exc), error=str(exc))
+        _finish_install(job)
+        return {"error": str(exc), "code": exc.code}
+    except Exception as exc:
+        message = "ошибка самообновления: %s" % exc
+        _set_job(job, status="failed", message=message, error=str(exc))
+        _finish_install(job)
+        return {"error": message, "code": 500}
+    if info.get("up_to_date"):
+        _set_job(job, progress=100, status="done", message=info.get("message") or "обновлений нет")
+        _finish_install(job)
+        return {"ok": True, "restarting": False, "up_to_date": True, "job": job["id"],
+                "mode": mode, "message": info.get("message") or "обновлений нет"}
+    # Апдейтер обязан существовать до выхода панели. В zip-режиме первый раз его
+    # может не быть (обновление с версии без Task 10) — берём копию из stage.
+    updater_py = os.path.join(home, "monitor", "slate_update.py")
+    if not os.path.isfile(updater_py):
+        staged = os.path.join(info.get("stage") or "", "monitor", "slate_update.py")
+        if os.path.isfile(staged):
+            shutil.copy2(staged, updater_py)
+        else:
+            message = ("не найден monitor/slate_update.py: обновление невозможно, "
+                       "переустановите Slate")
+            _set_job(job, status="failed", message=message, error=message)
+            _finish_install(job)
+            _undo_update(home, mode, info)
+            return {"error": message, "code": 500}
+    argv_json = write_update_argv(home, argv or [], python=python or sys.executable,
+                                  port=port, pid=pid)
+    _set_job(job, progress=95,
+             message="перезапуск… панель вернётся через несколько секунд")
+    try:
+        proc = spawn_updater(home=home, python=python or sys.executable, pid=pid, port=port,
+                             mode=info.get("mode") or mode, stage=info.get("stage") or "",
+                             backup=info.get("backup_dir") or "",
+                             argv_json=argv_json, popen=popen)
+    except Exception as exc:
+        message = "не удалось запустить апдейтер: %s" % exc
+        _set_job(job, status="failed", message=message, error=str(exc))
+        _finish_install(job)
+        _undo_update(home, mode, info)
+        return {"error": message, "code": 500}
+    job["updater_pid"] = getattr(proc, "pid", 0)
+    job["status"] = "restarting"
+    job["message"] = "перезапуск… панель вернётся через несколько секунд"
+    _ACTIVE["install"] = ""
+    _RESTARTING.update({"value": True, "mode": info.get("mode") or mode, "since": time.time()})
+    return {"ok": True, "restarting": True, "job": job["id"],
+            "mode": info.get("mode") or mode,
+            "backup": info.get("backup") or info.get("backup_dir") or "",
+            "files": info.get("files") or 0, "version": info.get("version") or "",
+            "message": job["message"]}
+
+
+def start_restart(mode="restart", home=None, argv=None, python="", port=0, pid=0, popen=None):
+    """Перезапуск Slate через апдейтер без обновления файлов (python — применить staged)."""
+    home = home or HOME
+    if self_update_restarting():
+        return {"error": "панель уже перезапускается", "code": 409}
+    if mode == "python" and not os.path.isdir(os.path.join(home, "runtime", "python.new")):
+        return {"error": "нет подготовленного Python (runtime/python.new)", "code": 400}
+    argv_json = write_update_argv(home, argv or [], python=python or sys.executable,
+                                  port=port, pid=pid)
+    try:
+        spawn_updater(home=home, python=python or sys.executable, pid=pid, port=port,
+                      mode=mode, argv_json=argv_json, popen=popen)
+    except Exception as exc:
+        return {"error": "не удалось запустить апдейтер: %s" % exc, "code": 500}
+    _RESTARTING.update({"value": True, "mode": mode, "since": time.time()})
+    return {"ok": True, "restarting": True, "mode": mode,
+            "message": "перезапуск… панель вернётся через несколько секунд"}
+
+
+def rollback_slate(home=None):
+    """Откат последнего самообновления: git reset --hard или восстановление zip-бэкапа."""
+    home = home or HOME
+    rec = read_update_backup(home)
+    if not rec:
+        return {"error": "нет точки отката: обновление ещё не выполнялось"}
+    if rec.get("mode") == "git":
+        rc, out = _git(["status", "--porcelain", "-uno"], home)
+        if rc != 0:
+            return {"error": "git недоступен: " + _git_tail(out)}
+        if out.strip():
+            return {"error": "есть незакоммиченные изменения: откат отменит их — "
+                             "закоммитьте или отмените правки"}
+        sha = str(rec.get("sha") or "")
+        if not sha:
+            return {"error": "в точке отката нет SHA"}
+        rc, out = _git(["reset", "--hard", sha], home)
+        if rc != 0:
+            return {"error": "git reset --hard не удался: " + _git_tail(out)}
+        _clear_update_backup(home)
+        return {"ok": True, "mode": "git", "version": _git_short(sha)}
+    if rec.get("mode") == "zip":
+        rel = str(rec.get("dir") or "")
+        base = os.path.normpath(os.path.join(home, "monitor"))
+        path = os.path.normpath(os.path.join(base, rel))
+        if not rel or not os.path.commonpath([path, base]) == base or not os.path.isdir(path):
+            return {"error": "бэкап не найден: %s" % rel}
+        try:
+            count = updater.restore_backup(home, path)
+        except Exception as exc:
+            return {"error": "не удалось восстановить бэкап: %s" % exc}
+        shutil.rmtree(path, ignore_errors=True)
+        _clear_update_backup(home)
+        return {"ok": True, "mode": "zip", "files": count,
+                "version": str(rec.get("tag") or "")}
+    return {"error": "неизвестный тип точки отката: %s" % rec.get("mode")}
 
 
 # ---------------------------------------------------------------- сводка для UI
@@ -1220,10 +1773,20 @@ def list_components(home=None):
                 status = "installed"
         else:                                   # slate
             probe = probe_slate(home)
+            info = dict((entry or {}).get("slate") or {})
+            mode = str(info.get("mode") or install_type(home))
             pinned = ""
-            latest = str(entry.get("version") or "")
+            latest = ""
             installed_version = probe["version"]
-            status = "installed"
+            if mode == "zip":
+                tag = _installed_zip_tag(home)
+                if tag and probe["version"] == "zip":
+                    installed_version = "zip " + tag
+            status = str(info.get("status") or "installed")
+            if self_update_restarting():
+                status = "restarting"
+            if info.get("status") == "update-available" and info.get("version"):
+                latest = str(info["version"])
         if entry and entry.get("error") and not latest and status in ("installed", "up-to-date"):
             status = "unknown"
         item = {
@@ -1239,9 +1802,8 @@ def list_components(home=None):
             "latest_checked": float((entry or {}).get("checked_at") or 0),
             "latest_error": latest_error,
             "status": status,
-            "update_disabled": cid == "slate",
-            "update_note": ("самообновление подключается отдельно (Task 10)"
-                            if cid == "slate" else ""),
+            "update_disabled": False,
+            "update_note": "",
             "notes": [],
         }
         if cid == "llama":
@@ -1251,7 +1813,9 @@ def list_components(home=None):
             item["notes"] = ["обновление останавливает Strata CLI",
                              "tools/strata сохраняется в backup"]
         elif cid == "python":
-            item["notes"] = ["если Python используется Slate, обновление применится при перезапуске (Task 10)"]
+            item["notes"] = ["если Python используется Slate, обновление применится при "
+                             "перезапуске панели (самообновление Slate)"]
+            item["python_staged"] = os.path.isdir(os.path.join(home, "runtime", "python.new"))
         elif cid == "packages":
             item["notes"] = ["трей перезапустится после обновления pystray/Pillow"]
             item["packages"] = probe.get("rows") or []
@@ -1259,7 +1823,24 @@ def list_components(home=None):
             item["packages_total"] = probe.get("total") or 0
             item["packages_updates"] = probe.get("updates") or 0
         elif cid == "slate":
-            item["notes"] = ["самообновление подключается отдельно (Task 10)"]
+            item["notes"] = ["обновление не трогает движок и модель",
+                             "панель перезапустится автоматически"]
+            backup = read_update_backup(home)
+            item["self_update"] = {
+                "mode": mode,
+                "branch": str(info.get("branch") or ""),
+                "upstream": str(info.get("upstream") or ""),
+                "dirty": bool(info.get("dirty")),
+                "behind": int(info.get("behind") or 0),
+                "ahead": int(info.get("ahead") or 0),
+                "zipball": str(info.get("zipball") or ""),
+                "warning": str(info.get("warning") or ""),
+                "error": str(info.get("error") or ""),
+                "restarting": self_update_restarting(),
+            }
+            item["rollback_available"] = bool(backup)
+            item["rollback_label"] = _backup_label(backup)
+            item["latest_error"] = latest_error or str(info.get("error") or "")
         items.append(item)
     checked = [float((cache.get("latest", {}).get(c["id"]) or {}).get("checked_at") or 0)
                for c in COMPONENTS]

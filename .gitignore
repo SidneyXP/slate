@@ -20,6 +20,15 @@
 /monitor/*.log
 /monitor/*.jsonl
 
+# --- самообновление Slate (Task 10): точка отката, stage, argv апдейтера ---
+/monitor/update-backup.json
+/monitor/.update-stage/
+/monitor/.update-backup-*/
+/monitor/.update-argv.json
+/runtime/python.new/
+/runtime/python.backup-*/
+/tools/slate-src/
+
 # --- сборка установщика ---
 /installer/dist/
 /installer/Output/
@@ -45,6 +54,7 @@ __pycache__/
 /installer/payload/monitor/*.settings.json
 /installer/payload/monitor/*.log
 /installer/payload/monitor/components-state.json
+/installer/payload/monitor/update-backup.json
 
 
 # superpowers workspace
