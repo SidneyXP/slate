@@ -8,7 +8,7 @@
 - пробы installed (llama --version, python.path, пакеты, git/zip);
 - latest-чекеры на фейковом JSON GitHub/PyPI и TTL кэша;
 - глобальный лок установки и 409 load_model во время установки движка;
-- сборку pip-команды и отказ самообновления Slate (Task 10);
+- сборку pip-команды и путь самообновления Slate (Task 10: start_self_update);
 - структурные проверки роутов, UI-карточки и i18n-ключей.
 """
 import hashlib
@@ -442,9 +442,9 @@ def test_latest_install_requires_check_and_warns_without_digest():
         assert any("целостность не проверена" in x for x in job["log"]), job
 
 
-def test_slate_install_disabled():
+def test_slate_install_uses_self_update_path():
     got = components.start_install("slate", "latest")
-    assert got.get("error") and "Task 10" in got["error"], got
+    assert got.get("error") and "start_self_update" in got["error"], got
 
 
 def test_pip_command_building():
@@ -502,8 +502,8 @@ def test_api_components_shape():
                     "pinned_version", "latest_version", "status", "notes"):
             assert key in item, (item["id"], key)
     slate_item = [x for x in got["components"] if x["id"] == "slate"][0]
-    assert slate_item["update_disabled"] is True
-    assert "Task 10" in slate_item["update_note"]
+    assert slate_item["update_disabled"] is False
+    assert "self_update" in slate_item and "rollback_available" in slate_item
 
 
 def test_setup_ui_components_card():
@@ -534,11 +534,16 @@ def test_i18n_keys_for_components():
         "не удалось проверить",
         "Установить", "Переустановить", "Обновить компонент", "Обновить пакеты",
         "Обновить до", "Проверить обновление",
-        "самообновление подключается отдельно (Task 10)",
+        "Обновить и перезапустить", "Откатить", "Применить и перезапустить",
+        "Самообновление Slate", "Откат Slate", "Применение Python",
+        "перезапускается", "локальные изменения", "расхождение с origin",
+        "перезапуск… панель вернётся через несколько секунд",
+        "Панель перезапустится; движок и модель не трогаются.",
+        "Предыдущая версия сохранится для отката.",
         "Подтвердите установку", "Установка компонента", "Отмена",
         "Движок будет остановлен, bin/ сохранится в bin.backup-<ts>.",
         "Strata будет остановлена, tools/strata сохранится в backup.",
-        "Python будет заменён; если он используется Slate, обновление применится при перезапуске (Task 10).",
+        "Python будет заменён; если он используется Slate, обновление применится при перезапуске панели.",
         "Пакеты будут установлены через pip. Трей перезапустится.",
         "Официальные релизы: пин-сборки сверяются по SHA256. Движок останавливается только при обновлении llama.cpp; Slate обновляется без остановки движка.",
     ]
