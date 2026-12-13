@@ -193,8 +193,17 @@ def provider_state():
             "port": int(PROVIDER_CFG.get("strata_port") or 8081)}
 
 
-# установка Strata (пин-артефакт из плана 3) и задачи установки
-_STRATA_INSTALL_FILES = ["strata-control-0.1.79-windows-x86_64.zip"]
+# установка Strata (пин-артефакт) и задачи установки.
+# Источник правды пинов — installer/pins.json (его кладёт установщик в
+# {app}\installer); встроенная константа ниже — зеркало strata-пина на случай,
+# если pins.json не доехал до машины (dev-запуск, частичная установка).
+# Обновлять вместе с installer/pins.json (сверяет test_strata_provision.py).
+_STRATA_PIN_FALLBACK = {
+    "file": "strata-control-0.1.79-windows-x86_64.zip",
+    "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-control-0.1.79-windows-x86_64.zip",
+    "sha256": "4030f65db047f78a5eb07c308122b5744243692dd8a9a1df17ef3735d90ea4a5",
+    "extract": "tools/strata/",
+}
 _INSTALL_JOBS = {}
 
 
@@ -257,27 +266,83 @@ def api_provider_install():
     return {"ok": True, "job": rid}
 
 
-def _strata_install(rid):
+def _strata_pins():
+    """Пины Strata: HOME/installer/pins.json (источник правды), иначе встроенная константа."""
     try:
-        app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        dst = os.path.join(app_dir, "tools", "strata")
-        src = None
-        for base in (os.path.join(app_dir, "tools", "strata-src"), app_dir, os.getcwd()):
-            for name in _STRATA_INSTALL_FILES:
-                cand = os.path.join(base, name)
-                if os.path.isfile(cand):
-                    src = cand
+        with open(os.path.join(HOME, "installer", "pins.json"), encoding="utf-8") as fh:
+            arts = (json.load(fh).get("strata") or {}).get("artifacts") or []
+        if arts:
+            return arts
+    except (OSError, ValueError):
+        pass
+    return [dict(_STRATA_PIN_FALLBACK)]
+
+
+def _strata_download(url, dest):
+    """Скачать артефакт по URL (чистый Python, без PowerShell). Атомарно через .part."""
+    import urllib.request
+    tmp = dest + ".part"
+    try:
+        with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as fh:
+            while True:
+                chunk = r.read(262144)
+                if not chunk:
                     break
-            if src:
-                break
-        if not src:
-            raise RuntimeError("артефакт Strata не найден (ожидается %s)" % ", ".join(_STRATA_INSTALL_FILES))
-        os.makedirs(dst, exist_ok=True)
+                fh.write(chunk)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _strata_install(rid):
+    """Установка Strata из пин-артефакта: локальный кэш или скачивание, SHA256, распаковка.
+
+    Артефакт кэшируется в HOME/tools/strata-src (офлайн-повтор без сети),
+    распаковка — в HOME/tools/strata (stock CLI, без патчей бинарников).
+    """
+    try:
+        import hashlib
         import zipfile
-        with zipfile.ZipFile(src) as zf:
-            zf.extractall(dst)
+        cache = os.path.join(HOME, "tools", "strata-src")
+        os.makedirs(cache, exist_ok=True)
+        for art in _strata_pins():
+            name, url = art["file"], art["url"]
+            sha = str(art.get("sha256") or "").lower()
+            if not sha:
+                raise RuntimeError("пин Strata без sha256: %s" % name)
+            dst = os.path.join(HOME, (art.get("extract") or "tools/strata/").strip("/"))
+            os.makedirs(dst, exist_ok=True)
+            src = os.path.join(cache, name)
+            if not os.path.isfile(src):
+                _INSTALL_JOBS[rid] = {"id": rid, "status": "running", "progress": 10,
+                                      "message": "скачивание %s" % name}
+                try:
+                    _strata_download(url, src)
+                except Exception as exc:
+                    raise RuntimeError("не удалось скачать артефакт Strata %s: %s" % (url, exc))
+            _INSTALL_JOBS[rid] = {"id": rid, "status": "running", "progress": 60,
+                                  "message": "проверка sha256: %s" % name}
+            h = hashlib.sha256()
+            with open(src, "rb") as fh:
+                for chunk in iter(lambda: fh.read(262144), b""):
+                    h.update(chunk)
+            if h.hexdigest() != sha:
+                try:
+                    os.remove(src)
+                except OSError:
+                    pass
+                raise RuntimeError("sha256 не совпал: %s (ожидается %s, получен %s)"
+                                   % (name, sha, h.hexdigest()))
+            _INSTALL_JOBS[rid] = {"id": rid, "status": "running", "progress": 80,
+                                  "message": "распаковка %s" % name}
+            with zipfile.ZipFile(src) as zf:
+                zf.extractall(dst)
         exe = ""
-        for root, _dirs, files in os.walk(dst):
+        for root, _dirs, files in os.walk(os.path.join(HOME, "tools", "strata")):
             if "strata.exe" in files:
                 exe = os.path.join(root, "strata.exe")
                 break

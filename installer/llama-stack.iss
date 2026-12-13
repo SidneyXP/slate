@@ -49,6 +49,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "Запускать Llama Stack при входе в Windows"; GroupDescription: "Автозапуск:"; Flags: unchecked
 Name: "launch"; Description: "Запустить Llama Stack после установки"; GroupDescription: "После установки:"; Flags: checkedonce
 Name: "cpu"; Description: "Использовать CPU-сборку llama.cpp (без NVIDIA/CUDA)"; GroupDescription: "Движок:"; Flags: unchecked
+Name: "strata"; Description: "Установить Strata (опциональный провайдер моделей, ~скачивается с GitHub)"; GroupDescription: "Компоненты:"; Flags: unchecked
 
 [Files]
 ; payload уходит во временную папку: ядро копирует его с бэкапами и прописывает порты
@@ -166,6 +167,14 @@ begin
     Result := '';
 end;
 
+{ Strata - опциональный компонент: задача мастера -> -Components для install-core }
+function ComponentsParam(Param: String): String;
+begin
+  Result := 'llama,python';
+  if WizardIsTaskSelected('strata') then
+    Result := Result + ',strata';
+end;
+
 procedure InitializeWizard;
 begin
   PortsPage := CreateInputQueryPage(wpSelectTasks,
@@ -231,7 +240,8 @@ begin
          ' -PayloadDir "' + ExpandConstant('{tmp}\llamapayload') + '"' +
          ' -PinsPath "' + ExpandConstant('{tmp}\llamapayload\pins.json') + '"' +
          ' -SlatePort ' + GetSlatePort('') +
-         ' -EnginePort ' + GetEnginePort('') + ' ' + AutostartFlag('');
+         ' -EnginePort ' + GetEnginePort('') +
+         ' -Components ' + ComponentsParam('') + ' ' + AutostartFlag('');
   if WizardIsTaskSelected('cpu') then Cmd := Cmd + ' -Cpu';
   if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Cmd, '',
                SW_HIDE, ewWaitUntilTerminated, Code)) or (Code <> 0) then

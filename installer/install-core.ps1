@@ -357,6 +357,12 @@ try {
     if (Copy-WithBackup $_.FullName $dst) { $result.copied += "monitor\$rel" }
   }
 
+  # pins.json остаётся в {app}\installer: runtime-установка Strata из Slate UI
+  # читает его как источник правды (без него — встроенная константа в slate.py)
+  $pinsDst = Join-Path $InstallDir 'installer\pins.json'
+  if ($WhatIf) { Write-Host "  будет скопирован: installer\pins.json"; $result.copied += 'installer\pins.json' }
+  elseif (Copy-WithBackup $PinsPath $pinsDst) { $result.copied += 'installer\pins.json'; Write-Host "  скопирован: installer\pins.json" }
+
   # slate-run.bat: генерируем из шаблона с выбранными python/портами (slate.py
   # получает порты через CLI --port/--upstream, CONF не патчим). Портативный
   # fallback из payload (%~dp0 + python.path) работает и без генерации.

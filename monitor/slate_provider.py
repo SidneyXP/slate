@@ -1,10 +1,14 @@
 """Внешний провайдер Strata: установка, запуск, статус. Модели — не наши."""
+import glob
 import json
 import os
 import shutil
 import subprocess
 import time
 import urllib.request
+
+# HOME — как в slate.py: SLATE_HOME или родитель каталога monitor.
+HOME = os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CONFIG_DEFAULT = {
     "provider": "llama.cpp",      # llama.cpp | strata
@@ -40,9 +44,15 @@ def save(path, patch):
 
 
 def find_exe(cfg):
-    for cand in (cfg.get("strata_exe"), shutil.which("strata"),
+    tools = os.path.join(HOME, "tools", "strata")
+    for cand in (cfg.get("strata_exe"), os.path.join(tools, "strata.exe"),
+                 shutil.which("strata"),
                  os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Strata", "strata.exe")):
         if cand and os.path.isfile(cand):
+            return cand
+    # архив мог распаковаться в подпапку (strata-<версия>/strata.exe)
+    for cand in sorted(glob.glob(os.path.join(tools, "**", "strata.exe"), recursive=True)):
+        if os.path.isfile(cand):
             return cand
     return ""
 

@@ -42,18 +42,27 @@ def test_provider_status_shape():
 
 
 def test_provider_install_registers_job():
-    res = slate.api_provider_install()
-    assert res.get("ok") is True and res.get("job"), res
-    rid = res["job"]
-    for _ in range(100):
-        job = slate._INSTALL_JOBS.get(rid)
-        if job and job.get("status") in ("done", "failed"):
-            break
-        time.sleep(0.1)
+    # сеть фейковая: скачивание пин-артефакта подменяется офлайн-ошибкой
+    # (успешный путь с фейковым zip + SHA256 — в test_strata_provision.py)
+    def offline(url, dest):
+        raise OSError("сеть недоступна (тест)")
+
+    orig_dl = slate._strata_download
+    slate._strata_download = offline
+    try:
+        res = slate.api_provider_install()
+        assert res.get("ok") is True and res.get("job"), res
+        rid = res["job"]
+        for _ in range(100):
+            job = slate._INSTALL_JOBS.get(rid)
+            if job and job.get("status") in ("done", "failed"):
+                break
+            time.sleep(0.1)
+    finally:
+        slate._strata_download = orig_dl
     job = slate._INSTALL_JOBS.get(rid)
-    assert job is not None and job.get("status") in ("done", "failed"), job
-    if job.get("status") == "failed":
-        assert "артефакт" in job.get("error", ""), job
+    assert job is not None and job.get("status") == "failed", job
+    assert "артефакт" in job.get("error", ""), job
 
 
 if __name__ == "__main__":

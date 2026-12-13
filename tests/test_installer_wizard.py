@@ -170,6 +170,20 @@ def test_slate_run_portable():
         ".iss: шаблон slate-run.bat не едет в payload мастера"
 
 
+def test_strata_wizard_component():
+    """8a: мастер умеет ставить Strata (опциональная задача) и передаёт -Components."""
+    iss = _text(ISS)
+    assert re.search(r'Name:\s*"strata";', iss), ".iss: нет задачи strata"
+    assert "WizardIsTaskSelected('strata')" in iss, ".iss: задача strata не влияет на установку"
+    assert "-Components" in iss, ".iss: -Components не передаётся в install-core"
+    core = _text(CORE)
+    assert "'-Components',$Components" in core.replace(" ", "") or "-Components" in core, \
+        "install-core: Components не пробрасывается в fetch-runtime"
+    # pins.json доезжает до {app}\installer: runtime-установка Strata читает его
+    assert re.search(r"installer\\pins\.json", core), \
+        "install-core: pins.json не копируется в {app}\\installer (runtime-пин недоступен)"
+
+
 def test_launch_scripts_portable():
     """7f: stack-up/slate-restart работают при любом InstallDir (без C:\\llama)."""
     for rel in ("stack-up.ps1", "slate-restart.ps1", "monitor\\slate-restart.ps1"):
