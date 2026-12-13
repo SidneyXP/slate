@@ -5,7 +5,7 @@
       "file": "cpython-3.13.18+20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
       "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
       "sha256": "b2beeb6595d743546592a04c476f80b0f840073c04f281993b07499f7c80fa9e",
-      "extract": "python/"
+      "extract": "runtime/python/"
     }]
   },
   "llama": {

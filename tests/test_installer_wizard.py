@@ -50,6 +50,21 @@ def test_set_fileports_called():
         assert rel in m.group(1), f"$portFiles: не покрыт {rel}"
 
 
+def test_pins_python_extract():
+    """7c: extract из pins.json совпадает с путём, который ищет Resolve-Python."""
+    core = _text(CORE)
+    m = re.search(r"Join-Path\s+\$InstallDir\s+'([^']*python\.exe)'", core)
+    assert m, "install-core: не найден lookup python.exe в Resolve-Python"
+    expected = str(Path(m.group(1)).parent).replace("\\", "/")  # runtime/python
+    pins = json.loads(_text(INST / "pins.json"))
+    for art in pins["python"]["artifacts"]:
+        assert art["extract"].strip("/") == expected, \
+            f"pins.json: python extract={art['extract']!r}, резолвер ищет {expected}/python.exe"
+    # новый путь должен покрыть деинсталлятор мастера
+    assert 'Type: filesandordirs; Name: "{app}\\runtime"' in _text(ISS), \
+        ".iss: [UninstallDelete] не покрывает {app}\\runtime (embedded python)"
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):
