@@ -49,6 +49,12 @@ def test_downloadable_kind_preserves_positive_signals():
     assert catalog.downloadable_kind({"siblings": [{"rfilename": "mmproj-f16.gguf"}], "tags": ["gguf"]}) == ""
 
 
+def test_downloadable_kind_groups_and_runnable_fallback():
+    assert catalog.downloadable_kind({"groups": [{"series": "m"}], "repo": "org/model"}) == "llama.cpp"
+    assert catalog.downloadable_kind({"gguf_groups": [{"series": "m"}], "repo": "org/model"}) == "llama.cpp"
+    assert catalog.downloadable_kind({"gguf_total": 123, "runnable": False, "repo": "org/model"}) == ""
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

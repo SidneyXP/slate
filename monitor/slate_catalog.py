@@ -230,8 +230,8 @@ def downloadable_kind(meta):
     if "gguf" in tags:
         return "llama.cpp"
 
-    gguf_total = meta.get("gguf_total") or meta.get("total_size")
-    if gguf_total and engine != "strata":
+    # метаданные с GGUF-группами/размером (старый позитивный сигнал)
+    if (meta.get("groups") or meta.get("gguf_groups") or meta.get("gguf_total") or meta.get("total_size")) and engine != "strata" and meta.get("runnable") is not False:
         return "llama.cpp"
     return ""
 
