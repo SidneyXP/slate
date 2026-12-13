@@ -373,6 +373,9 @@ def _llama_version(exe):
     m = re.search(r"\bb(\d{3,})\b", text, re.I)
     if m:
         return "b" + m.group(1)
+    m = re.search(r"\bbuild\s+(\d{3,})\b", text, re.I)
+    if m:
+        return "b" + m.group(1)
     m = re.search(r"version[:\s]+(\d{4,})", text, re.I)
     if m:
         return "b" + m.group(1)

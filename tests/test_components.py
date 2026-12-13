@@ -223,19 +223,26 @@ def test_extract_rejects_path_traversal():
 # ---------------------------------------------------------------- пробы
 
 def test_llama_probe_parses_version():
+    # два реальных формата: старый «... b13146» и stock «(build 13146, ...)»
+    shapes = [
+        ("llama-server version b13146 (abcdef)\n", "b13146"),
+        ("version: 1.1.1-dev (build 13146, commit ade310008)\n"
+         "built with Clang 22.1.8 for Windows x86_64\n", "b13146"),
+    ]
     with tempfile.TemporaryDirectory(prefix="slate-comp-llama-") as tmp:
         exe = Path(tmp) / "bin" / "llama-server.exe"
         exe.parent.mkdir(parents=True)
         exe.write_bytes(b"fake")
         orig = components._cmd
-        components._cmd = lambda args, timeout=10: (0, "llama-server version b13146 (abcdef)\n")
         try:
-            got = components.probe_llama(home=tmp)
+            for text, want in shapes:
+                components._cmd = (lambda out: lambda args, timeout=10: (0, out))(text)
+                got = components.probe_llama(home=tmp)
+                assert got["installed"] is True
+                assert got["version"] == want, (text, got)
+                assert got["exe"] == str(exe)
         finally:
             components._cmd = orig
-        assert got["installed"] is True
-        assert got["version"] == "b13146", got
-        assert got["exe"] == str(exe)
 
 
 def test_python_probe_uses_python_path():
