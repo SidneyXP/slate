@@ -56,6 +56,38 @@ def test_detail_gguf_repo_is_runnable():
     assert [g["series"] for g in d["groups"]] == ["Model-Q4_K_M.gguf"]
 
 
+def test_scan_local_marks_ple():
+    with tempfile.TemporaryDirectory() as tmp:
+        d = os.path.join(tmp, "strata-engine__Repo")
+        os.makedirs(d)
+        with open(os.path.join(d, "Qwen4-35B-A3B-PLE-Q4.gguf"), "wb") as fh:
+            fh.write(b"GGUF")
+        with open(os.path.join(d, "Qwen4-35B-A3B-Compact.strata"), "wb") as fh:
+            fh.write(b"pack")
+        rows = catalog.scan_local(tmp, None, "")
+        row = [r for r in rows if r["series"] == "Qwen4-35B-A3B-Compact"][0]
+        assert row["engine"] == "strata", row
+        assert row["runnable"] is False
+        assert (row.get("header") or {}).get("arch", "") in ("", "strata-ple")
+        assert all("PLE" not in f["name"].upper() for f in row["files"])
+        assert [c["name"] for c in row["companions"]] == ["Qwen4-35B-A3B-PLE-Q4.gguf"]
+
+
+def test_scan_local_gguf_is_runnable():
+    with tempfile.TemporaryDirectory() as tmp:
+        d = os.path.join(tmp, "acme__Model-GGUF")
+        os.makedirs(d)
+        with open(os.path.join(d, "Model-Q4_K_M.gguf"), "wb") as fh:
+            fh.write(b"GGUF")
+        with open(os.path.join(d, "Model-Q4_K_M-PLE.gguf"), "wb") as fh:
+            fh.write(b"GGUF")
+        rows = catalog.scan_local(tmp, None, "")
+        assert len(rows) == 1, rows
+        assert rows[0]["engine"] == "llama.cpp"
+        assert rows[0]["runnable"] is True
+        assert rows[0]["total_size"] == 4
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

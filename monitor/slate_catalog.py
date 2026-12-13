@@ -138,7 +138,7 @@ def is_draft(name):
     return bool(DRAFT_RE.search(low))
 
 
-AUX_RE = re.compile(r"(mmproj|vocab|refusal|tokenizer|projector|-ple-|\.strata$)")
+AUX_RE = re.compile(r"(mmproj|vocab|refusal|tokenizer|projector|[-_.]ple[-_.]|\.strata$)")
 
 
 def is_aux(name):
@@ -245,23 +245,33 @@ def scan_local(models_dir, weights_cls=None, active_path=""):
     """Сканирование models_dir: *.gguf группируются по серии, сплит считается одной моделью.
 
     weights_cls - класс Weights из slate.py (разбор заголовка GGUF), чтобы не дублировать парсер.
+    Компаньоны (mmproj, PLE, токенизатор) не образуют группу, а попадают в companions
+    ближайшей модели; .strata-паки показываются отдельной группой с engine="strata".
     """
     out = {}
+    companions = {}
     active_series = series_of(os.path.basename(active_path)) if active_path else ""
     active_dir = os.path.dirname(active_path) if active_path else ""
     for root, dirs, names in os.walk(models_dir or ""):
         dirs[:] = [d for d in dirs if d != ".cache"]
         for name in names:
-            if not name.lower().endswith(".gguf") or "mmproj" in name.lower():
+            low = name.lower()
+            if not low.endswith((".gguf", ".strata")):
                 continue
             path = os.path.join(root, name)
             try:
                 size = os.path.getsize(path)
             except OSError:
                 continue
-            key = (root.lower(), series_of(name).lower())
             rel = os.path.relpath(path, models_dir) if models_dir else name
-            g = out.setdefault(key, {"series": series_of(name), "dir": root, "files": [],
+            if low.endswith(".gguf") and ("mmproj" in low or is_aux(name)):
+                companions.setdefault(root, []).append({"name": name, "path": path, "size": size})
+                continue
+            series = series_of(name)
+            if low.endswith(".strata") and series.lower().endswith(".strata"):
+                series = series[:-len(".strata")]
+            key = (root.lower(), series.lower(), low.rsplit(".", 1)[-1])
+            g = out.setdefault(key, {"series": series, "dir": root, "files": [],
                                      "total_size": 0, "quant": quant_of(name), "header": None,
                                      "draft": is_draft(rel), "aux": is_aux(rel)})
             g["draft"] = g["draft"] or is_draft(rel)
@@ -277,7 +287,8 @@ def scan_local(models_dir, weights_cls=None, active_path=""):
         g["active"] = bool(active_path) and (g["first_path"].lower() == active_path.lower()
                                              or (root_same(g["dir"], active_dir) and active_series
                                                  and g["series"].lower() == active_series.lower()))
-        if weights_cls is not None:
+        arch = ""
+        if weights_cls is not None and g["first_path"].lower().endswith(".gguf"):
             try:
                 w = weights_cls(g["first_path"])
                 if w.ok:
@@ -288,6 +299,12 @@ def scan_local(models_dir, weights_cls=None, active_path=""):
                                    "reasoning_template": bool(getattr(w, "reasoning_template", False))}
             except Exception:
                 pass
+        g["engine"] = engine_of(g["first_path"], arch)
+        g["runnable"] = g["engine"] == "llama.cpp"
+        g["reason"] = "" if g["runnable"] else (
+            "Модель запускается движком Strata, llama.cpp её не открывает"
+            if g["engine"] == "strata" else "Формат файла не поддерживается llama.cpp")
+        g["companions"] = companions.get(g["dir"], [])
         rows.append(g)
     return sorted(rows, key=lambda r: -r["total_size"])
 
