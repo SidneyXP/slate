@@ -84,9 +84,13 @@ class Provider:
                 "port": int(data.get("port") or self.cfg.get("strata_port") or 8081),
                 "raw": data}
 
-    def start(self):
+    def start(self, model=None):
         args = ["launch", "--no-tui", "--port", str(self.cfg.get("strata_port") or 8081)]
-        args += [str(x) for x in (self.cfg.get("strata_args") or [])]
+        extra = [str(x) for x in (self.cfg.get("strata_args") or [])]
+        model = str(model or self.cfg.get("strata_model") or "").strip()
+        if model and "--model" not in extra:
+            args += ["--model", model]
+        args += extra
         popen_kwargs = {}
         if os.name == "nt":
             popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW

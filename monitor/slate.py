@@ -2124,6 +2124,239 @@ def model_path_problem(path):
     return ""
 
 
+
+def engine_for_model(path="", arch=""):
+    """Engine that can run a model path/artifact: 'llama.cpp', 'strata' or 'unknown'."""
+    return catalog.engine_of(name=os.path.basename(str(path or "")), arch=arch, path=str(path or ""))
+
+
+def _model_load_problem(path, check_exists=False):
+    """Return human-readable reason why path cannot be loaded as a runnable model, else ''."""
+    path = str(path or "").strip()
+    if not path:
+        return "model path is empty"
+    name = os.path.basename(path)
+    eng = engine_for_model(path)
+    if eng == "llama.cpp":
+        if check_exists and not os.path.isfile(path):
+            return "model file not found: %s" % path
+        return ""
+    if eng == "strata":
+        # local .strata artifact must exist; non-path ids are allowed for stock Strata CLI
+        if check_exists and (path.lower().endswith(".strata") or os.path.sep in path or (os.path.altsep and os.path.altsep in path)):
+            if not os.path.exists(path):
+                return "model file not found: %s" % path
+        return ""
+    if catalog.is_aux(name):
+        return "unsupported auxiliary artifact (mmproj/tokenizer/projector/etc): %s" % name
+    return "unsupported model for llama.cpp/Strata: %s" % name
+
+
+def plan_model_load(path, arch=""):
+    """Validate and describe a model-load action (no side effects)."""
+    path = os.path.normpath(str(path or "").strip())
+    problem = _model_load_problem(path, check_exists=False)
+    if problem:
+        raise ValueError(problem)
+    eng = engine_for_model(path, arch=arch)
+    warnings = []
+    if not os.path.exists(path) and (eng == "llama.cpp" or (eng == "strata" and path.lower().endswith(".strata"))):
+        warnings.append("model file not found: %s" % path)
+    conf = APP.get("conf") or {}
+    llama_port = conf.get("upstream_port") or 8091
+    strata_port = int((PROVIDER_CFG or {}).get("strata_port") or 8081)
+    plan = {
+        "ok": True,
+        "engine": eng,
+        "path": path,
+        "model": path,
+        "port": llama_port if eng == "llama.cpp" else strata_port,
+        "warnings": warnings,
+    }
+    if eng == "llama.cpp":
+        vals = {}
+        try:
+            vals = draft_values() or bat_values()
+        except Exception:
+            vals = {}
+        if vals:
+            v = dict(vals)
+            v["model"] = path
+            v.setdefault("alias", os.path.splitext(os.path.basename(path))[0])
+            plan["applied_settings"] = {k: v[k] for k in ("model", "ctx_size", "gpu_layers", "threads", "parallel", "alias") if k in v}
+    elif eng == "strata":
+        plan["applied_settings"] = {"model": path}
+    return plan
+
+
+def _set_provider_cfg(name, patch=None):
+    global PROVIDER_CFG, _provider_key_t, _provider_key
+    patch = dict(patch or {})
+    patch["provider"] = name
+    cfg_path = provider.config_path(os.path.dirname(os.path.abspath(__file__)))
+    cfg = provider.save(cfg_path, patch)
+    PROVIDER_CFG = cfg
+    _provider_key_t, _provider_key = 0.0, ""
+    return cfg
+
+
+def _stop_llama_runtime():
+    """Stop llama.cpp runtime (router or single) if running."""
+    res = {"stopped": False, "mode": None}
+    llama_port = (APP.get("conf") or {}).get("upstream_port") or 8091
+    # Probe llama port directly (provider may currently point to strata).
+    lst = None
+    got = fetch("127.0.0.1", llama_port, "/models", 1.5)
+    if got and got[0] == 200:
+        try:
+            j = json.loads(got[1].decode("utf-8", "replace") or "{}")
+            data = j.get("data") or j.get("models") or []
+            if isinstance(data, list) and any(isinstance(x, dict) and "status" in x for x in data):
+                lst = data
+        except Exception:
+            lst = None
+    if lst is not None:
+        unloaded = []
+        for x in lst:
+            if isinstance(x, dict) and _model_status(x) == "loaded" and x.get("id"):
+                post_json("127.0.0.1", llama_port, "/models/unload", {"model": x["id"]}, timeout=60)
+                unloaded.append(x["id"])
+        s = stop_engine()
+        res.update({"stopped": True, "mode": "router", "unload": {"unloaded": unloaded}, "stop": s})
+        return res
+    running = bool(fetch("127.0.0.1", llama_port, "/health", 1.5)) or bool(engine_pids_on(llama_port))
+    if running:
+        s = stop_engine()
+        res.update({"stopped": True, "mode": "single", "stop": s})
+    return res
+
+
+def _stop_strata_runtime():
+    """Stop Strata runtime if running."""
+    prov = provider.Provider(cfg=PROVIDER_CFG)
+    try:
+        st = prov.status(timeout=3)
+    except Exception:
+        st = {}
+    running = bool(st.get("running")) or bool(prov.health())
+    if not running:
+        return {"stopped": False, "running": False}
+    prov.stop()
+    for _ in range(30):
+        if not prov.health():
+            break
+        time.sleep(0.5)
+    return {"stopped": True, "running": True, "model": st.get("model") or ""}
+
+
+def unload_model(confirm=False):
+    """Stop the active engine/model cleanly."""
+    if not confirm:
+        return {"ok": False, "error": "confirm required"}
+    llama = _stop_llama_runtime()
+    strata = _stop_strata_runtime()
+    stopped = bool(llama.get("stopped") or strata.get("stopped"))
+    return {"ok": True, "stopped": stopped, "llama": llama, "strata": strata, "status": "stopped" if stopped else "already-stopped"}
+
+
+def _strata_args_for_model(model_path):
+    """Build strata CLI args for loading a specific model (stock CLI)."""
+    model_path = str(model_path or "").strip()
+    existing = list(PROVIDER_CFG.get("strata_args") or [])
+    extras = []
+    skip = False
+    for a in existing:
+        if skip:
+            skip = False
+            continue
+        if a == "--model":
+            skip = True
+            continue
+        if str(a).strip():
+            extras.append(str(a))
+    out = []
+    if model_path:
+        out += ["--model", model_path]
+    out += extras
+    return out
+
+
+def load_model(path, confirm=False):
+    """Unified lifecycle: load a model by starting the matching engine.
+
+    Always stops current/previous engine before launching target.
+    """
+    target = os.path.normpath(str(path or "").strip())
+    if not confirm:
+        return {"ok": False, "error": "confirm required", "path": target}
+    try:
+        plan = plan_model_load(target)
+    except ValueError as e:
+        return {"ok": False, "error": str(e), "path": target}
+    problem = _model_load_problem(target, check_exists=True)
+    if problem:
+        return {"ok": False, "error": problem, "path": target, "engine": plan.get("engine")}
+
+    eng = plan["engine"]
+    result = {"ok": False, "engine": eng, "model": target, "path": target,
+              "port": plan["port"], "status": "failed", "applied_settings": plan.get("applied_settings") or {}}
+
+    if eng == "llama.cpp":
+        strata_stop = _stop_strata_runtime()
+        result["stopped_strata"] = strata_stop
+        if PROVIDER_CFG.get("provider") != "llama.cpp":
+            _set_provider_cfg("llama.cpp")
+        if is_router_engine():
+            res = load_router_model(target)
+            result.update({"ok": bool(res.get("ok")), "status": "loaded" if res.get("ok") else "failed",
+                           "mode": res.get("mode") or "router", "id": res.get("id"),
+                           "unloaded": res.get("unloaded") or [], "error": res.get("error") or ""})
+        else:
+            res = switch_model(target)
+            result.update({"ok": bool(res.get("ok")), "status": "loaded" if res.get("ok") else "failed",
+                           "mode": "single", "unloaded": bool(res.get("unloaded")),
+                           "already": bool(res.get("already")),
+                           "warnings": res.get("warnings") or plan.get("warnings") or [],
+                           "error": res.get("error") or ""})
+        if result["ok"]:
+            result["status"] = "loaded"
+        return result
+
+    if eng == "strata":
+        llama_stop = _stop_llama_runtime()
+        result["stopped_llama"] = llama_stop
+        _set_provider_cfg("strata", {"strata_model": target, "strata_args": _strata_args_for_model(target)})
+        prov = provider.Provider(cfg=PROVIDER_CFG)
+        try:
+            st = prov.status(timeout=3)
+        except Exception:
+            st = {}
+        running = bool(st.get("running")) or bool(prov.health())
+        same = str(st.get("model") or "").strip().lower() in (os.path.basename(target).lower(), target.lower())
+        if running and same:
+            result.update({"ok": True, "status": "already-loaded", "already": True, "engine_model": st.get("model") or ""})
+            return result
+        if running:
+            prov.stop()
+            for _ in range(30):
+                if not prov.health():
+                    break
+                time.sleep(0.5)
+        ok = prov.start(model=target)
+        st2 = {}
+        try:
+            st2 = prov.status(timeout=3)
+        except Exception:
+            pass
+        result.update({"ok": bool(ok), "status": "loaded" if ok else "failed",
+                       "engine_model": st2.get("model") or target,
+                       "error": "" if ok else "Strata failed to start for model"})
+        return result
+
+    result["error"] = "unsupported engine: %s" % eng
+    return result
+
+
 def restart_engine(dry_run=False):
     """Запуск/перезапуск llama-server из сохранённых настроек Slate.
 
@@ -3046,6 +3279,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_key_info()
         if path == "/api/settings/api-key/issue" and self.command == "POST":
             return self.api_key_issue(body)
+        if path == "/api/models/load" and self.command == "POST":
+            return self.api_models_load(body)
+        if path == "/api/models/unload" and self.command == "POST":
+            return self.api_models_unload(body)
         if path == "/api/engine/control" and self.command == "POST":
             return self.api_engine_control(body)
         if path == "/api/provider" and self.command in ("GET", "POST"):
@@ -3282,23 +3519,43 @@ class Handler(BaseHTTPRequestHandler):
             st = {}
         return self._json({"ok": True, "health": health, "status": st})
 
-    def api_engine_control(self, body):
-        """Кнопки главной панели: start / stop / restart / warm / unload.
+    def api_models_load(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if not obj.get("confirm"):
+            return self._json({"error": {"message": "confirm required"}}, 400)
+        target = obj.get("path") or obj.get("id") or obj.get("model") or ""
+        res = load_model(target, confirm=True)
+        code = 200 if res.get("ok") else 409
+        err = str(res.get("error") or "")
+        if not res.get("ok") and ("not found" in err.lower() or "unsupported" in err.lower() or "empty" in err.lower() or "auxiliary" in err.lower()):
+            code = 400
+        return self._json(res, code)
 
-        Опасные действия (stop, restart, unload) требуют confirm=true: страница
-        спрашивает пользователя и только потом шлёт запрос. Модель в llama.cpp
-        b13146 нельзя выгрузить отдельно от процесса, поэтому unload = stop с
-        отдельным именем и другим текстом ответа."""
+    def api_models_unload(self, body):
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if not obj.get("confirm"):
+            return self._json({"error": {"message": "confirm required"}}, 400)
+        res = unload_model(confirm=True)
+        return self._json(res, 200 if res.get("ok") else 409)
+
+    def api_engine_control(self, body):
+        """Control engine lifecycle. load/switch use unified model lifecycle."""
         obj = self._body_json(body)
         if obj is None:
             return self._json({"error": {"message": "bad json"}}, 400)
         action = (obj.get("action") or "").strip().lower()
         confirm = bool(obj.get("confirm"))
-        if PROVIDER_CFG.get("provider") == "strata":
+        if PROVIDER_CFG.get("provider") == "strata" and action not in ("switch", "load", "unload", "stop", "restart", "start", "warm", "start-router"):
             return self.strata_control(action, confirm)
         host, port = upstream()[:2]
         up = bool(fetch(host, port, "/health", 2.0))
         if action == "start":
+            if PROVIDER_CFG.get("provider") == "strata":
+                return self.strata_control(action, confirm)
             if up:
                 return self._json({"ok": True, "action": action, "already": True,
                                    "state": "running"})
@@ -3306,50 +3563,53 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": bool(res.get("ok")), "action": action, "state": "started"
                                if res.get("ok") else "failed", "waited_s": res.get("waited_s"),
                                "error": res.get("error") or (None if res.get("ok") else
-                                                             res.get("health") or "движок не ответил")})
-        if action in ("stop", "unload"):
+                                                             res.get("health") or "failed to start")})
+        if action in ("stop", "restart") and PROVIDER_CFG.get("provider") == "strata":
+            return self.strata_control(action, confirm)
+        if action == "stop":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
-            if action == "unload":
-                ures = unload_router_models()
-                if ures is not None:
-                    ures.update({"action": action, "state": "unloaded" if ures.get("ok") else "failed"})
-                    return self._json(ures)
+                return self._json({"error": {"message": "confirm required"}}, 400)
             res = stop_engine(dry_run=bool(obj.get("dry_run")))
             res.update({"ok": True, "action": action,
                         "state": "dry-run" if res.get("dry_run") else
                                  "stopped" if res.get("stopped") else "already-stopped"})
-            if action == "unload":
-                res["note"] = ("llama.cpp не умеет выгружать модель из живого процесса: "
-                               "движок остановлен, VRAM и RAM свободны")
+            return self._json(res)
+        if action == "unload":
+            if not confirm:
+                return self._json({"error": {"message": "confirm required"}}, 400)
+            res = unload_model(confirm=True)
+            res.update({"action": action, "state": "unloaded" if res.get("stopped") else "already-stopped"})
             return self._json(res)
         if action == "restart":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+                return self._json({"error": {"message": "confirm required"}}, 400)
             res = restart_engine(dry_run=False)
             return self._json({"ok": bool(res.get("ok")), "action": action,
                                "state": "restarted" if res.get("ok") else "failed",
                                "old_pid": res.get("old_pid"), "waited_s": res.get("waited_s"),
                                "error": res.get("error") or (None if res.get("ok") else
-                                                             res.get("health") or "движок не ответил")})
+                                                             res.get("health") or "failed to restart")})
         if action == "switch":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
-            res = switch_model(obj.get("path") or "")
+                return self._json({"error": {"message": "confirm required"}}, 400)
+            res = load_model(obj.get("path") or "", confirm=True)
             code = 200 if res.get("ok") else 409
-            err = res.get("error") or ""
-            if not res.get("ok") and ("не найден" in err or "вне папки" in err):
+            err = str(res.get("error") or "")
+            if not res.get("ok") and ("not found" in err.lower() or "unsupported" in err.lower() or "empty" in err.lower() or "auxiliary" in err.lower()):
                 code = 400
             return self._json({"ok": bool(res.get("ok")), "action": action,
                                "state": "switched" if res.get("ok") else "failed",
-                               "path": res.get("path"), "old_path": res.get("old_path"),
-                               "unloaded": bool(res.get("unloaded")),
+                               "path": res.get("path") or res.get("model"), "old_path": res.get("old_path"),
+                               "unloaded": res.get("unloaded"),
                                "already": bool(res.get("already")),
                                "backup": res.get("backup"), "warnings": res.get("warnings"),
+                               "engine": res.get("engine"), "model": res.get("model"),
+                               "port": res.get("port"), "status": res.get("status"),
+                               "applied_settings": res.get("applied_settings"),
                                "error": err}, code)
         if action == "start-router":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+                return self._json({"error": {"message": "confirm required"}}, 400)
             if up:
                 return self._json({"ok": True, "action": action, "already": True,
                                    "state": "running", "router": is_router_engine()})
@@ -3360,22 +3620,31 @@ class Handler(BaseHTTPRequestHandler):
                                "error": res.get("error")}, 200 if res.get("ok") else 409)
         if action == "load":
             if not confirm:
-                return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
-            res = load_router_model(obj.get("path") or "")
+                return self._json({"error": {"message": "confirm required"}}, 400)
+            res = load_model(obj.get("path") or "", confirm=True)
+            code = 200 if res.get("ok") else 409
+            err = str(res.get("error") or "")
+            if not res.get("ok") and ("not found" in err.lower() or "unsupported" in err.lower() or "empty" in err.lower() or "auxiliary" in err.lower()):
+                code = 400
             return self._json({"ok": bool(res.get("ok")), "action": action,
                                "state": "loaded" if res.get("ok") else "failed",
                                "id": res.get("id"), "mode": res.get("mode"),
                                "unloaded": res.get("unloaded") or [],
-                               "error": res.get("error") or ""},
-                              200 if res.get("ok") else 409)
+                               "engine": res.get("engine"), "model": res.get("model"),
+                               "path": res.get("path"), "port": res.get("port"),
+                               "status": res.get("status"),
+                               "applied_settings": res.get("applied_settings"),
+                               "error": err}, code)
         if action == "warm":
+            if PROVIDER_CFG.get("provider") == "strata":
+                return self.strata_control(action, confirm)
             if not up:
                 start = restart_engine(dry_run=False)
                 if not start.get("ok"):
                     return self._json({"ok": False, "action": action, "state": "failed",
-                                       "error": start.get("error") or "движок не поднялся"}, 409)
+                                       "error": start.get("error") or "failed to start"}, 409)
             return self._json({"ok": True, "action": action, "state": "warm", **warm_engine()})
-        return self._json({"error": {"message": "неизвестное действие: " + (action or "(пусто)")}}, 400)
+        return self._json({"error": {"message": "unknown action: " + (action or "(empty)")}}, 400)
 
     # ------------------------------------------------------- setup API
     def api_setup_profile(self):
