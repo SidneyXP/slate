@@ -783,7 +783,7 @@ function drawUnload(models, live) {
 }
 $("#unload").addEventListener("click", e => control("v1/unload", e.currentTarget.dataset.v));
 
-/* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
+/* ---- the no-model screen saver: a field of stone column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
    and now and then one column flares ember and cools back to stone over ~9 s. The mark's seven columns sit at the centre, its
    middle one ember. Canvas at 8 frames a second, skipped while the tab is hidden and stopped when a model loads;
    prefers-reduced-motion draws one still frame. ---- */
@@ -1149,8 +1149,8 @@ function openSupport() {
   if (!d) {
     d = document.createElement("dialog"); d.id = "support-dlg"; d.className = "price";
     d.innerHTML = `<form method="dialog">
-<div class="price-head"><h3>О программе Slate</h3><p>Slate — это панель Basalt для llama.cpp. Интерфейс — форк
-<a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer">jesdga95/basalt</a> (MIT); цифры берутся из
+<div class="price-head"><h3>О программе Slate</h3><p>Slate — панель для llama.cpp. Интерфейс основан на Basalt (MIT) — см. NOTICE:
+<a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer">jesdga95/basalt</a>; цифры берутся из
 <code>--metrics</code>, <code>/slots</code>, <code>/props</code> сервера ЛЛМ, NVML, psutil и собственного журнала запросов прокси.
 llama.cpp не публикует распределение обращений по экспертам, поэтому карта показывает, где на самом деле лежат веса модели (VRAM / RAM).</p></div>
 <div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost">Закрыть</button></div></form>`;

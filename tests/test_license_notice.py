@@ -1,9 +1,9 @@
 # tests/test_license_notice.py
-"""Public licensing guard: project MIT + surviving Basalt MIT attribution.
+"""Public licensing guard: project MIT + surviving upstream MIT attribution.
 
 Legal requirement: MIT requires the upstream copyright + permission text to be
 included in copies and substantial portions. The prose cleanup (Task 11) may
-remove Basalt mentions, but NOTICE and the about dialog must stay.
+remove upstream names, but NOTICE and the about dialog must stay.
 """
 from pathlib import Path
 

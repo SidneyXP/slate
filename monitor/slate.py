@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Slate - панель статистики для llama.cpp на интерфейсе Basalt.
+"""Slate - панель статистики для llama.cpp.
 
-Форк веб-интерфейса jesdga95/basalt (MIT): статика лежит в web/, а вместо движка
-Basalt к ней подключен llama-server.  Slate слушает 127.0.0.1:8090 и работает
-обратным прокси к llama-server на 127.0.0.1:8082, попутно собираяsnapshot для
-/api/state/stream:
+Статика веб-интерфейса лежит в web/, а движок - обычный llama-server.
+Slate слушает 127.0.0.1:8090 и работает обратным прокси к llama-server
+на 127.0.0.1:8082, попутно собираяsnapshot для /api/state/stream:
 
   * /metrics  llama-server  - счётчики токенов и секунд, очередь, MTP-драфт;
   * /slots    llama-server  - состояние слотов, prefix cache;
@@ -382,7 +381,7 @@ def _slate_exit_soon(delay=0.6):
 
 HIST = 60                 # окно графиков, секунд (столько же ждёт app.js)
 REQ_KEEP = 200            # сколько запросов хранить в таблице Recent
-LOG_KEEP = 2000           # строк буфера журнала (столько же держит Basalt)
+LOG_KEEP = 2000           # строк буфера журнала
 METRICS_EVERY = 0.25      # опрос /metrics, c
 SLOTS_EVERY = 0.5         # опрос /slots, c
 HW_EVERY = 1.0            # опрос NVML/psutil, c
@@ -772,7 +771,7 @@ THROTTLE = {1: "простой", 2: "лимит часов приложения"
 
 
 class Hardware:
-    """NVML + psutil: то же, что telemetry.py у Basalt, только без второй видеокарты."""
+    """NVML + psutil: загрузка GPU и системные метрики."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -966,7 +965,7 @@ class Hardware:
 # ----------------------------------------------------------------------- logs
 
 class Logs:
-    """Хвост --log-file от llama-server + SSE-раздача с курсором, как /api/logs у Basalt."""
+    """Хвост --log-file от llama-server + SSE-раздача с курсором."""
 
     def __init__(self, path):
         self.path = path
@@ -1167,7 +1166,7 @@ class Requests:
 class Transcripts:
     """Записи для страницы /api-monitor: что модель получила, что подумала и что ответила.
 
-    Формат совпадает с /api/monitor у Basalt (monitor.js читает те же поля). Тексты
+    Формат /api/monitor (monitor.js читает те же поля). Тексты
     обрезаются на CAP символов на поле, хранится последних KEEP записей.
     """
 
@@ -1615,7 +1614,7 @@ class State:
 
 
 class Broadcaster:
-    """Один снимок в секунду расходуется на всех клиентов SSE (как в Basalt)."""
+    """Один снимок в секунду расходуется на всех клиентов SSE."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -1623,7 +1622,7 @@ class Broadcaster:
 
     def add(self, client):
         with self.lock:
-            if len(self.clients) >= 8:                 # Basalt тоже limited to eight
+            if len(self.clients) >= 8:                 # не больше восьми клиентов
                 return False
             self.clients.append(client)
         return True
@@ -4369,7 +4368,7 @@ class Handler(BaseHTTPRequestHandler):
             client.send(sse_format({"error": "too many clients"}))
             return
         try:
-            client.send(sse_format(APP["state"].build()))    # первый кадр сразу, как в Basalt
+            client.send(sse_format(APP["state"].build()))    # первый кадр сразу
             while not client.dead:
                 time.sleep(0.5)
         except Exception:

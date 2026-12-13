@@ -41,4 +41,5 @@ Get-ChildItem tests\test_*.py | ForEach-Object { python $_.FullName }
 
 ## Лицензия
 
-Приватный проект.
+Проект — MIT, Copyright (c) 2026 SidneyXP (см. `LICENSE`).
+Интерфейс основан на Basalt (MIT) — см. `NOTICE`.

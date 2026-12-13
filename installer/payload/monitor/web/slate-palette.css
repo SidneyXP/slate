@@ -1,11 +1,11 @@
-﻿/* slate-palette.css - три палитры Slate в одном файле.
+/* slate-palette.css - три палитры Slate в одном файле.
 
    Все три живут рядом и выбираются атрибутом data-theme на <html> (aA в шапке
    или клавиша P). Апстримовый app.css не правится вообще: цвета меняются только
    здесь, через те же переменные.
 
    calm    - терракота: спокойная основная палитра (по умолчанию)
-   ember   - яркий оранжевый: классика Basalt, максимальная насыщенность
+   ember   - яркий оранжевый: классика тёмной темы, максимальная насыщенность
    ice     - лёд: холодная, но насыщенная - циан/небо
    lime    - лайм: зелёная, салатовая - четвёртое настроение
 
@@ -47,7 +47,7 @@ html[data-theme="calm"] .price-save:hover { filter: none; background: rgba(201, 
 html[data-theme="calm"] .support-link:hover { border-color: var(--accent-line); background: rgba(201, 124, 78, .06); }
 html[data-theme="calm"] ::selection { background: rgba(201, 124, 78, .26); }
 
-/* ---------- ember: яркий оранжевый (классика Basalt) ---------- */
+/* ---------- ember: яркий оранжевый (классический) ---------- */
 html[data-theme="ember"] {
   --basalt-950: #0E1114; --basalt-900: #151A1F; --basalt-800: #1D242B;
   --basalt-700: #2A333C; --basalt-500: #56616C; --basalt-300: #9AA4AD;

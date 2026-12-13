@@ -1,5 +1,5 @@
 @echo off
-rem Slate - панель статистики llama.cpp (интерфейс-форк Basalt)
+rem Slate - панель статистики llama.cpp
 rem Портативный fallback: каталог - рядом с этим bat (%~dp0), python - из
 rem ..\python.path (его пишет установщик) или из PATH. Мастер обычно
 rem перегенерирует этот bat из slate-run.bat.tpl с явными --port/--upstream.
