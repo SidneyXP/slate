@@ -107,6 +107,45 @@ def new_api_key():
     return os.urandom(32).hex()
 
 
+# ---------------------------------------------------------------- Strata-провайдер
+
+import slate_provider as provider   # noqa: E402
+
+PROVIDER_CFG = provider.load(provider.config_path(os.path.dirname(os.path.abspath(__file__))))
+
+LLAMA_ONLY = ("/props", "/slots", "/load", "/unload", "/tokenize",
+              "/embeddings", "/infill", "/v1/embeddings", "/v1/infill")
+
+
+def upstream():
+    """(host, port, key) активного движка. При strata — порт Strata."""
+    if PROVIDER_CFG.get("provider") == "strata":
+        return "127.0.0.1", int(PROVIDER_CFG.get("strata_port") or 8081), provider_key()
+    return CONF["upstream_host"], CONF["upstream_port"], api_key()
+
+
+_provider_key_t = 0.0
+_provider_key = ""
+
+
+def provider_key():
+    global _provider_key_t, _provider_key
+    now = time.time()
+    if now - _provider_key_t < 60:
+        return _provider_key
+    key = ""
+    try:
+        key = provider.Provider(cfg=PROVIDER_CFG).show_key()
+    except Exception:
+        key = ""
+    _provider_key_t, _provider_key = now, key
+    return key
+
+
+def llama_only_blocked(path):
+    return PROVIDER_CFG.get("provider") == "strata" and str(path or "").split("?")[0] in LLAMA_ONLY
+
+
 HIST = 60                 # окно графиков, секунд (столько же ждёт app.js)
 REQ_KEEP = 200            # сколько запросов хранить в таблице Recent
 LOG_KEEP = 2000           # строк буфера журнала (столько же держит Basalt)
@@ -332,7 +371,7 @@ def fetch(host, port, path, timeout=2.0):
     try:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
         headers = {"Accept": "*/*", "Connection": "close"}
-        key = api_key()
+        key = upstream()[2]
         if key:
             headers["Authorization"] = "Bearer " + key
         conn.request("GET", path, headers=headers)
@@ -415,13 +454,13 @@ class Metrics:
 
     def poll(self):
         got = False
-        m = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/metrics", 1.5)
+        m = fetch(*upstream()[:2], "/metrics", 1.5)
         if m and m[0] == 200:
             s, ser = parse_prom(m[1].decode("utf-8", "replace"))
             with self.lock:
                 self.sums, self.series = s, ser
             got = True
-        sl = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/slots", 1.5)
+        sl = fetch(*upstream()[:2], "/slots", 1.5)
         if sl and sl[0] == 200:
             try:
                 with self.lock:
@@ -436,14 +475,14 @@ class Metrics:
                 self._child_port = router_child_port()
                 self._child_t = now0
             if self._child_port:
-                csl = fetch(self.conf["upstream_host"], str(self._child_port), "/slots", 1.5)
+                csl = fetch(*upstream()[:2], str(self._child_port), "/slots", 1.5)
                 if csl and csl[0] == 200:
                     try:
                         with self.lock:
                             self.slots = json.loads(csl[1].decode("utf-8", "replace"))
                     except Exception:
                         pass
-                cm = fetch(self.conf["upstream_host"], str(self._child_port), "/metrics", 1.5)
+                cm = fetch(*upstream()[:2], str(self._child_port), "/metrics", 1.5)
                 if cm and cm[0] == 200:
                     s, ser = parse_prom(cm[1].decode("utf-8", "replace"))
                     with self.lock:
@@ -1072,7 +1111,7 @@ class State:
         if now - self.props_t < 5:
             return
         self.props_t = now
-        got = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/props", 1.5)
+        got = fetch(*upstream()[:2], "/props", 1.5)
         if got and got[0] == 200:
             try:
                 self.props = json.loads(got[1].decode("utf-8", "replace"))
@@ -1084,7 +1123,7 @@ class State:
                 # router /props не знает модель: спрашиваем child загруженной
                 cp = router_child_port()
                 if cp:
-                    cg = fetch(self.conf["upstream_host"], str(cp), "/props", 1.5)
+                    cg = fetch(*upstream()[:2], str(cp), "/props", 1.5)
                     if cg and cg[0] == 200:
                         try:
                             self.props = json.loads(cg[1].decode("utf-8", "replace"))
@@ -1094,7 +1133,7 @@ class State:
             # прошлые /props остаются в памяти - но выводить их как нынешние нельзя:
             # шапка рисует "Answering" по устаревшим данным, когда движок уже лёг
             self.reachable = False
-        h = fetch(self.conf["upstream_host"], self.conf["upstream_port"], "/health", 1.5)
+        h = fetch(*upstream()[:2], "/health", 1.5)
         txt = ""
         if h:
             try:
@@ -1318,7 +1357,7 @@ class State:
             "hardware_static": self.hw.static,
             "models": models,
             "startup": {"state": "ready", "checked": 1, "total": 1, "failed": []},
-            "server": {"upstream": "%s:%s" % (self.conf["upstream_host"], self.conf["upstream_port"]),
+            "server": {"upstream": "%s:%s" % tuple(upstream()[:2]),
                        "metrics": bool(sums), "note": "Slate / llama.cpp"},
         }
 
@@ -1550,8 +1589,13 @@ class Proxy:
     def __init__(self, conf, reqs, trans=None):
         self.conf, self.r, self.t = conf, reqs, trans or Transcripts()
 
+    def _llama_only_block(self, handler, path):
+        handler._json({"error": {"message": "Провайдер Strata не поддерживает %s: это ручка llama.cpp" % path}}, 501)
+
     def handle(self, handler, path, body):
         up_path = UI_REWRITE.get(path, path)
+        if llama_only_blocked(up_path):
+            return self._llama_only_block(handler, up_path)
         tracked = handler.command in ("POST", "PUT") and (
             up_path.startswith("/v1/") or up_path in ("/completion", "/completions", "/v1/messages"))
         api = "anthropic" if up_path.startswith("/v1/messages") else ("openai" if up_path.startswith("/v1/") else "native")
@@ -1564,7 +1608,7 @@ class Proxy:
             rid = self.r.begin(up_path, api, 0, estimate_prompt(body))
             if self.conf.get("transcripts", True):
                 self.t.begin(rid, up_path, api, body, model, stream, fmt)
-        host, port = self.conf["upstream_host"], self.conf["upstream_port"]
+        host, port = upstream()[:2]
         try:
             sock = socket.create_connection((host, port), timeout=1800)
             sock.sendall(self.build_request(handler, up_path, body))
@@ -1620,7 +1664,7 @@ class Proxy:
     def build_request(self, handler, up_path, body):
         """llama.cpp (cpp-httplib) требует Host: без него отвечает 400 с пустым телом."""
         lines = ["%s %s HTTP/1.1" % (handler.command, up_path)]
-        host = handler.headers.get("Host") or "%s:%s" % (self.conf["upstream_host"], self.conf["upstream_port"])
+        host = handler.headers.get("Host") or "%s:%s" % tuple(upstream()[:2])
         lines.append("Host: " + host)
         sent_auth = False
         for k, v in handler.headers.items():
@@ -1631,7 +1675,7 @@ class Proxy:
             lines.append("%s: %s" % (k, v))
         # клиент может прийти без ключа (старые скрипты, браузер Slate) - тогда
         # подставляем свой из файла; присланный клиентом ключ не перетираем
-        key = api_key()
+        key = upstream()[2]
         if key and not sent_auth:
             lines.append("Authorization: Bearer " + key)
         if body:
@@ -1961,7 +2005,7 @@ def restart_engine(dry_run=False):
     waited = 0.0
     status = ""
     while waited < 90:
-        got = fetch(APP["conf"]["upstream_host"], APP["conf"]["upstream_port"], "/health", 2.0)
+        got = fetch(*upstream()[:2], "/health", 2.0)
         if got and got[0] == 200:
             try:
                 status = json.loads(got[1].decode("utf-8", "replace")).get("status", "ok")
@@ -2110,7 +2154,7 @@ def switch_model(path):
     plan["old_path"] = vals.get("model") or ""
     if engine_settings.profile_key(plan["old_path"]) == engine_settings.profile_key(target):
         plan["already"] = True
-        if bool(fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0)):
+        if bool(fetch(*upstream()[:2], "/health", 2.0)):
             plan["ok"] = True
         else:
             plan["error"] = "эта модель уже прописана, но движок остановлен - нажмите «Запустить»"
@@ -2129,7 +2173,7 @@ def switch_model(path):
         plan["error"] = "; ".join(errors)
         return plan
     # 1) выгрузка текущей модели: остановка движка (llama.cpp не умеет иначе)
-    if bool(fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0)) \
+    if bool(fetch(*upstream()[:2], "/health", 2.0)) \
             or engine_pids_on(conf["upstream_port"]):
         stop_res = stop_engine()
         plan["stop"] = stop_res
@@ -2293,7 +2337,7 @@ def build_router_preset():
 def router_models_list(timeout=3.0):
     """GET /models: список записей либо None. У одиночного сервера записей без status."""
     conf = APP["conf"]
-    got = fetch(conf["upstream_host"], conf["upstream_port"], "/models", timeout)
+    got = fetch(*upstream()[:2], "/models", timeout)
     if not got or got[0] != 200:
         return None
     try:
@@ -2411,7 +2455,7 @@ def start_router_engine(dry_run=False):
     plan["wmi"] = (out.stdout or "").strip()
     waited, status = 0.0, ""
     while waited < 90:
-        got = fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0)
+        got = fetch(*upstream()[:2], "/health", 2.0)
         if got and got[0] == 200:
             try:
                 status = json.loads(got[1].decode("utf-8", "replace")).get("status", "ok")
@@ -2431,7 +2475,7 @@ def load_router_model(path):
     /models/load выбранной. Движок остановлен -> сначала пустой роутер.
     Одиночный режим -> существующий switch_model."""
     conf = APP["conf"]
-    host, port = conf["upstream_host"], conf["upstream_port"]
+    host, port = upstream()[:2]
     target = os.path.normpath(str(path or "").strip())
     plan = {"path": target, "ok": False, "id": "", "unloaded": [], "mode": "router"}
     if not target.lower().endswith(".gguf") or not os.path.isfile(target):
@@ -2528,7 +2572,7 @@ def unload_router_models():
     if not is_router_engine():
         return None
     conf = APP["conf"]
-    host, port = conf["upstream_host"], conf["upstream_port"]
+    host, port = upstream()[:2]
     unloaded = []
     for mid in list(router_loaded_ids()):
         post_json(host, port, "/models/unload", {"model": mid}, timeout=60)
@@ -2545,7 +2589,7 @@ def post_json(host, port, path, obj, timeout=120.0):
     try:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
         headers = {"Content-Type": "application/json", "Accept": "application/json", "Connection": "close"}
-        key = api_key()
+        key = upstream()[2]
         if key:
             headers["Authorization"] = "Bearer " + key
         payload = json.dumps(obj).encode("utf-8")
@@ -2563,7 +2607,7 @@ def post_json(host, port, path, obj, timeout=120.0):
 
 def warm_engine():
     """Короткий запрос, чтобы движок поднял веса в VRAM (после старта или сна)."""
-    host, port = APP["conf"]["upstream_host"], APP["conf"]["upstream_port"]
+    host, port = upstream()[:2]
     status, body = post_json(host, port, "/v1/chat/completions",
                              {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 1},
                              timeout=300.0)
@@ -2796,6 +2840,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/catalog/delete-local" and self.command == "POST":
             return self.api_catalog_delete(body)
         if path.startswith(PROXY_PREFIX):
+            up_path = UI_REWRITE.get(path, path)
+            if llama_only_blocked(up_path):
+                return self._json({"error": {"message": "Провайдер Strata не поддерживает %s: это ручка llama.cpp" % up_path}}, 501)
             return APP["proxy"].handle(self, path, body)
         return self._json({"error": {"message": "not found", "type": "not_found_error", "code": 404}}, 404)
 
@@ -2947,7 +2994,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_router_state(self):
         """Роутер ли движок и какие модели загружены (id пресета -> путь на диске)."""
         conf = APP["conf"]
-        if not fetch(conf["upstream_host"], conf["upstream_port"], "/health", 2.0):
+        if not fetch(*upstream()[:2], "/health", 2.0):
             return self._json({"router": False, "loaded": [], "up": False})
         lst = router_models_list()
         router = bool(lst) and any(isinstance(x, dict) and "status" in x for x in lst)
@@ -2970,7 +3017,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": {"message": "bad json"}}, 400)
         action = (obj.get("action") or "").strip().lower()
         confirm = bool(obj.get("confirm"))
-        host, port = APP["conf"]["upstream_host"], APP["conf"]["upstream_port"]
+        host, port = upstream()[:2]
         up = bool(fetch(host, port, "/health", 2.0))
         if action == "start":
             if up:
