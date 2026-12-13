@@ -35,9 +35,7 @@ Get-ChildItem tests\test_*.py | ForEach-Object { python $_.FullName }
 
 ## Документы
 
-- `docs/superpowers/plans/` — планы работ (жизненный цикл моделей, провайдер
-  Strata, онлайн-установщик).
-- `installer/docs/` — дизайн установщика.
+`NOTICE` — лицензии интерфейса и сторонних компонентов.
 
 ## Лицензия
 

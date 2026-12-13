@@ -50,6 +50,7 @@ Thumbs.db
 # --- сборка установщика ---
 /installer/dist/
 /installer/Output/
+/installer/stage/
 /installer/*.zip
 /installer/build.log
 /installer/build_test.log
@@ -60,6 +61,10 @@ Thumbs.db
 **/*.2026121*
 /monitor/shots/
 /monitor/NEXT-PROMPT.md
+
+# --- внутренние планы и заметки (остаются локально, не в публичной репе) ---
+/docs/superpowers/
+/installer/docs/
 
 # --- Python ---
 __pycache__/

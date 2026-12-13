@@ -64,6 +64,25 @@ def test_runtime_artifacts_untracked():
         assert bad not in tracked, "runtime-артефакт в индексе: " + bad
 
 
+def test_internal_docs_and_stage_untracked():
+    patterns = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    for pat in ("/docs/superpowers/", "/installer/docs/", "/installer/stage/"):
+        assert pat in patterns, pat
+    if not GIT:
+        print("SKIP internal docs: git not found")
+        return
+    tracked = _git("ls-files").stdout.replace("\\", "/").splitlines()
+    for prefix in ("docs/superpowers/", "installer/docs/", "installer/stage/"):
+        left = [p for p in tracked if p.startswith(prefix)]
+        assert not left, "внутренние файлы в индексе: " + ", ".join(left)
+    for rel in ("docs/superpowers/plans/x.md", "installer/docs/x.md",
+                "installer/stage/README.md"):
+        res = _git("check-ignore", "--no-index", "-q", rel)
+        assert res.returncode == 0, "не игнорируется: " + rel
+    # shipped payload stays tracked (drift guard relies on it)
+    assert "installer/payload/monitor/slate.py" in tracked
+
+
 def test_build_installer_excludes_local_state():
     ps = (ROOT / "installer/build-installer.ps1").read_text(encoding="utf-8")
     assert "Test-ExcludedName" in ps
