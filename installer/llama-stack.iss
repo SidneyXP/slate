@@ -1,6 +1,6 @@
-﻿; llama-stack.iss - мастер установки Llama Stack (трей + Slate) для Windows.
+﻿; llama-stack.iss - мастер установки Slate (трей + панель) для Windows.
 ;
-; Собирается ISCC.exe (Inno Setup 6). Результат: dist\LlamaStack-Setup.exe -
+; Собирается ISCC.exe (Inno Setup 6). Результат: dist\Slate-Setup.exe -
 ; обычный установщик с окнами: приветствие, папка, задачи, порты, прогресс,
 ; готово; запись в «Приложения и возможности» и деинсталлятор.
 ;
@@ -8,11 +8,11 @@
 ; порты, api.key, ярлыки, автозапуск). Бинарники llama.cpp и модели не трогает.
 ;
 ; Сборка:  powershell -File installer\build-installer.ps1
-; Тихая установка:  LlamaStack-Setup.exe /VERYSILENT /SLATEPORT=8090 /ENGINEPORT=8082
+; Тихая установка:  Slate-Setup.exe /VERYSILENT /SLATEPORT=8090 /ENGINEPORT=8082
 
-#define AppName "Llama Stack"
+#define AppName "Slate"
 #define AppVersion "1.3.0"
-#define AppPublisher "Slate / llama.cpp"
+#define AppPublisher "SidneyXP"
 
 [Setup]
 AppId={{6A1F4C2E-8D3B-4E77-9A21-5C0B7D9E4F31}
@@ -24,7 +24,7 @@ DefaultDirName=C:\llama
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 OutputDir=dist
-OutputBaseFilename=LlamaStack-Setup
+OutputBaseFilename=Slate-Setup
 LicenseFile=..\LICENSE
 SetupIconFile=payload\llama-tray.ico
 UninstallDisplayIcon={app}\llama-tray.ico
@@ -47,8 +47,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "autostart"; Description: "Запускать Llama Stack при входе в Windows"; GroupDescription: "Автозапуск:"; Flags: unchecked
-Name: "launch"; Description: "Запустить Llama Stack после установки"; GroupDescription: "После установки:"; Flags: checkedonce
+Name: "autostart"; Description: "Запускать Slate при входе в Windows"; GroupDescription: "Автозапуск:"; Flags: unchecked
+Name: "launch"; Description: "Запустить Slate после установки"; GroupDescription: "После установки:"; Flags: checkedonce
 Name: "cpu"; Description: "Использовать CPU-сборку llama.cpp (без NVIDIA/CUDA)"; GroupDescription: "Движок:"; Flags: unchecked
 Name: "strata"; Description: "Установить Strata (опциональный провайдер моделей, ~скачивается с GitHub)"; GroupDescription: "Компоненты:"; Flags: unchecked
 
@@ -77,12 +77,12 @@ Source: "uninstall.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "payload\monitor\*"; DestDir: "{tmp}\llamapayload\monitor"; Flags: deleteafterinstall recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Llama Stack"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\llama-tray.vbs"""; IconFilename: "{app}\llama-tray.ico"; Comment: "Трей: llama-server и Slate"
-Name: "{autodesktop}\Llama Stack"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\llama-tray.vbs"""; IconFilename: "{app}\llama-tray.ico"; Tasks: desktopicon
+Name: "{group}\Slate"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\llama-tray.vbs"""; IconFilename: "{app}\llama-tray.ico"; Comment: "Трей: llama-server и Slate"
+Name: "{autodesktop}\Slate"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\llama-tray.vbs"""; IconFilename: "{app}\llama-tray.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{sys}\wscript.exe"; Parameters: """{app}\llama-tray.vbs"""; \
-  Description: "Запустить Llama Stack (трей, движок и Slate)"; Flags: postinstall nowait runhidden; Tasks: launch
+  Description: "Запустить Slate (трей, движок и панель)"; Flags: postinstall nowait runhidden; Tasks: launch
 
 Filename: "http://127.0.0.1:{code:GetSlatePort}/setup"; \
   Description: "Открыть настройку Slate"; Flags: postinstall shellexec nowait unchecked

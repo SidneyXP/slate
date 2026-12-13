@@ -89,7 +89,7 @@ except Exception as _exc:  # pragma: no cover - зависит от окруже
 
 def show_error(text):
     try:
-        ctypes.windll.user32.MessageBoxW(None, text, "Llama tray", 0x10)
+        ctypes.windll.user32.MessageBoxW(None, text, "Slate", 0x10)
     except Exception:
         logging.error(text)
 
@@ -462,7 +462,7 @@ def refresh_loop(icon):
 def notify(message):
     if _icon is not None:
         try:
-            _icon.notify(message, "Llama tray")
+            _icon.notify(message, "Slate")
         except Exception:
             logging.exception("notify: %s", message)
 
@@ -518,7 +518,7 @@ def acquire_single_instance():
     """Windows-mutex: вторая копия трея не живёт параллельно (см. main)."""
     kernel32 = ctypes.windll.kernel32
     kernel32.CreateMutexW.restype = ctypes.c_void_p
-    handle = kernel32.CreateMutexW(None, False, "Local\\LlamaTraySingleInstance")
+    handle = kernel32.CreateMutexW(None, False, "Local\\SlateSingleInstance")
     if not handle:
         return None
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
@@ -590,8 +590,8 @@ def main(argv):
         return 0
     if "--no-autostart-stack" not in argv:
         start_stack()
-    _icon = pystray.Icon("llama-tray", make_icon_image(state_key()),
-                         "Llama tray", menu=build_menu())
+    _icon = pystray.Icon("Slate", make_icon_image(state_key()),
+                         "Slate", menu=build_menu())
     logging.info("трей запущен")
     try:
         _icon.run(setup=on_setup)

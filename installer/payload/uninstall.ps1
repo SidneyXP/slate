@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-uninstall.ps1 - откат пакета "Llama Tray" (см. install.ps1).
+uninstall.ps1 - откат пакета "Slate" (см. install.ps1).
 
 По умолчанию:
   - удаляет ярлыки (Рабочий стол + меню Пуск) и автозапуск из Startup;
@@ -55,7 +55,7 @@ function Resolve-PythonW {
   throw "pythonw не найден - не могу выполнить --stop-stack. Останови порты $SlatePort/$EnginePort вручную."
 }
 
-Write-Host "== Llama Tray: удаление (InstallDir=$InstallDir) =="
+Write-Host "== Slate: удаление (InstallDir=$InstallDir) =="
 
 $trayScript = Join-Path $InstallDir 'llama-tray.py'
 if ($StopStack) {
@@ -81,9 +81,12 @@ Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
   }
 
-Remove-IfExists (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Llama Stack.lnk') 'ярлык на Рабочем столе'
-$startFile = Join-Path ([Environment]::GetFolderPath('Programs')) 'Llama Stack\Llama Stack.lnk'
+Remove-IfExists (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Slate.lnk') 'ярлык на Рабочем столе'
+Remove-IfExists (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Llama Stack.lnk') 'старый ярлык на Рабочем столе'
+$startFile = Join-Path ([Environment]::GetFolderPath('Programs')) 'Slate\Slate.lnk'
 Remove-IfExists $startFile 'ярлык в меню Пуск'
+$legacyStart = Join-Path ([Environment]::GetFolderPath('Programs')) 'Llama Stack\Llama Stack.lnk'
+Remove-IfExists $legacyStart 'старый ярлык в меню Пуск'
 $startDir = Split-Path $startFile
 if ((Test-Path $startDir) -and -not (Get-ChildItem $startDir -ErrorAction SilentlyContinue)) {
   Remove-Item -LiteralPath $startDir -Force

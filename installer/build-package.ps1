@@ -1,12 +1,12 @@
 ﻿#Requires -Version 5.1
 <#
-build-package.ps1 - пересобрать установочный пакет Llama Tray из живых файлов C:\llama.
+build-package.ps1 - пересобрать установочный пакет Slate из живых файлов C:\llama.
 
 Что делает:
   1) синхронизирует payload\ с каноническими файлами в -InstallDir
      (llama-tray.py/.vbs, stack-up.ps1, monitor\slate-restart.ps1);
   2) перерисовывает llama-tray.ico (make-icon.py, Pillow);
-  3) собирает stage\ (плоская папка пакета) и LlamaTray-Setup.zip;
+  3) собирает stage\ (плоская папка пакета) и Slate-Setup.zip;
   4) печатает размеры и SHA256 готовых артефактов.
 
 SFX-exe (IExpress) по умолчанию НЕ собирается: Касперский завершает такие
@@ -74,15 +74,15 @@ foreach ($f in @('install.ps1', 'uninstall.ps1', 'install.bat', 'uninstall.bat',
 }
 
 # --- zip ---
-$zipPath = Join-Path $root 'LlamaTray-Setup.zip'
+$zipPath = Join-Path $root 'Slate-Setup.zip'
 Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -Force
 Write-Host "zip: $zipPath"
 
 # --- SFX exe через IExpress (.sed генерируется здесь же; только по явному -WithSfx) ---
 if ($WithSfx) {
   Write-Warning 'Собираешь IExpress SFX: Касперский может завершить exe как PDM:Trojan.Win32.Generic (ложный детект на самораспаковку CAB).'
-  $exePath = Join-Path $root 'LlamaTray-Setup.exe'
-  $sedPath = Join-Path $root 'LlamaTray-Setup.sed'
+  $exePath = Join-Path $root 'Slate-Setup.exe'
+  $sedPath = Join-Path $root 'Slate-Setup.sed'
   $stageFiles = @(Get-ChildItem -LiteralPath $stageDir -File | Sort-Object Name)
   $sb = New-Object Text.StringBuilder
   $add = { param([string]$s) [void]$sb.AppendLine($s) }
@@ -113,7 +113,7 @@ if ($WithSfx) {
   & $add 'DisplayLicense='
   & $add 'FinishMessage='
   & $add "TargetName=$exePath"
-  & $add 'FriendlyName=Llama Tray Setup'
+  & $add 'FriendlyName=Slate Setup'
   & $add 'AppLaunched=powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1'
   & $add 'PostInstallCmd=<None>'
   & $add 'AdminQuietInstCmd='
@@ -141,7 +141,7 @@ if ($WithSfx) {
 }
 
 Write-Host '== Артефакты =='
-foreach ($art in @($zipPath, (Join-Path $root 'LlamaTray-Setup.exe'))) {
+foreach ($art in @($zipPath, (Join-Path $root 'Slate-Setup.exe'))) {
   if (Test-Path $art) {
     $h = (Get-FileHash $art -Algorithm SHA256).Hash
     Write-Host ("{0}  {1} bytes  sha256={2}" -f $art, (Get-Item $art).Length, $h)

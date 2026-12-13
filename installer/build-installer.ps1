@@ -5,7 +5,7 @@ build-installer.ps1 - собрать Setup.exe мастера (Inno Setup 6).
 Что делает:
   1) синхронизирует payload\ с живыми файлами C:\llama (те же, что у zip-пакета);
   2) находит ISCC.exe (Inno Setup 6: Program Files или user-install);
-  3) компилирует llama-stack.iss -> dist\LlamaStack-Setup.exe;
+  3) компилирует llama-stack.iss -> dist\Slate-Setup.exe;
   4) печатает размер и SHA256.
 
 Параметры: -InstallDir C:\llama
@@ -107,7 +107,7 @@ $iss = Join-Path $root 'llama-stack.iss'
 & $iscc $iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC завершился с кодом $LASTEXITCODE" }
 
-$exe = Join-Path $root 'dist\LlamaStack-Setup.exe'
+$exe = Join-Path $root 'dist\Slate-Setup.exe'
 if (-not (Test-Path $exe)) { throw "не найден результат: $exe" }
 $h = (Get-FileHash $exe -Algorithm SHA256).Hash
 Write-Host ''

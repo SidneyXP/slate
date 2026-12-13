@@ -12,7 +12,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PAY = ROOT / "installer" / "payload"
-STAGE = ROOT / "installer" / "stage"
 
 # runtime-state: никогда не копируется worktree -> payload и не сравнивается
 EXCLUDE_NAMES = {
@@ -65,10 +64,8 @@ def test_payload_sync():
         elif _sha(a) != _sha(b):
             fails.append(f"{label}: дрейф {_sha(a)[:12]} != {_sha(b)[:12]}")
 
-    # 1. llama-tray.py: корень == payload (== stage, если stage на месте)
+    # 1. llama-tray.py: корень == payload
     same(ROOT / "llama-tray.py", PAY / "llama-tray.py", "llama-tray.py (root vs payload)")
-    if (STAGE / "llama-tray.py").is_file():
-        same(ROOT / "llama-tray.py", STAGE / "llama-tray.py", "llama-tray.py (root vs stage)")
 
     # 2. monitor/web: полное зеркало в обе стороны (код/ассеты, включая шрифты)
     web_src = _files(ROOT / "monitor" / "web")

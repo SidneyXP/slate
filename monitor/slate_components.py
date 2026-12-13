@@ -93,7 +93,7 @@ FALLBACK_PINS = {
     },
     "strata": {
         "version": "0.2.30",
-        "engine": "0.1.74",
+        "engine": "0.1.79",
         "optional": True,
         "artifacts": [{
             "file": "strata-control-0.1.79-windows-x86_64.zip",

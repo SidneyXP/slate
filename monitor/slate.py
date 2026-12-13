@@ -4,7 +4,7 @@
 
 Статика веб-интерфейса лежит в web/, а движок - обычный llama-server.
 Slate слушает 127.0.0.1:8090 и работает обратным прокси к llama-server
-на 127.0.0.1:8082, попутно собираяsnapshot для /api/state/stream:
+на 127.0.0.1:8082, попутно собирая snapshot для /api/state/stream:
 
   * /metrics  llama-server  - счётчики токенов и секунд, очередь, MTP-драфт;
   * /slots    llama-server  - состояние слотов, prefix cache;

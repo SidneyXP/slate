@@ -1,4 +1,4 @@
-# Llama Tray — установочный пакет
+# Slate — установочный пакет
 
 Скрытый запуск стека локального инференса (llama-server + Slate) с иконкой
 в трее вместо окон cmd/Windows Terminal.
@@ -18,7 +18,7 @@
 
 | Файл | Что |
 |---|---|
-| `LlamaTray-Setup.zip` | установочный пакет (распаковать и запустить `install.bat`) |
+| `Slate-Setup.zip` | установочный пакет (распаковать и запустить `install.bat`) |
 | `install.bat` / `install.ps1` | установщик (двойной клик по .bat) |
 | `uninstall.bat` / `uninstall.ps1` | удаление пакета |
 | `payload\` | то, что ставится в `C:\llama`: `llama-tray.py/.vbs/.ico`, `stack-up.ps1`, `slate-restart.ps1` |
@@ -38,7 +38,7 @@ user-installs Python312/313, затем `python.exe` из PATH; заглушка
 
 SFX-`.exe` намеренно не поставляется: IExpress-самораспаковщик Касперский
 завершает как `PDM:Trojan.Win32.Generic` (ложное срабатывание на извлечение
-CAB, событие «Процесс завершен» по `LlamaTray-Setup.exe`). Прозрачный путь —
+CAB, событие «Процесс завершен» по `Slate-Setup.exe`). Прозрачный путь —
 zip + `install.bat`, все скрипты открыты для проверки.
 
 Запусти `install.bat`. Установщик:
@@ -57,7 +57,7 @@ zip + `install.bat`, все скрипты открыты для проверк�
    суффиксом `.<дата-время>`) и прописывает в скопированные файлы выбранные
    порты: `llama-tray.py`, `monitor\slate.py`, `monitor\slate-restart.ps1`,
    `stack-up.ps1`, `monitor\slate-run.bat`, `monitor\smoke_pages.py`;
-5. создаёт ярлык **«Llama Stack»** на Рабочем столе и в меню Пуск
+5. создаёт ярлык **«Slate»** на Рабочем столе и в меню Пуск
    (иконка — `llama-tray.ico`, та же буква L, что и в трее);
 6. запускает трей скрыто (WMI → pythonw): стек поднимается без окон,
    у часов появится иконка. Первый раз Windows может спрятать её под `^` —
@@ -97,7 +97,7 @@ zip + `install.bat`, все скрипты открыты для проверк�
 
 ## После установки
 
-- Ярлык «Llama Stack» / меню трея — запуск стека. Уже поднятый стек
+- Ярлык «Slate» / меню трея — запуск стека. Уже поднятый стек
   подхватывается без перезапуска; перезапуск целиком — пункт меню
   «Перезапустить стек (скрыто)».
 - Прямой двойной клик по `C:\llama\start-engine.bat` по-прежнему открывает
@@ -117,12 +117,12 @@ zip + `install.bat`, все скрипты открыты для проверк�
 ## Пересборка пакета
 
 `build-package.ps1` синхронизирует `payload\` с живыми файлами в `C:\llama`,
-перерисовывает `.ico` и собирает `LlamaTray-Setup.zip`. Опциональный legacy
-`LlamaTray-Setup.exe` (IExpress) — только с явным флагом `-WithSfx`;
+перерисовывает `.ico` и собирает `Slate-Setup.zip`. Опциональный legacy
+`Slate-Setup.exe` (IExpress) — только с явным флагом `-WithSfx`;
 учитывай ложные детекты антивирусов на самораспаковку.
 ## Мастер установки (Setup.exe)
 
-`dist\LlamaStack-Setup.exe` — обычный установщик Windows на Inno Setup 6:
+`dist\Slate-Setup.exe` — обычный установщик Windows на Inno Setup 6:
 приветствие → папка → задачи (значок на Рабочем столе, автозапуск, запуск после
 установки) → порты Slate и движка с проверкой занятости (мастер предлагает
 свободный, чужой процесс не трогает; свои процессы установки конфликтом не
@@ -139,7 +139,7 @@ Python в них не зашит.
 `logs\install-result.json` (мастер показывает ошибку, если что-то не так).
 
 Сборка: `build-installer.ps1` (нужен Inno Setup 6:
-`winget install JRSoftware.InnoSetup`) → `dist\LlamaStack-Setup.exe`.
-Тихая установка: `LlamaStack-Setup.exe /VERYSILENT /SLATEPORT=8090 /ENGINEPORT=8082 /TASKS="desktopicon,autostart"`.
+`winget install JRSoftware.InnoSetup`) → `dist\Slate-Setup.exe`.
+Тихая установка: `Slate-Setup.exe /VERYSILENT /SLATEPORT=8090 /ENGINEPORT=8082 /TASKS="desktopicon,autostart"`.
 
 CLI-путь (`install.bat` + zip) остаётся для тех, кому нужен скрипт без окна.

@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-install.ps1 - установщик пакета "Llama Tray" (скрытый запуск llama-server + Slate).
+install.ps1 - установщик пакета "Slate" (скрытый запуск llama-server + панель).
 
 Что делает:
   1) находит Python: -PythonExe -> py -3 -> python.exe из PATH (заглушка
@@ -340,7 +340,7 @@ function New-LaunchShortcut([string]$Path, [string]$PythonW, [string]$Script, [s
   $sc.Arguments = '"{0}"' -f $Script
   $sc.WorkingDirectory = $WorkingDir
   $sc.IconLocation = "{0},0" -f $Icon
-  $sc.Description = 'Llama Stack - запустить llama-server и Slate скрыто (иконка в трее)'
+  $sc.Description = 'Slate - запустить llama-server и панель скрыто (иконка в трее)'
   $sc.Save()
   Write-Host "ярлык: $Path"
 }
@@ -351,7 +351,7 @@ function Write-AutostartVbs([string]$PythonPathFile, [string]$Script, [string]$P
   function Quote-Vbs([string]$s) { return '"' + $s.Trim().Replace('"', '""') + '"' }
   $run = 'sh.Run {0} & pyw & {1} {1} & {2} & {0}, 0, False' -f ('"' * 4), ('"' * 3), (Quote-Vbs $Script)
   $lines = New-Object 'System.Collections.Generic.List[string]'
-  $lines.Add("' llama-tray.vbs - автозапуск Llama Stack (создан install.ps1)")
+  $lines.Add("' llama-tray.vbs - автозапуск Slate (создан install.ps1)")
   $lines.Add("Option Explicit")
   $lines.Add("Dim sh, pyw, fso")
   $lines.Add("Set sh = CreateObject(""WScript.Shell"")")
@@ -412,7 +412,7 @@ function Invoke-ModelSetup([string]$PythonExe, [string]$Dir, [string]$Mode, [boo
 }
 
 # ================================================================ план и проверки
-Write-Host "== Llama Tray: установка в $InstallDir =="
+Write-Host "== Slate: установка в $InstallDir =="
 
 $payloadDir = Join-Path $PSScriptRoot 'payload'
 if (Test-Path (Join-Path $payloadDir 'llama-tray.py')) { $srcDir = $payloadDir } else { $srcDir = $PSScriptRoot }
@@ -501,11 +501,11 @@ if ($FixBat) {
 Write-Step '7. Ярлыки и автозапуск'
 $trayIcon = Join-Path $InstallDir 'llama-tray.ico'
 if (-not $NoShortcuts) {
-  $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Llama Stack.lnk'
+  $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Slate.lnk'
   New-LaunchShortcut $desktopLnk $pythonW $trayScript $trayIcon $InstallDir
-  $startDir = Join-Path ([Environment]::GetFolderPath('Programs')) 'Llama Stack'
+  $startDir = Join-Path ([Environment]::GetFolderPath('Programs')) 'Slate'
   New-Item -ItemType Directory -Force -Path $startDir | Out-Null
-  New-LaunchShortcut (Join-Path $startDir 'Llama Stack.lnk') $pythonW $trayScript $trayIcon $InstallDir
+  New-LaunchShortcut (Join-Path $startDir 'Slate.lnk') $pythonW $trayScript $trayIcon $InstallDir
 } else { Write-Host '  ярлыки: пропущены (-NoShortcuts)' }
 if ($WithAutostart) {
   Write-AutostartVbs $PythonPathFile $trayScript (Join-Path ([Environment]::GetFolderPath('Startup')) 'llama-tray.vbs')
