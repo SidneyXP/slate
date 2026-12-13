@@ -180,57 +180,59 @@ def is_runnable_local(path="", arch=""):
 
 
 def downloadable_kind(meta):
-    """Классифицирует удалённый/каталожный артефакт: 'llama.cpp', 'strata' или ''.
-
-    Пустая строка означает "не цель загрузки/запуска Slate" (AUX, неизвестное, и т.п.).
-    Никаких эвристик по размеру. AUX-имена отклоняются даже при наличии GGUF siblings.
-    """
+    """Классифицирует метаданные каталога: llama.cpp, strata или '' (не цель скачивания/запуска)."""
     meta = meta or {}
-    arch = str(meta.get("arch") or meta.get("architecture") or meta.get("general.architecture") or "")
-    engine = str(meta.get("engine") or "")
-    name = str(meta.get("name") or meta.get("filename") or meta.get("file") or meta.get("repo") or "")
-    low = name.lower().replace("\\", "/").rsplit("/", 1)[-1]
+    arch = str(meta.get("arch") or meta.get("architecture") or "").lower()
+    engine = str(meta.get("engine") or "").lower()
+    kind = str(meta.get("kind") or "").lower()
+    tags = [str(t).lower() for t in (meta.get("tags") or [])]
 
-    # Явный AUX/companion filename (mmproj/vocab/tokenizer/projector/PLE/...) — никогда не downloadable.
-    if low and is_aux(low):
-        # .strata и PLE уже относятся к strata по правилам ниже/выше по смыслу, но is_aux их тоже ловит.
-        # Strata-pack (.strata) — это downloadable strata-артефакт; PLE — нет.
-        if not low.endswith(".strata"):
-            return ""
+    # Явные имена файлов (не repo id): для AUX-отсечения.
+    file_name = str(meta.get("name") or meta.get("filename") or meta.get("file") or meta.get("rfilename") or meta.get("path") or "")
+    file_low = file_name.lower()
+    file_base = os.path.basename(file_low)
 
-    if engine == "strata" or arch.lower() in FOREIGN_ARCH or "-ple-" in low or low.endswith(".strata"):
-        # PLE/прочие AUX strata-артефакты не downloadable (не цель llama.cpp и не самостоятельный .strata pack).
-        if low and is_aux(low) and not low.endswith(".strata"):
-            return ""
+    def _looks_like_filename(v):
+        v = str(v or "")
+        b = os.path.basename(v.lower())
+        return b.endswith(".gguf") or b.endswith(".strata") or ("/" not in v and "\\" not in v and "." in b)
+
+    # AUX-имя файла никогда не является целью скачивания/запуска.
+    if file_base and _looks_like_filename(file_name) and is_aux(file_base) and not file_base.endswith(".strata"):
+        return ""
+
+    siblings = meta.get("siblings") or []
+    has_strata_pack = bool(meta.get("strata_packs")) or any(str((s or {}).get("rfilename") or "").lower().endswith(".strata") for s in siblings)
+    ident = str(meta.get("name") or meta.get("id") or meta.get("repo") or "")
+    ident_low = ident.lower()
+    ident_base = os.path.basename(ident_low)
+
+    if file_low.endswith(".strata") or ident_low.endswith(".strata") or arch in FOREIGN_ARCH or engine == "strata" or kind == "strata" or has_strata_pack or ("-ple-" in ident_low):
         return "strata"
 
-    # Признаки нормального GGUF.
-    if str(meta.get("kind") or "").lower() == "gguf":
+    # Явный положительный сигнал движка.
+    if engine == "llama.cpp":
         return "llama.cpp"
-    if low.endswith(".gguf") and not is_aux(low):
+
+    if file_low.endswith(".gguf") or ident_low.endswith(".gguf") or kind == "gguf":
         return "llama.cpp"
-    siblings = meta.get("siblings") or meta.get("files") or []
-    has_gguf = False
-    for s in siblings:
-        if isinstance(s, dict):
-            n = str(s.get("rfilename") or s.get("name") or s.get("path") or "")
-        else:
-            n = str(s)
-        nlow = n.lower()
-        if nlow.endswith(".gguf") and not is_aux(n):
-            has_gguf = True
-            break
-    if has_gguf:
+
+    if siblings:
+        sib_names = [str((s or {}).get("rfilename") or (s or {}).get("name") or "") for s in siblings]
+        non_aux_gguf = [n for n in sib_names if n.lower().endswith(".gguf") and not is_aux(n)]
+        aux_gguf = [n for n in sib_names if n.lower().endswith(".gguf") and is_aux(n)]
+        if non_aux_gguf:
+            return "llama.cpp"
+        if aux_gguf and not non_aux_gguf:
+            return ""
+
+    # Тег gguf — положительный сигнал (как раньше), если нет AUX-файлового доказательства.
+    if "gguf" in tags:
         return "llama.cpp"
-    # repo-level metadata: gguf groups/total может означать llama.cpp репо
-    groups = meta.get("groups") or meta.get("gguf_groups") or []
-    if groups:
+
+    gguf_total = meta.get("gguf_total") or meta.get("total_size")
+    if gguf_total and engine != "strata":
         return "llama.cpp"
-    if meta.get("gguf_total") and not meta.get("runnable") is False and engine != "strata":
-        # осторожно: gguf_total без явного runnable=false/strata — считаем llama.cpp
-        return "llama.cpp"
-    if meta.get("gguf_total") and meta.get("runnable") is False and engine == "":
-        return ""
     return ""
 
 

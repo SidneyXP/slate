@@ -38,6 +38,17 @@ def test_downloadable_kind_rejects_aux():
     assert catalog.downloadable_kind({"arch": "strata-ple"}) == "strata"
 
 
+def test_downloadable_kind_preserves_positive_signals():
+    assert catalog.downloadable_kind({"engine": "llama.cpp", "repo": "org/model"}) == "llama.cpp"
+    assert catalog.downloadable_kind({"tags": ["gguf"], "repo": "org/model"}) == "llama.cpp"
+    assert catalog.downloadable_kind({"tags": ["GGUF", "text-generation"], "id": "org/model"}) == "llama.cpp"
+    # id fallback
+    assert catalog.downloadable_kind({"id": "org/model-Q4_K_M.gguf"}) == "llama.cpp"
+    # aux rejection still holds
+    assert catalog.downloadable_kind({"name": "mmproj-f16.gguf", "tags": ["gguf"]}) == ""
+    assert catalog.downloadable_kind({"siblings": [{"rfilename": "mmproj-f16.gguf"}], "tags": ["gguf"]}) == ""
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
