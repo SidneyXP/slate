@@ -166,6 +166,74 @@ def test_find_exe_searches_tools_strata():
             provider.HOME = orig_home
 
 
+def test_find_exe_finds_terminal_cmd_in_tools_bin():
+    """Terminal dist: bin/strata.cmd — точка входа вместо strata.exe."""
+    with tempfile.TemporaryDirectory(prefix="slate-prov-") as tmp:
+        cmd = Path(tmp) / "tools" / "strata" / "bin" / "strata.cmd"
+        cmd.parent.mkdir(parents=True)
+        cmd.write_bytes(b"@echo off")
+        orig_home = provider.HOME
+        provider.HOME = str(tmp)
+        try:
+            assert provider.find_exe({}) == str(cmd)
+            # явный cfg.exe (в т.ч. .cmd) важнее найденного бандла
+            assert provider.find_exe({"strata_exe": str(cmd)}) == str(cmd)
+        finally:
+            provider.HOME = orig_home
+
+
+def test_find_exe_finds_nested_terminal_cmd():
+    with tempfile.TemporaryDirectory(prefix="slate-prov-") as tmp:
+        cmd = (Path(tmp) / "tools" / "strata" / "strata-terminal-0.1.79"
+               / "bin" / "strata.cmd")
+        cmd.parent.mkdir(parents=True)
+        cmd.write_bytes(b"@echo off")
+        orig_home = provider.HOME
+        provider.HOME = str(tmp)
+        try:
+            assert provider.find_exe({}) == str(cmd)
+        finally:
+            provider.HOME = orig_home
+
+
+def test_bundle_entry_prefers_bin_over_root():
+    with tempfile.TemporaryDirectory(prefix="slate-prov-") as tmp:
+        root = Path(tmp) / "strata"
+        (root / "bin").mkdir(parents=True)
+        (root / "strata.exe").write_bytes(b"root")
+        (root / "bin" / "strata.cmd").write_bytes(b"@echo off")
+        assert provider.find_bundle_entry(str(root)) == str(root / "bin" / "strata.cmd")
+        assert provider.find_bundle_entry(str(Path(tmp) / "nothing")) == ""
+
+
+def test_compat_install_accepts_bin_cmd_layout():
+    """Роут /api/provider/install (slate._strata_install) — тот же бандл."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("bin/strata.cmd", "@echo off")
+        zf.writestr("strata.py", "# cli")
+        zf.writestr("README.txt", "terminal")
+    data = buf.getvalue()
+    sha = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="slate-prov-") as tmp:
+        _write_pins(tmp, sha)
+
+        def fake_download(url, dest):
+            with open(dest, "wb") as fh:
+                fh.write(data)
+
+        orig_dl = slate._strata_download
+        slate._strata_download = fake_download
+        try:
+            job = _with_home(tmp, lambda: slate._strata_install("t-cmd")
+                             or slate._INSTALL_JOBS["t-cmd"])
+        finally:
+            slate._strata_download = orig_dl
+        want = os.path.join(tmp, "tools", "strata", "bin", "strata.cmd")
+        assert job["status"] == "done", job
+        assert job.get("exe") == want, job
+
+
 def test_find_exe_searches_nested_subdir():
     with tempfile.TemporaryDirectory(prefix="slate-prov-") as tmp:
         exe = Path(tmp) / "tools" / "strata" / "strata-0.2.30" / "strata.exe"

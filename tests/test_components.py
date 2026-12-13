@@ -14,6 +14,7 @@
 import hashlib
 import io
 import json
+import re
 import sys
 import tarfile
 import tempfile
@@ -75,6 +76,25 @@ def test_fallback_pins_mirror_installer_pins():
         assert fallback["artifacts"] == real["artifacts"], comp
         for key in ("cuda", "engine", "optional"):
             assert fallback.get(key) == real.get(key), (comp, key)
+
+
+def test_pins_strata_bundle_consistency():
+    """Пин Strata — Windows-бандл (self-contained dist), зеркало FALLBACK_PINS.
+
+    Published Windows asset is the self-contained bundle: it carries its own
+    python/ and the entry point bin/strata.cmd (README.txt/BUNDLE.json call it
+    the terminal distribution). Fix-round regression: the installer looked only
+    for strata.exe and failed after a successful extract.
+    """
+    art = PINS["strata"]["artifacts"][0]
+    fallback = components.FALLBACK_PINS["strata"]["artifacts"][0]
+    assert art == fallback, (art, fallback)
+    assert art["file"].endswith("-windows-x86_64.zip"), art
+    assert art["url"].endswith("/" + art["file"]), art
+    assert art["url"].startswith("https://github.com/Niko1221/Strata/releases/download/v"
+                                 + PINS["strata"]["version"] + "/"), art
+    assert art["extract"] == "tools/strata/", art
+    assert re.fullmatch(r"[0-9a-f]{64}", art["sha256"]), art
 
 
 def test_pins_merge_and_home_pins():
@@ -447,6 +467,85 @@ def test_latest_install_requires_check_and_warns_without_digest():
         components._warn_unverified(job, [{"name": "llama-x.zip", "sha256": ""}])
         assert "SHA256" in job.get("warning", ""), job
         assert any("целостность не проверена" in x for x in job["log"]), job
+
+
+def _strata_zip_pins(tmp, files, name="strata-test.zip"):
+    data = _zip_bytes(files)
+    sha = hashlib.sha256(data).hexdigest()
+    pins = json.loads(json.dumps(PINS))
+    pins["strata"]["artifacts"] = [{
+        "file": name, "url": "https://example.invalid/" + name,
+        "sha256": sha, "extract": "tools/strata/"}]
+    _write_pins(tmp, pins)
+    return data
+
+
+def _run_strata_install(tmp, files):
+    data = _strata_zip_pins(tmp, files)
+
+    def download(url, path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(data)
+
+    orig = components._download
+    components._download = download
+    components.JOBS.clear()
+    components._ACTIVE["install"] = ""
+    try:
+        started = components.start_install("strata", "pinned", home=tmp)
+        assert started.get("ok"), started
+        job = _wait_job(started["job"], timeout=10)
+    finally:
+        components._download = orig
+        components.JOBS.clear()
+        components._ACTIVE["install"] = ""
+    assert job, "job не появился"
+    return job
+
+
+def test_install_strata_accepts_bin_strata_cmd_and_prefers_bin():
+    """Terminal dist: entry point bin/strata.cmd (strata.exe нет вовсе)."""
+    with tempfile.TemporaryDirectory(prefix="slate-comp-strata-cmd-") as tmp:
+        job = _run_strata_install(tmp, {
+            "strata.exe": b"stale-root-launcher",
+            "bin/strata.cmd": b"@echo off\r\n",
+            "strata.py": b"# cli\r\n",
+            "python/python.exe": b"fake-runtime",
+            "README.txt": "Strata Terminal 0.1.79",
+        })
+        want = str(Path(tmp) / "tools" / "strata" / "bin" / "strata.cmd")
+        assert job["status"] == "done", job
+        assert job["result"]["exe"] == want, job["result"]
+        assert (Path(tmp) / "tools" / "strata" / "bin" / "strata.cmd").is_file()
+        marker = json.loads((Path(tmp) / "tools" / "strata" / "version.json")
+                            .read_text(encoding="utf-8"))
+        assert marker["version"] == PINS["strata"]["version"], marker
+        assert marker["source"] == "pinned", marker
+
+
+def test_install_strata_accepts_nested_terminal_folder():
+    """Архив может распаковаться в подпапку (strata-terminal-<ver>/bin/strata.cmd)."""
+    with tempfile.TemporaryDirectory(prefix="slate-comp-strata-nested-") as tmp:
+        job = _run_strata_install(tmp, {
+            "strata-terminal-0.1.79/bin/strata.cmd": b"@echo off\r\n",
+            "strata-terminal-0.1.79/strata.py": b"# cli\r\n",
+            "README.txt": "terminal",
+        })
+        want = str(Path(tmp) / "tools" / "strata" / "strata-terminal-0.1.79"
+                   / "bin" / "strata.cmd")
+        assert job["status"] == "done", job
+        assert job["result"]["exe"] == want, job["result"]
+
+
+def test_install_strata_error_names_what_was_searched():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-strata-none-") as tmp:
+        job = _run_strata_install(tmp, {"README.txt": "no launcher here"})
+        assert job["status"] == "failed", job
+        err = job.get("error", "")
+        assert "strata.cmd" in err and "strata.exe" in err, job
+        assert "bin" in err, job
+        assert not (Path(tmp) / "tools" / "strata" / "version.json").exists(), \
+            "маркер версии не пишем, если бандл неполный"
 
 
 def test_slate_install_uses_self_update_path():

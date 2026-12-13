@@ -54,6 +54,70 @@ def test_find_exe_with_explicit_path():
         assert provider.find_exe({"strata_exe": exe}) == exe
 
 
+def test_run_argv_shape_for_cmd_and_exe():
+    """Transport: .cmd и .exe идут в argv-списке без shell и без обёртки cmd.exe.
+
+    CreateProcess запускает .cmd через системный cmd.exe сам (проверено на живой
+    Windows: rc и аргументы доходят, в т.ч. пути с пробелами), поэтому argv
+    стокового CLI не меняется.
+    """
+    cmd = r"C:\tools\strata\bin\strata.cmd"
+    exe = r"C:\tools\strata\strata.exe"
+
+    def fake_run(calls, out):
+        def run(args, **kw):
+            calls.append(list(args))
+            cp = type("CP", (), {})()
+            cp.returncode = 0
+            cp.stdout = out
+            cp.stderr = ""
+            return cp
+        return run
+
+    calls = []
+    prov = provider.Provider(exe=cmd, cfg={"strata_port": 8081},
+                             run=fake_run(calls, '{"running": true}'))
+    prov.status()
+    assert calls == [[cmd, "launch", "--status", "--output", "json"]], calls
+    assert not any(os.path.basename(a).lower() in ("cmd.exe", "cmd") for a in calls[0]), calls
+
+    calls2 = []
+    prov2 = provider.Provider(exe=exe, cfg={"strata_port": 8081},
+                              run=fake_run(calls2, "{}"))
+    prov2.stop()
+    assert calls2 == [[exe, "launch", "--stop"]], calls2
+
+
+def test_start_popen_argv_shape_for_cmd_and_exe():
+    import types
+
+    calls = []
+
+    class FakePopen:
+        def __init__(self, args, **kw):
+            calls.append(list(args))
+
+    orig = provider.subprocess
+    provider.subprocess = types.SimpleNamespace(Popen=FakePopen, DEVNULL=-3)
+    try:
+        cmd = r"C:\tools\strata\bin\strata.cmd"
+        prov = provider.Provider(exe=cmd, cfg={"strata_port": 8081, "strata_args": []})
+        prov.health = lambda: True
+        assert prov.start() is True
+
+        exe = r"C:\tools\strata\strata.exe"
+        prov2 = provider.Provider(exe=exe,
+                                  cfg={"strata_port": 8181, "strata_args": ["--extra"]})
+        prov2.health = lambda: True
+        assert prov2.start() is True
+    finally:
+        provider.subprocess = orig
+    assert calls == [
+        [cmd, "launch", "--no-tui", "--port", "8081"],
+        [exe, "launch", "--no-tui", "--port", "8181", "--extra"],
+    ], calls
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

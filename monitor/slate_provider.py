@@ -1,5 +1,4 @@
 """Внешний провайдер Strata: установка, запуск, статус. Модели — не наши."""
-import glob
 import json
 import os
 import shutil
@@ -17,6 +16,64 @@ CONFIG_DEFAULT = {
     "strata_args": [],            # доп. аргументы launch
     "strata_autostart": False,
 }
+
+# Точки входа бандла Strata: терминальная поставка — bin/strata.cmd (несёт свой
+# Python внутри), старые сборки — strata.exe. bin/ главнее корня.
+ENTRY_NAMES = ("strata.cmd", "strata.exe")
+# Рантайм/данные: точку входа там не ищем (обход ~200 МБ python/ на каждый запрос).
+_SKIP_DIRS = {"python", "site-packages", "lib", "dlls", "libs", "data", "docs",
+              "ref", "third_party", ".git", "__pycache__", "node_modules"}
+
+
+def _entry_rank(path, root):
+    rel_dir = os.path.relpath(os.path.dirname(path), root)
+    parts = [p.lower() for p in rel_dir.replace("\\", "/").split("/")
+             if p not in ("", ".")]
+    kind = 0 if path.lower().endswith(".cmd") else 1
+    return (0 if "bin" in parts else 1, len(parts), kind, os.path.normcase(path))
+
+
+def find_bundle_entry(root):
+    """Лучшая точка входа в распакованном бандле: bin/strata.cmd или strata.exe.
+
+    Ищем рекурсивно: архив может распаковаться в подпапку
+    (strata-terminal-<версия>/bin/strata.cmd). bin/ важнее корня, при равенстве
+    — .cmd (документированный вход терминала). "" — если ничего нет.
+    """
+    if not root or not os.path.isdir(root):
+        return ""
+    found = []
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in _SKIP_DIRS]
+        low = {f.lower(): f for f in files}
+        for name in ENTRY_NAMES:
+            real = low.get(name)
+            if real:
+                found.append(os.path.join(base, real))
+    if not found:
+        return ""
+    return sorted(found, key=lambda p: _entry_rank(p, root))[0]
+
+
+def find_exe(cfg, home=None):
+    """CLI Strata: явный cfg, затем наш tools/strata, затем PATH и Programs."""
+    tools = os.path.join(home or HOME, "tools", "strata")
+    for cand in (cfg.get("strata_exe"),
+                 os.path.join(tools, "bin", "strata.cmd"),
+                 os.path.join(tools, "bin", "strata.exe"),
+                 os.path.join(tools, "strata.exe")):
+        if cand and os.path.isfile(cand):
+            return cand
+    # архив мог распаковаться в подпапку (strata-terminal-<версия>/bin/strata.cmd)
+    nested = find_bundle_entry(tools)
+    if nested:
+        return nested
+    found = shutil.which("strata")
+    if found:
+        return found
+    programs = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs",
+                            "Strata", "strata.exe")
+    return programs if os.path.isfile(programs) else ""
 
 
 def config_path(monitor_dir):
@@ -43,20 +100,6 @@ def save(path, patch):
     return cfg
 
 
-def find_exe(cfg, home=None):
-    tools = os.path.join(home or HOME, "tools", "strata")
-    for cand in (cfg.get("strata_exe"), os.path.join(tools, "strata.exe"),
-                 shutil.which("strata"),
-                 os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Strata", "strata.exe")):
-        if cand and os.path.isfile(cand):
-            return cand
-    # архив мог распаковаться в подпапку (strata-<версия>/strata.exe)
-    for cand in sorted(glob.glob(os.path.join(tools, "**", "strata.exe"), recursive=True)):
-        if os.path.isfile(cand):
-            return cand
-    return ""
-
-
 class Provider:
     """CLI Strata: launch --no-tui, --status, --stop, --show-key.
 
@@ -73,6 +116,9 @@ class Provider:
     def _run(self, args, timeout=20):
         if not self.exe:
             raise RuntimeError("strata.exe не найден — укажите путь в настройки")
+        # .cmd/.bat идут тем же argv-списком, без shell=True: CreateProcess сам
+        # запускает батник через системный cmd.exe (проверено на живой Windows,
+        # в т.ч. путь с пробелами и exit code), поэтому аргументы CLI не меняем.
         cp = self.run([self.exe] + self.args_prefix + args,
                        capture_output=True, text=True, timeout=timeout,
                        encoding="utf-8", errors="replace")
@@ -106,6 +152,7 @@ class Provider:
         popen_kwargs = {}
         if os.name == "nt":
             popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+        # .cmd/.bat запускает CreateProcess через системный cmd.exe (shell=False).
         subprocess.Popen([self.exe] + self.args_prefix + args, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, **popen_kwargs)
         return self.wait_up()

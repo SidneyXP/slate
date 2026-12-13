@@ -92,6 +92,11 @@ FALLBACK_PINS = {
         }],
     },
     "strata": {
+        # Опубликованный Windows-ассет (v0.2.30) — self-contained бандл: внутри
+        # свой python/ и вход bin\strata.cmd; README.txt/BUNDLE.json называют его
+        # терминальной поставкой. Ассета с именем strata-terminal-*.zip в релизе
+        # нет (404), поэтому пин — на реальные байты; установщик принимает
+        # bin\strata.cmd (см. slate_provider.find_bundle_entry).
         "version": "0.2.30",
         "engine": "0.1.79",
         "optional": True,
@@ -1187,13 +1192,12 @@ def _install_strata(job, target, home):
         os.makedirs(target_dir, exist_ok=True)
         _set_job(job, progress=80, message="распаковка %s" % art["name"])
         extract_archive(src, target_dir)
-        exe = ""
-        for root, _dirs, files in os.walk(target_dir):
-            if "strata.exe" in files:
-                exe = os.path.join(root, "strata.exe")
-                break
+        _set_job(job, progress=88, message="проверка точки входа Strata")
+        exe = provider.find_bundle_entry(target_dir)
         if not exe:
-            raise RuntimeError("strata.exe не найден после распаковки")
+            raise RuntimeError(
+                "после распаковки не найдена точка входа Strata: искали "
+                "bin\\strata.cmd, strata.cmd и strata.exe в %s" % target_dir)
         version = (entry.get("version") if target == "latest"
                    else str(pins_for("strata", home).get("version") or ""))
         with open(os.path.join(target_dir, "version.json"), "w", encoding="utf-8") as fh:

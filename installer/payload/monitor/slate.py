@@ -334,11 +334,12 @@ def _strata_install(rid):
                 raise RuntimeError("не удалось скачать артефакт Strata %s: %s" % (url, exc))
             cb(80, "распаковка %s" % name)
             components.extract_archive(src, dst)
-        exe = ""
-        for root, _dirs, files in os.walk(os.path.join(HOME, "tools", "strata")):
-            if "strata.exe" in files:
-                exe = os.path.join(root, "strata.exe")
-                break
+        target = os.path.join(HOME, "tools", "strata")
+        exe = provider.find_bundle_entry(target)
+        if not exe:
+            raise RuntimeError(
+                "после распаковки не найдена точка входа Strata: искали "
+                "bin\\strata.cmd, strata.cmd и strata.exe в %s" % target)
         job.update({"status": "done", "progress": 100, "exe": exe, "message": "установлено"})
     except Exception as exc:
         job.update({"status": "failed", "error": str(exc)})
