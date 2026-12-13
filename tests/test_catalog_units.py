@@ -22,6 +22,40 @@ def test_strata_pack_is_not_llama():
     assert catalog.engine_of(name="README.md", arch="") == "unknown"
 
 
+def _with_fake_json(payload, fn):
+    old = catalog._get_json
+    catalog._get_json = lambda url, timeout=20: (payload, {})
+    try:
+        return fn()
+    finally:
+        catalog._get_json = old
+
+
+def test_detail_strata_repo():
+    fake = {"id": "strata-engine/Qwen4-35B-A3B-Strata", "siblings": [
+        {"rfilename": "Qwen4-35B-A3B-Compact.strata", "size": 11_490_000_000},
+        {"rfilename": "Qwen4-35B-A3B-PLE-Q4.gguf", "size": 11_520_226_288},
+    ], "gguf": {"architecture": "strata-ple"}}
+
+    d = _with_fake_json(fake, lambda: catalog.detail("strata-engine/Qwen4-35B-A3B-Strata"))
+    assert d["runnable"] is False, "Strata-репозиторий признан запускаемым"
+    assert d["engine"] == "strata"
+    assert d["groups"] == []
+    assert d["strata_packs"][0]["name"].endswith(".strata")
+
+
+def test_detail_gguf_repo_is_runnable():
+    fake = {"id": "acme/Model-GGUF", "siblings": [
+        {"rfilename": "Model-Q4_K_M.gguf", "size": 4_000_000_000},
+        {"rfilename": "mmproj-Model-f16.gguf", "size": 100_000_000},
+    ], "gguf": {"architecture": "qwen3moe"}}
+
+    d = _with_fake_json(fake, lambda: catalog.detail("acme/Model-GGUF"))
+    assert d["runnable"] is True
+    assert d["engine"] == "llama.cpp"
+    assert [g["series"] for g in d["groups"]] == ["Model-Q4_K_M.gguf"]
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

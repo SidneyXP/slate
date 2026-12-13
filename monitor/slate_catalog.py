@@ -167,16 +167,22 @@ def detail(repo):
     url = HF_API + "/models/" + repo + "?blobs=true"   # repo уже провалидирован: только [\w.\-/]
     m, _hdrs = _get_json(url, timeout=30)
     files = []
+    packs = []
     for s in m.get("siblings") or []:
         name = s.get("rfilename") or ""
-        if not name.lower().endswith(".gguf"):
+        low = name.lower()
+        if low.endswith(".strata"):
+            packs.append({"name": name, "size": s.get("size") or 0})
+            continue
+        if not low.endswith(".gguf"):
             continue
         files.append({"name": name, "size": s.get("size") or 0, "quant": quant_of(name),
-                      "series": series_of(name), "mmproj": "mmproj" in name.lower(),
-                      "draft": is_draft(name), "aux": is_aux(name)})
+                      "series": series_of(name), "mmproj": "mmproj" in low,
+                      "draft": is_draft(name), "aux": is_aux(name),
+                      "companion": is_aux(name), "engine": engine_of(name)})
     groups = {}
     for f in files:
-        if f["mmproj"] or f["aux"] or f["draft"]:
+        if f["mmproj"] or f["aux"] or f["draft"] or f["companion"]:
             continue
         g = groups.setdefault(f["series"], {"series": f["series"], "quant": f["quant"],
                                              "files": [], "total_size": 0, "draft": False})
@@ -191,10 +197,22 @@ def detail(repo):
         g["files"].sort(key=lambda f: f["name"])   # первый файл группы = шард 00001
     gg = m.get("gguf") or {}
     row = _row(m)
+    engine = "strata" if packs or str(gg.get("architecture") or "").lower() in FOREIGN_ARCH else "llama.cpp"
+    gguf_groups = sorted(groups.values(), key=lambda g: -g["total_size"])
+    runnable = bool(gguf_groups) and engine == "llama.cpp"
+    reason = ""
+    if engine == "strata":
+        reason = "Модель запускается движком Strata, llama.cpp её не открывает"
+    elif not gguf_groups:
+        reason = "В репозитории нет весов .gguf — только компаньоны (mmproj/PLE)"
     row.update({"sha": m.get("sha") or "", "arch": gg.get("architecture") or "",
                 "context_length": gg.get("context_length") or 0,
                 "gguf_total": gg.get("total") or 0,
-                "groups": sorted(groups.values(), key=lambda g: -g["total_size"]),
+                "groups": gguf_groups,
+                "engine": engine, "runnable": runnable, "reason": reason,
+                "strata_packs": packs,
+                "companions": [{"name": f["name"], "size": f["size"]} for f in files
+                               if f["companion"] and not f["mmproj"]],
                 "mmproj_files": [{"name": f["name"], "size": f["size"]} for f in files if f["mmproj"]],
                 "url": HF_WEB + "/" + repo})
     return row
