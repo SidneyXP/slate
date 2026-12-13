@@ -25,6 +25,7 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 OutputDir=dist
 OutputBaseFilename=LlamaStack-Setup
+LicenseFile=..\LICENSE
 SetupIconFile=payload\llama-tray.ico
 UninstallDisplayIcon={app}\llama-tray.ico
 UninstallDisplayName={#AppName}
@@ -63,6 +64,8 @@ Source: "payload\start-engine.bat.tpl"; DestDir: "{tmp}\llamapayload"; Flags: de
 Source: "payload\slate-run.bat.tpl"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "payload\uninstall.ps1"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "pins.json"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "install-core.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "stop-tray.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 ; CLI-установщик остаётся в папке: им можно повторить настройку без мастера
