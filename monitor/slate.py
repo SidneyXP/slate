@@ -1905,6 +1905,24 @@ def model_meta_remote(repo, series="", quant=""):
     return meta, d
 
 
+def model_path_problem(path):
+    """Почему файл нельзя запустить в llama.cpp ('' — можно)."""
+    path = str(path or "")
+    if not path or not os.path.isfile(path):
+        return "файл модели не найден"
+    name = os.path.basename(path)
+    arch = ""
+    try:
+        arch = Weights(path).arch or ""
+    except Exception:
+        pass
+    if catalog.engine_of(name, arch) != "llama.cpp":
+        return "Модель запускается движком Strata, llama.cpp её не открывает"
+    if catalog.is_aux(name):
+        return "это вспомогательный файл (PLE/mmproj/токенизатор), а не модель"
+    return ""
+
+
 def restart_engine(dry_run=False):
     """Перезапуск llama-server через боевой start-engine.bat (WMI - вне дерева процессов Slate).
 
@@ -2874,6 +2892,9 @@ class Handler(BaseHTTPRequestHandler):
         if obj is None:
             return self._json({"error": {"message": "bad json"}}, 400)
         values = obj.get("values") or {}
+        problem = model_path_problem(values.get("model") or "")
+        if problem:
+            return self._json({"error": {"message": problem}, "errors": [problem]}, 400)
         errors, warnings = engine_settings.validate(values, APP["conf"]["upstream_port"], gpu_count=machine_info().get("gpu_count") or None)
         if errors:
             return self._json({"error": {"message": "; ".join(errors)}, "errors": errors,
@@ -3055,6 +3076,9 @@ class Handler(BaseHTTPRequestHandler):
                 path = spec.get("path") or ""
                 if not path or not os.path.isfile(path):
                     return self._json({"error": {"message": "локальный файл не найден: " + path}}, 400)
+                problem = model_path_problem(path)
+                if problem:
+                    return self._json({"error": {"message": problem}}, 400)
                 meta = model_meta_local(path)
                 label = meta["name"] + (" · " + meta["quant"] if meta.get("quant") else "")
                 source = {"model": path, "hf_repo": ""}
