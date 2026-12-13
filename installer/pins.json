@@ -1,0 +1,40 @@
+{
+  "python": {
+    "version": "3.13.18+20261211",
+    "artifacts": [{
+      "file": "cpython-3.13.18+20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "sha256": "b2beeb6595d743546592a04c476f80b0f840073c04f281993b07499f7c80fa9e",
+      "extract": "python/"
+    }]
+  },
+  "llama": {
+    "version": "b13146",
+    "cuda": "13.5",
+    "artifacts": [
+      {"file": "llama-b13146-bin-win-cuda-13.5-x64.zip",
+       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-win-cuda-13.5-x64.zip",
+       "sha256": "131525629ffb25a675002e8a106d2e7f5225c74eae80a2e696d8fde6991e8b3b",
+       "extract": "bin/"},
+      {"file": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/cudart-llama-bin-win-cuda-13.5-x64.zip",
+       "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+       "extract": "bin/"},
+      {"file": "llama-b13146-bin-win-cpu-x64.zip",
+       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-win-cpu-x64.zip",
+       "sha256": "8664888616ebdfbccf2c0bc0f41506631c36eaff766e220deaf40a5d8a28cdc8",
+       "extract": "bin/", "cpu_fallback": true}
+    ]
+  },
+  "strata": {
+    "version": "0.2.30",
+    "engine": "0.1.74",
+    "optional": true,
+    "artifacts": [{
+      "file": "strata-control-0.1.79-windows-x86_64.zip",
+      "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-control-0.1.79-windows-x86_64.zip",
+      "sha256": "4030f65db047f78a5eb07c308122b5744243692dd8a9a1df17ef3735d90ea4a5",
+      "extract": "tools/strata/"
+    }]
+  }
+}

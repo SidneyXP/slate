@@ -45,21 +45,22 @@ foreach ($name in $canonical.Keys) {
 $ico = Join-Path $InstallDir 'llama-tray.ico'
 if (Test-Path $ico) { Copy-Item -LiteralPath $ico -Destination (Join-Path $payloadDir 'llama-tray.ico') -Force }
 
-# --- Additional scripts for Python + packages + server (через галочки установщика) ---
-$addScripts = @(
-  'install-python.ps1',
-  'install-packages.ps1',
-  'download-server.ps1'
+# --- Скрипты установки (онлайн-рантайм, без тяжёлых бинарников) ---
+$payloadScripts = @(
+  (Join-Path $root 'payload\fetch-runtime.ps1'),
+  (Join-Path $root 'payload\start-engine.bat.tpl'),
+  (Join-Path $root 'payload\uninstall.ps1')
 )
-# Scripts live in C:\llama\installer\payload\ (relative to this build script)
-$srcBase = 'C:\llama\installer\payload'
-foreach ($s in $addScripts) {
-  $src = Join-Path $srcBase $s
-  if (Test-Path $src) {
-    Copy-Item -LiteralPath $src -Destination (Join-Path $payloadDir $s) -Force
-    Write-Host "payload <= $src"
-  }
+foreach ($src in $payloadScripts) {
+  if (-not (Test-Path $src)) { throw "Нет файла payload: $src" }
+  Copy-Item -LiteralPath $src -Destination (Join-Path $payloadDir (Split-Path -Leaf $src)) -Force
+  Write-Host "payload <= $src"
 }
+# pins.json лежит рядом с .iss
+$pins = Join-Path $root 'pins.json'
+if (-not (Test-Path $pins)) { throw "Нет pins.json: $pins" }
+Copy-Item -LiteralPath $pins -Destination (Join-Path $payloadDir 'pins.json') -Force
+Write-Host "payload <= $pins" 
 
 # --- Slate: полное дерево monitor\ со всеми правками, без пользовательского состояния ---
 $slateSrc = Join-Path $InstallDir 'monitor'

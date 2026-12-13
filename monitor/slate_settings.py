@@ -743,8 +743,8 @@ PRESETS = [
      "values": {"ngl": "0", "cpu_moe": "on", "spec_type": "none", "kv_offload": "off", "flash_attn": "off"}},
 ]
 
-EXE_DEFAULT = r"C:\llama\bin\llama-server.exe"
-BAT_DEFAULT = r"C:\llama\start-engine.bat"
+EXE_DEFAULT = os.path.join(os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "llama-server.exe")
+BAT_DEFAULT = os.path.join(os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "start-engine.bat")
 UPSTREAM_PORT_DEFAULT = 8082
 
 

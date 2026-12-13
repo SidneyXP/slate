@@ -1,4 +1,4 @@
-﻿; llama-stack.iss - мастер установки Llama Stack (трей + Slate) для Windows.
+; llama-stack.iss - мастер установки Llama Stack (трей + Slate) для Windows.
 ;
 ; Собирается ISCC.exe (Inno Setup 6). Результат: dist\LlamaStack-Setup.exe -
 ; обычный установщик с окнами: приветствие, папка, задачи, порты, прогресс,
@@ -48,8 +48,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "Запускать Llama Stack при входе в Windows"; GroupDescription: "Автозапуск:"; Flags: unchecked
 Name: "launch"; Description: "Запустить Llama Stack после установки"; GroupDescription: "После установки:"; Flags: checkedonce
-Name: "install-additional"; Description: "Установить Python 3.12+ и пакеты pystray/Pillow"; GroupDescription: "Дополнительное ПО:"; Flags: unchecked
-Name: "install-server"; Description: "Скачать llama-server.exe (может занять время)"; GroupDescription: "Дополнительное ПО:"; Flags: unchecked
+Name: "cpu"; Description: "Использовать CPU-сборку llama.cpp (без NVIDIA/CUDA)"; GroupDescription: "Движок:"; Flags: unchecked
 
 [Files]
 ; payload уходит во временную папку: ядро копирует его с бэкапами и прописывает порты
@@ -58,6 +57,10 @@ Source: "payload\llama-tray.vbs"; DestDir: "{tmp}\llamapayload"; Flags: deleteaf
 Source: "payload\llama-tray.ico"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "payload\stack-up.ps1"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "payload\slate-restart.ps1"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
+Source: "payload\fetch-runtime.ps1"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
+Source: "payload\start-engine.bat.tpl"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
+Source: "payload\uninstall.ps1"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
+Source: "pins.json"; DestDir: "{tmp}\llamapayload"; Flags: deleteafterinstall
 Source: "install-core.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "stop-tray.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 ; CLI-установщик остаётся в папке: им можно повторить настройку без мастера
@@ -74,13 +77,13 @@ Name: "{autodesktop}\Llama Stack"; Filename: "{sys}\wscript.exe"; Parameters: ""
 Filename: "{sys}\wscript.exe"; Parameters: """{app}\llama-tray.vbs"""; \
   Description: "Запустить Llama Stack (трей, движок и Slate)"; Flags: postinstall nowait runhidden; Tasks: launch
 
-Filename: "http://127.0.0.1:{code:GetSlatePort}/"; \
-  Description: "Открыть панель Slate"; Flags: postinstall shellexec nowait unchecked
+Filename: "http://127.0.0.1:{code:GetSlatePort}/setup"; \
+  Description: "Открыть настройку Slate"; Flags: postinstall shellexec nowait unchecked
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\installer\stop-tray.ps1"" -InstallDir ""{app}"""; \
-  Flags: runhidden waituntilterminated; RunOnceId: "StopTray"
+  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\installer\uninstall.ps1"" -InstallDir ""{app}"""; \
+  Flags: runhidden waituntilterminated; RunOnceId: "UninstallSlate"
 
 [UninstallDelete]
 ; файлы, которые кладёт не Inno, а ядро установки (поэтому их нет в логе установки)
@@ -91,7 +94,14 @@ Type: files; Name: "{app}\stack-up.ps1"
 Type: files; Name: "{app}\monitor\slate-restart.ps1"
 Type: files; Name: "{app}\python.path"
 Type: files; Name: "{userstartup}\llama-tray.vbs"
-Type: dirifempty; Name: "{app}\installer"
+Type: filesandordirs; Name: "{app}\logs"
+Type: filesandordirs; Name: "{app}\engines"
+Type: filesandordirs; Name: "{app}\bin"
+Type: filesandordirs; Name: "{app}\runtime"
+Type: filesandordirs; Name: "{app}\tools"
+Type: filesandordirs; Name: "{app}\installer"
+Type: dirifempty; Name: "{app}\monitor"
+Type: dirifempty; Name: "{app}"
 
 [Code]
 var
@@ -206,8 +216,10 @@ begin
   Cmd := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\installer\install-core.ps1') + '"' +
          ' -InstallDir "' + ExpandConstant('{app}') + '"' +
          ' -PayloadDir "' + ExpandConstant('{tmp}\llamapayload') + '"' +
+         ' -PinsPath "' + ExpandConstant('{tmp}\llamapayload\pins.json') + '"' +
          ' -SlatePort ' + GetSlatePort('') +
          ' -EnginePort ' + GetEnginePort('') + ' ' + AutostartFlag('');
+  if WizardIsTaskSelected('cpu') then Cmd := Cmd + ' -Cpu';
   if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Cmd, '',
                SW_HIDE, ewWaitUntilTerminated, Code)) or (Code <> 0) then
     MsgBox('Настройка не завершилась (код ' + IntToStr(Code) + ').' + #13#10 + #13#10 +

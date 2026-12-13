@@ -1,4 +1,9 @@
 import sys, os, shutil, tempfile, argparse, json
+_SEL = r'C:\llama\monitor\setup-selection.json'
+_BAT = r'C:\llama\start-engine.bat'
+if not (os.path.exists(_SEL) and os.path.exists(_BAT)):
+    print('SKIP write_from_bench: no local setup-selection/start-engine.bat'); sys.exit(0)
+
 sys.path.insert(0, r"C:\llama\monitor")
 import slate_setup as SS
 import slate_bench as BENCH

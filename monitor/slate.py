@@ -42,26 +42,28 @@ import slate_settings as engine_settings  # noqa: E402
 
 # ---------------------------------------------------------------- конфигурация
 
+HOME = os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 CONF = {
     "listen_host": "127.0.0.1",
     "listen_port": 8090,
     "upstream_host": "127.0.0.1",
     "upstream_port": 8082,
-    "log_file": r"C:\llama\logs\server.log",
+    "log_file": os.path.join(HOME, "logs", "server.log"),
     "web_dir": os.path.join(os.path.dirname(os.path.abspath(__file__)), "web"),
     "state_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "slate.state.json"),
-    # llama-server запущен с --api-key-file: без этого ключа он отвечает 401.
+    # llama-server берёт ключ из --api-key-file: без этого любой POST -> 401.
     # Slate подставляет его в свои запросы (/props, /slots, /metrics, /health) и в
-    # проксируемые, если клиент не прислал свой Authorization.
-    "api_key_file": r"C:\llama\api.key",
-    # страницы Models / Settings: каталог GGUF, загрузка и боевой .bat движка
-    "models_dir": r"C:\llama\models",
-    "start_bat": r"C:\llama\start-engine.bat",
-    "engine_exe": r"C:\llama\bin\llama-server.exe",
+    # инспекторе, если юзер не задал свой Authorization.
+    "api_key_file": os.path.join(HOME, "api.key"),
+    # вкладки Models / Settings: скачать GGUF, запустить и править .bat движка
+    "models_dir": os.path.join(HOME, "models"),
+    "start_bat": os.path.join(HOME, "start-engine.bat"),
+    "engine_exe": os.path.join(HOME, "bin", "llama-server.exe"),
     "settings_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "slate.settings.json"),
-    # общие настройки + per-модель профили (метаданные моделей; удаляются с моделью)
+    # общий конструктор + per-модель профили (дополняют шаблон; параметры в шаблоне)
     "model_settings_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "model-settings.json"),
-    # пустой роутер: preset из локальных моделей + сгенерированный router-bat
+    # режим роутера: preset из активного профиля + сгенерированный router-bat
     "models_preset_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "models-preset.ini"),
     "router_bat": os.path.join(os.path.dirname(os.path.abspath(__file__)), "router-engine.bat"),
 }

@@ -26,7 +26,7 @@ Windows Terminal - именно они и висели на экране.
 
 Двойной клик по иконке в трее -> панель Slate http://127.0.0.1:8090/
 Выход из трея НЕ останавливает серверы - они продолжают работать скрыто.
-Лог самого трея: C:\\llama\\logs\\tray.log
+Лог самого трея: logs/tray.log
 """
 import ctypes
 import logging
@@ -39,7 +39,7 @@ import time
 import webbrowser
 from pathlib import Path
 
-BASE = Path(r"C:\llama")
+BASE = Path(os.environ.get("SLATE_HOME") or Path(__file__).resolve().parent)
 LOG_FILE = BASE / "logs" / "tray.log"
 LLAMA_DIR = BASE
 LLAMA_BAT = BASE / "start-engine.bat"
@@ -464,7 +464,7 @@ def main(argv):
         return 0
     if pystray is None:
         show_error("Не установлен pystray (pip install --user pystray).\n"
-                   "Подробности - в C:\\llama\\logs\\tray.log")
+                   "Подробности - в logs/tray.log")
         return 2
     _mutex_handle = acquire_single_instance()
     if _mutex_handle is None:
