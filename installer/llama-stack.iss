@@ -66,8 +66,10 @@ Source: "stop-tray.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 ; CLI-установщик остаётся в папке: им можно повторить настройку без мастера
 Source: "install.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "uninstall.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
-; последняя копия Slate со всеми правками (бэкенд + web\), порты патчит install-core.ps1
-Source: "payload\monitor\*"; DestDir: "{app}\monitor"; Flags: ignoreversion recursesubdirs createallsubdirs
+; последняя копия Slate со всеми правками (бэкенд + web\) - во временный payload:
+; install-core.ps1 копирует её в {app}\monitor с бэкапами, без runtime-state,
+; и прописывает выбранные порты (напрямую в {app} класть нельзя - минует ядро)
+Source: "payload\monitor\*"; DestDir: "{tmp}\llamapayload\monitor"; Flags: deleteafterinstall recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Llama Stack"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\llama-tray.vbs"""; IconFilename: "{app}\llama-tray.ico"; Comment: "Трей: llama-server и Slate"
@@ -91,7 +93,6 @@ Type: files; Name: "{app}\llama-tray.py"
 Type: files; Name: "{app}\llama-tray.vbs"
 Type: files; Name: "{app}\llama-tray.ico"
 Type: files; Name: "{app}\stack-up.ps1"
-Type: files; Name: "{app}\monitor\slate-restart.ps1"
 Type: files; Name: "{app}\python.path"
 Type: files; Name: "{userstartup}\llama-tray.vbs"
 Type: filesandordirs; Name: "{app}\logs"
@@ -100,7 +101,8 @@ Type: filesandordirs; Name: "{app}\bin"
 Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\tools"
 Type: filesandordirs; Name: "{app}\installer"
-Type: dirifempty; Name: "{app}\monitor"
+; monitor кладёт install-core (не Inno), поэтому удаляем каталог целиком
+Type: filesandordirs; Name: "{app}\monitor"
 Type: dirifempty; Name: "{app}"
 
 [Code]
