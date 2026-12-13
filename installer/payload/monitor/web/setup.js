@@ -549,14 +549,17 @@ function compInstallButton(it) {
   if (it.update_disabled) {
     return `<button type="button" class="btn small" disabled title="${esc(it.update_note || "самообновление подключается отдельно (Task 10)")}">Обновить компонент</button>`;
   }
-  const newer = it.status === "update-available" && (it.latest_version || it.packages_updates);
-  const target = newer ? "latest" : "pinned";
+  const hasLatest = !!(it.latest_version || it.packages_updates);
+  const newer = it.status === "update-available";
+  const target = hasLatest ? "latest" : "pinned";
   const partialPkgs = it.id === "packages" && it.packages_installed < it.packages_total;
   let label;
   if (!it.installed || partialPkgs) label = "Установить";
   else if (it.id === "packages") label = "Обновить пакеты";
-  else if (newer && it.latest_version) label = `<span>Обновить до</span> <b>${esc(it.latest_version)}</b>`;
-  else label = "Переустановить";
+  else if (newer && (it.latest_version || it.pinned_version)) {
+    const to = it.latest_version || it.pinned_version;
+    label = `<span>Обновить до</span> <b>${esc(to)}</b>`;
+  } else label = "Переустановить";
   const dis = COMP.busy ? " disabled" : "";
   return `<button type="button" class="btn small solid" data-install="${esc(it.id)}" data-target="${target}"${dis}>${label}</button>`;
 }
