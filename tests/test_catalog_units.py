@@ -38,9 +38,11 @@ def test_detail_strata_repo():
     ], "gguf": {"architecture": "strata-ple"}}
 
     d = _with_fake_json(fake, lambda: catalog.detail("strata-engine/Qwen4-35B-A3B-Strata"))
-    assert d["runnable"] is False, "Strata-репозиторий признан запускаемым"
+    assert d["runnable"] is False, "Strata-репозиторий напрямую запускать нельзя"
     assert d["engine"] == "strata"
-    assert d["groups"] == []
+    assert d["downloadable"] is True
+    assert [g["series"] for g in d["groups"]] == ["Qwen4-35B-A3B-Compact.strata"]
+    assert d["groups"][0]["kind"] == "strata"
     assert d["strata_packs"][0]["name"].endswith(".strata")
 
 

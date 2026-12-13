@@ -113,7 +113,8 @@ def search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=T
         params["cursor"] = cursor
     url = HF_API + "/models?" + urllib.parse.urlencode(params)
     data, hdrs = _get_json(url)
-    return {"items": [_row(m) for m in data], "next_cursor": _link_next(hdrs)}
+    items = filter_downloadable_search_items([_row(m) for m in data])
+    return {"items": items, "next_cursor": _link_next(hdrs)}
 
 
 def quant_of(filename):
@@ -207,7 +208,7 @@ def downloadable_kind(meta):
     ident_low = ident.lower()
     ident_base = os.path.basename(ident_low)
 
-    if file_low.endswith(".strata") or ident_low.endswith(".strata") or arch in FOREIGN_ARCH or engine == "strata" or kind == "strata" or has_strata_pack or ("-ple-" in ident_low):
+    if file_low.endswith(".strata") or ident_low.endswith(".strata") or arch in FOREIGN_ARCH or engine == "strata" or kind == "strata" or has_strata_pack or ("-ple-" in ident_low) or ("strata" in tags):
         return "strata"
 
     # Явный положительный сигнал движка.
@@ -235,6 +236,40 @@ def downloadable_kind(meta):
         return "llama.cpp"
     return ""
 
+
+
+def is_downloadable_file(name):
+    """True for a file selectable as model target (llama.cpp GGUF non-aux or Strata pack)."""
+    base = os.path.basename(str(name or "")).lower()
+    if not base:
+        return False
+    if base.endswith(".strata"):
+        return True
+    if base.endswith(".gguf") and not is_aux(base):
+        return True
+    return False
+
+
+def pick_downloadable_files(files):
+    """Filter file list/names to downloadable targets (GGUF non-aux, .strata)."""
+    out = []
+    for f in (files or []):
+        name = f.get("name") or f.get("rfilename") or "" if isinstance(f, dict) else str(f)
+        if is_downloadable_file(name):
+            out.append(f)
+    return out
+
+
+def filter_downloadable_search_items(items):
+    """Keep only repos suitable for llama.cpp or Strata."""
+    out = []
+    for item in (items or []):
+        kind = downloadable_kind(item)
+        if kind in ("llama.cpp", "strata"):
+            x = dict(item)
+            x["downloadable_kind"] = kind
+            out.append(x)
+    return out
 
 def detail(repo):
     if not valid_repo(repo):
@@ -272,24 +307,34 @@ def detail(repo):
         g["files"].sort(key=lambda f: f["name"])   # первый файл группы = шард 00001
     gg = m.get("gguf") or {}
     row = _row(m)
-    engine = "strata" if packs or str(gg.get("architecture") or "").lower() in FOREIGN_ARCH else "llama.cpp"
+    has_strata = bool(packs) or str(gg.get("architecture") or "").lower() in FOREIGN_ARCH
+    engine = "strata" if has_strata else "llama.cpp"
     gguf_groups = sorted(groups.values(), key=lambda g: -g["total_size"])
+    strata_groups = [{
+        "series": p["name"], "quant": "STRATA",
+        "files": [{"name": p["name"], "size": p["size"]}],
+        "total_size": p["size"], "draft": False,
+        "engine": "strata", "kind": "strata",
+    } for p in packs]
+    downloadable_groups = list(gguf_groups) + strata_groups
     runnable = bool(gguf_groups) and engine == "llama.cpp"
     reason = ""
-    if engine == "strata":
-        reason = "Модель запускается движком Strata, llama.cpp её не открывает"
-    elif not gguf_groups:
-        reason = "В репозитории нет весов .gguf — только компаньоны (mmproj/PLE)"
+    if engine == "strata" and not gguf_groups:
+        reason = "Эта модель запускается движком Strata, llama.cpp её не тянет"
+    elif not downloadable_groups:
+        reason = "В репозитории нет скачиваемых весов для llama.cpp или Strata (только вспомогательные файлы)"
     row.update({"sha": m.get("sha") or "", "arch": gg.get("architecture") or "",
                 "context_length": gg.get("context_length") or 0,
                 "gguf_total": gg.get("total") or 0,
-                "groups": gguf_groups,
+                "groups": downloadable_groups,
+                "gguf_groups": gguf_groups,
                 "engine": engine, "runnable": runnable, "reason": reason,
                 "strata_packs": packs,
-                "companions": [{"name": f["name"], "size": f["size"]} for f in files
-                               if f["companion"] and not f["mmproj"]],
                 "mmproj_files": [{"name": f["name"], "size": f["size"]} for f in files if f["mmproj"]],
+                "draft_files": [{"name": f["name"], "size": f["size"]} for f in files if f["draft"]],
                 "url": HF_WEB + "/" + repo})
+    row["downloadable_kind"] = downloadable_kind(row)
+    row["downloadable"] = row["downloadable_kind"] in ("llama.cpp", "strata")
     return row
 
 
@@ -490,7 +535,8 @@ def _safe_rel(name):
         if re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", seg, re.I):
             return ""
         parts.append(seg)
-    if not parts[-1].lower().endswith(".gguf"):
+    low = parts[-1].lower()
+    if not (low.endswith(".gguf") or low.endswith(".strata")):
         return ""
     return "/".join(parts)
 
@@ -519,6 +565,8 @@ class Downloads:
             clean = _safe_rel(name)
             if not clean:
                 raise ValueError("Недопустимое имя файла: %r" % (name,))
+            if not is_downloadable_file(clean):
+                raise ValueError("Модель не поддерживается (нужен GGUF для llama.cpp или Strata pack)")
             norm.append({"name": clean, "size": size})
         if not norm:
             raise ValueError("Не выбран ни одного файла")

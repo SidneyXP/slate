@@ -227,17 +227,25 @@ function renderRemote() {
     if (open && d) {
       const groups = (d.groups || []).map(g => {
         const isDraft = /-mtp(\.|_)|eagle/i.test(g.series);
-        const hfCmd = isDraft
-          ? `--hf-file ${g.files[0] ? g.files[0].name : ""}`
-          : `--hf-repo ${g.quant ? `${m.id}:${g.quant}` : m.id}`;
+        const isStrata = g.engine === "strata" || g.kind === "strata" || String(g.series || "").toLowerCase().endsWith(".strata");
+        const hfCmd = isStrata
+          ? String(g.files?.[0]?.name || g.series || "")
+          : (isDraft
+            ? `--hf-file ${g.files[0] ? g.files[0].name : ""}`
+            : `--hf-repo ${g.quant ? `${m.id}:${g.quant}` : m.id}`);
+        const kindBadge = isStrata
+          ? `<span class="badge">Strata</span>`
+          : (isDraft ? `<span class="badge warn" title="Черновая модель для спекулятивного декодирования (--spec-type draft-mtp/eagle3), не самостоятельная модель">драфт, не модель</span>` : `<span class="badge ok">llama.cpp</span>`);
         return `<div class="qrow">
-          <span class="qname">${esc(g.series)} <span class="dim">· ${g.files.length > 1 ? g.files.length + " шарда" : "1 файл"}</span>
-            ${isDraft ? `<span class="badge warn" title="Черновая голова для спекулятивного декодирования (--spec-type draft-mtp/eagle3), не самостоятельная модель">драфт, не модель</span>` : ""}</span>
+          <span class="qname">${esc(g.series)} <span class="dim">· ${g.files.length > 1 ? g.files.length + " шард" : "1 файл"}</span>
+            ${kindBadge}</span>
           <span class="qsize">${gb(g.total_size)}</span>
           ${fitBadge(g.fit)}
           <span style="display:flex;gap:6px">
             <button type="button" class="btn small" data-dl="${esc(m.id)}" data-series="${esc(g.series)}">Скачать</button>
-            <button type="button" class="btn small ghost" data-hf="${esc(hfCmd)}" title="Команда в буфер: ${esc(hfCmd)}">${isDraft ? "--hf-file" : "--hf-repo"}</button>
+            ${isStrata
+              ? `<span class="badge warn" title="Strata-пакет скачивается, но в llama.cpp не запускается">только Strata</span>`
+              : `<button type="button" class="btn small ghost" data-hf="${esc(hfCmd)}" title="Команда в батник: ${esc(hfCmd)}">${isDraft ? "--hf-file" : "--hf-repo"}</button>`}
           </span>
         </div>`;
       }).join("");
@@ -258,7 +266,7 @@ function renderRemote() {
     }
     return `<div class="mrow">
       <div>
-        <div class="mid">${esc(m.id)} ${m.gated ? `<span class="badge warn">по токену HF</span>` : ""}</div>
+        <div class="mid">${esc(m.id)} ${m.downloadable_kind === "strata" ? `<span class="badge">Strata</span>` : m.downloadable_kind === "llama.cpp" ? `<span class="badge ok">llama.cpp</span>` : ""} ${m.gated ? `<span class="badge warn">требует токен HF</span>` : ""}</div>
         <div class="mmeta">
           <span>↓ ${fmtN(m.downloads)} · ♥ ${fmtN(m.likes)}</span>
           ${m.pipeline ? `<span>${esc(m.pipeline)}</span>` : ""}
@@ -268,7 +276,7 @@ function renderRemote() {
       </div>
       <div class="mactions">
         <button type="button" class="btn small ghost" data-open="${esc(m.id)}">${open ? "Свернуть" : "Файлы и кванты"}</button>
-        <button type="button" class="btn small" data-usehf="${esc(m.id)}" ${d && d.runnable === false ? `disabled title="${esc(d.reason || "Не запускается в llama.cpp")}"` : `title="Подставить --hf-repo в Настройки"`}>В настройки</button>
+        <button type="button" class="btn small" data-usehf="${esc(m.id)}" ${(d && d.runnable === false) || (!d && m.downloadable_kind === "strata") ? `disabled title="${esc((d && d.reason) || (m.downloadable_kind === "strata" ? "Strata-пакет: скачивание доступно, но в llama.cpp не запускается" : "Не запускается в llama.cpp"))}"` : `title="Поставить --hf-repo в настройки"`}>В настройки</button>
       </div>
       ${detailHtml}
     </div>`;
