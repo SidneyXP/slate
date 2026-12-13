@@ -307,22 +307,35 @@ def detail(repo):
         g["files"].sort(key=lambda f: f["name"])   # первый файл группы = шард 00001
     gg = m.get("gguf") or {}
     row = _row(m)
-    has_strata = bool(packs) or str(gg.get("architecture") or "").lower() in FOREIGN_ARCH
-    engine = "strata" if has_strata else "llama.cpp"
+    arch = str(gg.get("architecture") or "").lower()
     gguf_groups = sorted(groups.values(), key=lambda g: -g["total_size"])
+    for g in gguf_groups:
+        g["engine"] = "llama.cpp"
+        g["kind"] = "llama.cpp"
+        g["runnable"] = True
     strata_groups = [{
         "series": p["name"], "quant": "STRATA",
         "files": [{"name": p["name"], "size": p["size"]}],
         "total_size": p["size"], "draft": False,
-        "engine": "strata", "kind": "strata",
+        "engine": "strata", "kind": "strata", "runnable": False,
     } for p in packs]
     downloadable_groups = list(gguf_groups) + strata_groups
-    runnable = bool(gguf_groups) and engine == "llama.cpp"
+    has_runnable_gguf = bool(gguf_groups)
+    has_strata = bool(packs) or arch in FOREIGN_ARCH
+    if has_runnable_gguf:
+        engine = "llama.cpp"
+    elif has_strata:
+        engine = "strata"
+    else:
+        engine = ""
+    runnable = has_runnable_gguf
     reason = ""
-    if engine == "strata" and not gguf_groups:
-        reason = "Эта модель запускается движком Strata, llama.cpp её не тянет"
+    if has_strata and not has_runnable_gguf and not downloadable_groups:
+        reason = "No downloadable files for llama.cpp or Strata found"
+    elif has_strata and not has_runnable_gguf:
+        reason = "This model is a Strata release, not runnable by llama.cpp"
     elif not downloadable_groups:
-        reason = "В репозитории нет скачиваемых весов для llama.cpp или Strata (только вспомогательные файлы)"
+        reason = "No downloadable files for llama.cpp or Strata found (only auxiliary files)"
     row.update({"sha": m.get("sha") or "", "arch": gg.get("architecture") or "",
                 "context_length": gg.get("context_length") or 0,
                 "gguf_total": gg.get("total") or 0,
@@ -333,33 +346,11 @@ def detail(repo):
                 "mmproj_files": [{"name": f["name"], "size": f["size"]} for f in files if f["mmproj"]],
                 "draft_files": [{"name": f["name"], "size": f["size"]} for f in files if f["draft"]],
                 "url": HF_WEB + "/" + repo})
-    row["downloadable_kind"] = downloadable_kind(row)
-    row["downloadable"] = row["downloadable_kind"] in ("llama.cpp", "strata")
+    row["downloadable_kind"] = "llama.cpp" if has_runnable_gguf else ("strata" if bool(packs) or has_strata else "")
+    # keep deterministic: strata packs are downloadable as strata; gguf groups as llama.cpp
+    row["downloadable"] = bool(downloadable_groups)
     return row
 
-
-def fit_hint(size, vram, ram, kv_est=0):
-    """Оценка «влезет ли квант на эту машину». Возвращает (ключ, подпись, тон).
-
-    kv_est - оценка KV-кэша на целевом контексте (для локальных считается по
-    заголовку GGUF в slate.py; для удалённых - эвристика в api_catalog_model)."""
-    size = size or 0
-    need = size + (kv_est or 0)
-    if vram and size and need <= vram * 0.92:
-        return ("vram", "Полностью в VRAM", "ok")
-    if ram and size and need <= ram * 0.80:
-        return ("ram", "Частично на GPU, остальное - RAM", "warn")
-    if ram and size and need <= ram * 1.6:
-        return ("mmap", "Больше RAM: только mmap-стриминг, медленно", "warn")
-    return ("big", "Слишком велика для этой машины", "err")
-
-
-def kv_estimate(size, ctx=32768):
-    """Грубая оценка KV (q8_0) по размеру весов для удалённых моделей: ~1.8e-6 байт/токен/байт."""
-    return (size or 0) * 1.8e-6 * (ctx or 0)
-
-
-# ---------------------------------------------------------------- локальные
 
 def scan_local(models_dir, weights_cls=None, active_path=""):
     """Сканирование models_dir: *.gguf группируются по серии, сплит считается одной моделью.

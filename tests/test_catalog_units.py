@@ -57,6 +57,21 @@ def test_detail_gguf_repo_is_runnable():
     assert d["engine"] == "llama.cpp"
     assert [g["series"] for g in d["groups"]] == ["Model-Q4_K_M.gguf"]
 
+def test_detail_mixed_repo_keeps_gguf_runnable_and_strata_downloadable():
+    fake = {"id": "acme/Mixed-Strata-GGUF", "siblings": [
+        {"rfilename": "Model-Q4_K_M.gguf", "size": 4_000_000_000},
+        {"rfilename": "Model.strata", "size": 1_000_000_000},
+    ], "gguf": {"architecture": "llama"}}
+
+    d = _with_fake_json(fake, lambda: catalog.detail("acme/Mixed-Strata-GGUF"))
+    assert d["runnable"] is True
+    assert d["downloadable"] is True
+    assert d["engine"] == "llama.cpp"
+    kinds = {(g["series"], g.get("kind"), g.get("engine"), g.get("runnable")) for g in d["groups"]}
+    assert ("Model-Q4_K_M.gguf", "llama.cpp", "llama.cpp", True) in kinds
+    assert ("Model.strata", "strata", "strata", False) in kinds
+    assert [p["name"] for p in d["strata_packs"]] == ["Model.strata"]
+
 
 def test_scan_local_marks_ple():
     with tempfile.TemporaryDirectory() as tmp:
