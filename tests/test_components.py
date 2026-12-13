@@ -1,0 +1,554 @@
+# tests/test_components.py
+"""Task 9: раздел «Установка/обновление компонентов».
+
+Проверяем без реальной сети/установок:
+- сравнение версий (bXXXX, semver, python +build), пины и их fallback;
+- скачивание/проверка SHA256/digest и распаковка zip/tar.gz (включая strip_root
+  и защиту от path traversal);
+- пробы installed (llama --version, python.path, пакеты, git/zip);
+- latest-чекеры на фейковом JSON GitHub/PyPI и TTL кэша;
+- глобальный лок установки и 409 load_model во время установки движка;
+- сборку pip-команды и отказ самообновления Slate (Task 10);
+- структурные проверки роутов, UI-карточки и i18n-ключей.
+"""
+import hashlib
+import io
+import json
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "monitor"))
+import slate_components as components  # noqa: E402
+import slate  # noqa: E402
+
+PINS = json.loads((ROOT / "installer" / "pins.json").read_text(encoding="utf-8"))
+
+
+def _zip_bytes(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _tar_bytes(files):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in files.items():
+            raw = data.encode("utf-8") if isinstance(data, str) else data
+            info = tarfile.TarInfo(name)
+            info.size = len(raw)
+            tf.addfile(info, io.BytesIO(raw))
+    return buf.getvalue()
+
+
+def _write_pins(tmp, data=None):
+    inst = Path(tmp) / "installer"
+    inst.mkdir(parents=True, exist_ok=True)
+    (inst / "pins.json").write_text(json.dumps(data or PINS), encoding="utf-8")
+
+
+def _wait_job(job_id, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        job = components.JOBS.get(job_id)
+        if job and job.get("status") in ("done", "failed"):
+            return job
+        time.sleep(0.02)
+    return components.JOBS.get(job_id)
+
+
+# ---------------------------------------------------------------- версии/пины
+
+def test_fallback_pins_mirror_installer_pins():
+    for comp in ("llama", "python", "strata"):
+        fallback = components.FALLBACK_PINS[comp]
+        real = PINS[comp]
+        assert fallback["version"] == real["version"], comp
+        assert fallback["artifacts"] == real["artifacts"], comp
+        for key in ("cuda", "engine", "optional"):
+            assert fallback.get(key) == real.get(key), (comp, key)
+
+
+def test_pins_merge_and_home_pins():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-pins-") as tmp:
+        _write_pins(tmp, {"python": {"version": "3.13.20"}})
+        got = components.pins(home=tmp)
+        assert got["python"]["version"] == "3.13.20", got["python"]
+        assert got["python"]["artifacts"], "артефакты python должны остаться из fallback"
+        assert got["llama"]["version"] == PINS["llama"]["version"]
+    with tempfile.TemporaryDirectory(prefix="slate-comp-pins2-") as tmp:
+        # HOME/pins.json — второй допустимый путь
+        (Path(tmp) / "pins.json").write_text(json.dumps({"strata": {"version": "9.9.9"}}),
+                                              encoding="utf-8")
+        got = components.pins(home=tmp)
+        assert got["strata"]["version"] == "9.9.9"
+        assert got["strata"]["artifacts"], "артефакты strata из fallback"
+
+
+def test_version_compare_builds_semver_and_python_build():
+    assert components.compare_versions("b13146", "b13146") == 0
+    assert components.compare_versions("b13146", "b13200") == -1
+    assert components.compare_versions("b13200", "b13146") == 1
+    assert components.compare_versions("0.2.9", "0.2.30") == -1
+    assert components.compare_versions("3.13.9", "3.13.18") == -1
+    assert components.compare_versions("3.13.18+20261211", "3.13.18+20261210") == 1
+    # установленный python не печатает +build: сравниваем базу
+    assert components.compare_versions("3.13.18", "3.13.18+20261211") == 0
+    assert components.compare_versions("мусор", "b13146") is None
+    assert components.compare_versions("1.0.0", "2.0.0") == -1
+
+
+def test_component_status_values():
+    assert components.component_status("", installed=False) == "missing"
+    assert components.component_status("b13146", "b13146", "") == "installed"
+    assert components.component_status("b13146", "b13146", "b13200") == "update-available"
+    assert components.component_status("b13200", "b13146", "b13200") == "up-to-date"
+    assert components.component_status("b13000", "b13146", "") == "update-available"
+
+
+# ---------------------------------------------------------------- скачивание
+
+def test_fetch_verified_sha_and_zip_extract():
+    data = _zip_bytes({"llama-server.exe": b"fake", "README.txt": "stock"})
+    sha = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="slate-comp-dl-") as tmp:
+        cache = Path(tmp) / "cache"
+        dest = Path(tmp) / "bin"
+
+        def download(url, path):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(data)
+
+        orig = components._download
+        components._download = download
+        try:
+            got = components.download_verify_extract(
+                "https://example.invalid/llama.zip", sha256="sha256:" + sha,
+                dest=str(dest), cache_dir=str(cache), archive="llama.zip")
+        finally:
+            components._download = orig
+        assert Path(got) == dest
+        assert (dest / "llama-server.exe").read_bytes() == b"fake"
+        assert (cache / "llama.zip").is_file()
+
+
+def test_fetch_verified_sha_mismatch_removes_archive():
+    data = _zip_bytes({"a.txt": b"ok"})
+    good = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="slate-comp-bad-") as tmp:
+        cache = Path(tmp) / "cache"
+
+        def download(url, path):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(b"corrupted")
+
+        orig = components._download
+        components._download = download
+        try:
+            components.fetch_verified("https://example.invalid/x.zip", sha256=good,
+                                      cache_dir=str(cache), archive="x.zip")
+            raise AssertionError("битый архив должен упасть")
+        except RuntimeError as exc:
+            assert "sha256" in str(exc).lower(), exc
+        finally:
+            components._download = orig
+        assert not (cache / "x.zip").exists(), "битый архив должен быть удалён"
+
+
+def test_fetch_verified_uses_cache_without_download():
+    data = _zip_bytes({"a.txt": b"ok"})
+    sha = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="slate-comp-cache-") as tmp:
+        cache = Path(tmp) / "cache"
+        cache.mkdir()
+        (cache / "x.zip").write_bytes(data)
+
+        def no_download(url, path):
+            raise AssertionError("кэш есть — скачивание не нужно")
+
+        orig = components._download
+        components._download = no_download
+        try:
+            got = components.fetch_verified("https://example.invalid/x.zip", sha256=sha,
+                                            cache_dir=str(cache), archive="x.zip")
+        finally:
+            components._download = orig
+        assert Path(got) == cache / "x.zip"
+
+
+def test_tar_extract_strip_python_root():
+    data = _tar_bytes({"python/python.exe": b"fake", "python/Lib/os.py": b"# os"})
+    sha = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="slate-comp-tar-") as tmp:
+        cache = Path(tmp) / "cache"
+        stage = Path(tmp) / "runtime" / "python"
+
+        def download(url, path):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(data)
+
+        orig = components._download
+        components._download = download
+        try:
+            components.download_verify_extract(
+                "https://example.invalid/py.tar.gz", sha256=sha, dest=str(stage),
+                cache_dir=str(cache), archive="py.tar.gz", strip_root="python")
+        finally:
+            components._download = orig
+        assert (stage / "python.exe").is_file()
+        assert (stage / "Lib" / "os.py").is_file()
+        assert not (stage / "python").exists()
+
+
+def test_extract_rejects_path_traversal():
+    data = _zip_bytes({"../evil.txt": b"bad"})
+    with tempfile.TemporaryDirectory(prefix="slate-comp-evil-") as tmp:
+        src = Path(tmp) / "evil.zip"
+        src.write_bytes(data)
+        try:
+            components.extract_archive(str(src), str(Path(tmp) / "out"))
+            raise AssertionError("path traversal должен быть отклонён")
+        except RuntimeError as exc:
+            assert "небезопасный" in str(exc), exc
+
+
+# ---------------------------------------------------------------- пробы
+
+def test_llama_probe_parses_version():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-llama-") as tmp:
+        exe = Path(tmp) / "bin" / "llama-server.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"fake")
+        orig = components._cmd
+        components._cmd = lambda args, timeout=10: (0, "llama-server version b13146 (abcdef)\n")
+        try:
+            got = components.probe_llama(home=tmp)
+        finally:
+            components._cmd = orig
+        assert got["installed"] is True
+        assert got["version"] == "b13146", got
+        assert got["exe"] == str(exe)
+
+
+def test_python_probe_uses_python_path():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-py-") as tmp:
+        exe = Path(tmp) / "custom" / "python.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"fake")
+        (Path(tmp) / "python.path").write_text(str(exe) + "\n", encoding="utf-8")
+        orig = components._cmd
+        components._cmd = lambda args, timeout=10: (0, "Python 3.13.18")
+        try:
+            got = components.probe_python(home=tmp)
+        finally:
+            components._cmd = orig
+        assert got["exe"] == str(exe), got
+        assert got["version"] == "3.13.18", got
+
+
+def test_packages_probe_and_latest_merge():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-pkg-") as tmp:
+        orig = components._pkg_version
+        components._pkg_version = lambda dist: {"pystray": "0.19.5", "Pillow": "11.0.0",
+                                                "psutil": "6.0.0", "nvidia-ml-py": "12.0.0"}.get(dist, "")
+        try:
+            probe = components.probe_packages(home=tmp)
+            assert probe["count"] == 4 and probe["total"] == 4, probe
+            entry = {"checked_at": time.time(),
+                     "packages": {"pystray": "0.20.0", "Pillow": "11.0.0",
+                                  "psutil": "6.0.0", "nvidia-ml-py": "12.0.0"}, "error": ""}
+            rows, updates = components._merge_packages(probe, entry)
+        finally:
+            components._pkg_version = orig
+        assert updates == 1, rows
+        assert any(r["update"] and r["name"] == "pystray" for r in rows), rows
+
+
+def test_slate_probe_zip_and_git():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-slate-") as tmp:
+        assert components.probe_slate(home=tmp)["version"] == "zip"
+        (Path(tmp) / ".git").mkdir()
+        orig = components._cmd
+        components._cmd = lambda args, timeout=10: (0, "abc1234\n")
+        try:
+            got = components.probe_slate(home=tmp)
+        finally:
+            components._cmd = orig
+        assert got["version"] == "git abc1234", got
+
+
+# ---------------------------------------------------------------- latest/кэш
+
+def test_latest_github_and_digest():
+    assets = [{"name": "llama-b13200-bin-win-cuda-13.5-x64.zip",
+               "browser_download_url": "https://example.invalid/llama.zip",
+               "size": 10, "digest": "sha256:" + "a" * 64},
+              {"name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+               "browser_download_url": "https://example.invalid/cudart.zip",
+               "size": 5, "digest": ""}]
+
+    def fake(url):
+        if "ggml-org/llama.cpp" in url:
+            return {"tag_name": "b13200", "assets": assets}
+        if "python-build-standalone" in url:
+            return {"tag_name": "20261212", "assets": [
+                {"name": "cpython-3.13.18+20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
+                 "browser_download_url": "https://example.invalid/py1.tar.gz", "digest": "sha256:1"},
+                {"name": "cpython-3.13.19+20261212-x86_64-pc-windows-msvc-install_only.tar.gz",
+                 "browser_download_url": "https://example.invalid/py2.tar.gz", "digest": "sha256:2"},
+                {"name": "cpython-3.14.0+20261212-x86_64-pc-windows-msvc-install_only.tar.gz",
+                 "browser_download_url": "https://example.invalid/py3.tar.gz", "digest": "sha256:3"}]}
+        raise AssertionError("неожиданный URL: " + url)
+
+    orig = components._get_json
+    components._get_json = fake
+    try:
+        llama = components.check_latest("llama")
+        py = components.check_latest("python")
+    finally:
+        components._get_json = orig
+    assert llama["version"] == "b13200", llama
+    assert llama["assets"][0]["url"].endswith("llama.zip")
+    assert components._digest_sha(llama["assets"][0]["digest"]) == "a" * 64
+    # тот же minor 3.13 и самая новая сборка; 3.14 не тащим
+    assert py["version"] == "3.13.19+20261212", py
+    assert py["assets"][0]["name"].startswith("cpython-3.13.19")
+
+
+def test_latest_rate_limit_is_graceful():
+    import urllib.error
+
+    def fake(url):
+        raise urllib.error.HTTPError(url, 403, "rate limit", None, None)
+
+    orig = components._get_json
+    components._get_json = fake
+    try:
+        got = components.check_latest("llama")
+    finally:
+        components._get_json = orig
+    assert got["version"] == "" and got["error"], got
+    assert "rate limit" in got["error"].lower(), got
+
+
+def test_cache_ttl():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-cachettl-") as tmp:
+        path = Path(tmp) / "monitor" / "components-state.json"
+        path.parent.mkdir(parents=True)
+        state = {"latest": {"llama": {"version": "b99999", "checked_at": time.time(),
+                                      "assets": [], "error": ""}}}
+        path.write_text(json.dumps(state), encoding="utf-8")
+        assert components.cached_latest("llama", home=tmp)["version"] == "b99999"
+        got = components.list_components(home=tmp)
+        llama = [x for x in got["components"] if x["id"] == "llama"][0]
+        assert llama["latest_version"] == "b99999", llama
+        # протухло — latest больше не показываем, но старые данные доступны для install
+        state["latest"]["llama"]["checked_at"] = time.time() - components.CACHE_TTL - 60
+        path.write_text(json.dumps(state), encoding="utf-8")
+        assert components.cached_latest("llama", home=tmp) == {}
+        assert components.cached_latest("llama", home=tmp, fresh=False)["version"] == "b99999"
+        got = components.list_components(home=tmp)
+        llama = [x for x in got["components"] if x["id"] == "llama"][0]
+        assert llama["latest_version"] == "", llama
+
+
+def test_check_job_writes_cache():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-check-") as tmp:
+        orig = components.check_latest
+        components.check_latest = lambda comp, home=None: {
+            "version": "b13200" if comp == "llama" else "1.0.0",
+            "assets": [], "error": ""}
+        try:
+            started = components.start_check(["llama"], home=tmp)
+            assert started.get("ok"), started
+            job = _wait_job(started["job"])
+        finally:
+            components.check_latest = orig
+        assert job and job["status"] == "done", job
+        cache = components.load_cache(home=tmp)
+        assert cache["latest"]["llama"]["version"] == "b13200", cache
+
+
+# ---------------------------------------------------------------- установка/лок
+
+def test_install_lock_and_load_model_409():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-lock-") as tmp:
+        _write_pins(tmp)
+        components.JOBS.clear()
+        components._ACTIVE["install"] = ""
+        started = threading.Event()
+        release = threading.Event()
+        orig = components._install_worker
+
+        def blocker(job, comp, target, home):
+            components._set_job(job, progress=5, message="работаю")
+            started.set()
+            release.wait(5)
+            components._set_job(job, progress=100, message="готово", status="done")
+            with components._INSTALL_LOCK:
+                if components._ACTIVE.get("install") == job["id"]:
+                    components._ACTIVE["install"] = ""
+
+        components._install_worker = blocker
+        try:
+            first = components.start_install("llama", "pinned", home=tmp)
+            assert first.get("ok"), first
+            assert started.wait(3), "job не стартовал"
+            second = components.start_install("strata", "pinned", home=tmp)
+            assert second.get("busy"), second
+            assert "идёт установка компонента" in second["error"], second
+            assert components.engine_job_running() is not None
+            res = slate.load_model(r"C:\nope\model.gguf", confirm=True)
+            assert res.get("code") == 409, res
+            assert "идёт установка компонента" in res["error"], res
+            release.set()
+            assert _wait_job(first["job"])["status"] == "done"
+            assert components.engine_job_running() is None
+        finally:
+            components._install_worker = orig
+            release.set()
+            components.JOBS.clear()
+            components._ACTIVE["install"] = ""
+
+
+def test_pinned_install_requires_sha256():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-nosha-") as tmp:
+        bad = json.loads(json.dumps(PINS))
+        bad["llama"]["artifacts"] = [dict(bad["llama"]["artifacts"][0], sha256="")]
+        _write_pins(tmp, bad)
+        components.JOBS.clear()
+        components._ACTIVE["install"] = ""
+        got = components.start_install("llama", "pinned", home=tmp)
+        assert got.get("error") and "sha256" in got["error"], got
+
+
+def test_latest_install_requires_check_and_warns_without_digest():
+    components.JOBS.clear()
+    with tempfile.TemporaryDirectory(prefix="slate-comp-latest-") as tmp:
+        _write_pins(tmp)
+        got = components.start_install("llama", "latest", home=tmp)
+        assert got.get("error") and "проверьте обновление" in got["error"], got
+        job = {"id": "j", "log": []}
+        components._warn_unverified(job, [{"name": "llama-x.zip", "sha256": ""}])
+        assert "SHA256" in job.get("warning", ""), job
+        assert any("целостность не проверена" in x for x in job["log"]), job
+
+
+def test_slate_install_disabled():
+    got = components.start_install("slate", "latest")
+    assert got.get("error") and "Task 10" in got["error"], got
+
+
+def test_pip_command_building():
+    cmd = components.pip_command(r"C:\py\python.exe", upgrade=False)
+    assert cmd[:4] == [r"C:\py\python.exe", "-m", "pip", "install"], cmd
+    assert "--upgrade" not in cmd
+    assert cmd[4:] == [p["dist"] for p in components.PACKAGES], cmd
+    cmd = components.pip_command(r"C:\py\python.exe", upgrade=True)
+    assert cmd[4] == "--upgrade" and cmd[5:] == [p["dist"] for p in components.PACKAGES], cmd
+
+
+def test_install_packages_builds_pip_command():
+    with tempfile.TemporaryDirectory(prefix="slate-comp-pip-") as tmp:
+        orig_probe = components.probe_python
+        orig_cmd = components._cmd
+        seen = {}
+
+        def fake_cmd(args, timeout=10):
+            seen["args"] = args
+            return 0, "Successfully installed"
+
+        components.probe_python = lambda home=None: {"installed": True, "version": "3.13.18",
+                                                     "exe": r"C:\py\python.exe"}
+        components._cmd = fake_cmd
+        try:
+            job = {"id": "pip", "log": []}
+            info = components._install_packages(job, "latest", home=tmp)
+        finally:
+            components.probe_python = orig_probe
+            components._cmd = orig_cmd
+        assert seen["args"][:5] == [r"C:\py\python.exe", "-m", "pip", "install", "--upgrade"], seen
+        assert info["command"] == seen["args"]
+
+
+# ---------------------------------------------------------------- структура
+
+def test_routes_and_load_guard_registered():
+    src = (ROOT / "monitor" / "slate.py").read_text(encoding="utf-8")
+    for token in ('"/api/components"', '"/api/components/check"',
+                  '"/api/components/install"', '"/api/components/jobs/"',
+                  "def api_components_check", "def api_components_install"):
+        assert token in src, token
+    assert "components.engine_job_running()" in src
+    assert "идёт установка компонента" in src
+    # compat-роут Strata остаётся
+    assert '"/api/provider/install"' in src
+
+
+def test_api_components_shape():
+    got = slate.api_components()
+    ids = [x["id"] for x in got["components"]]
+    assert ids == ["llama", "strata", "python", "packages", "slate"], ids
+    for item in got["components"]:
+        for key in ("id", "title", "desc", "installed", "installed_version",
+                    "pinned_version", "latest_version", "status", "notes"):
+            assert key in item, (item["id"], key)
+    slate_item = [x for x in got["components"] if x["id"] == "slate"][0]
+    assert slate_item["update_disabled"] is True
+    assert "Task 10" in slate_item["update_note"]
+
+
+def test_setup_ui_components_card():
+    html = (ROOT / "monitor" / "web" / "setup.html").read_text(encoding="utf-8")
+    js = (ROOT / "monitor" / "web" / "setup.js").read_text(encoding="utf-8")
+    assert 'id="components-card"' in html
+    assert 'id="components-list"' in html
+    assert 'id="comp-dlg"' in html
+    assert html.index('id="components-card"') > html.index('id="wiz-4"'), \
+        "карточка компонентов должна идти после шагов мастера"
+    assert html.index('id="components-card"') > html.index("</ol>"), \
+        "карточка компонентов не должна быть внутри шагов wizard"
+    for token in ("api/components", "api/components/check", "api/components/install",
+                  "api/components/jobs/", "data-install", "data-check", "comp-dlg"):
+        assert token in js, token
+    # кнопки движка не возвращаем
+    for bad in ("data-engine-start", "data-engine-stop", "data-engine-restart"):
+        assert bad not in html and bad not in js, bad
+
+
+def test_i18n_keys_for_components():
+    i18n = (ROOT / "monitor" / "web" / "i18n.js").read_text(encoding="utf-8")
+    keys = [
+        "Установка/обновление компонентов",
+        "Установка/обновление",
+        "Проверяем компоненты…",
+        "установлено", "не установлено", "есть обновление", "актуально",
+        "не удалось проверить",
+        "Установить", "Переустановить", "Обновить компонент", "Обновить пакеты",
+        "Обновить до", "Проверить обновление",
+        "самообновление подключается отдельно (Task 10)",
+        "Подтвердите установку", "Установка компонента", "Отмена",
+        "Движок будет остановлен, bin/ сохранится в bin.backup-<ts>.",
+        "Strata будет остановлена, tools/strata сохранится в backup.",
+        "Python будет заменён; если он используется Slate, обновление применится при перезапуске (Task 10).",
+        "Пакеты будут установлены через pip. Трей перезапустится.",
+        "Официальные релизы: пин-сборки сверяются по SHA256. Движок останавливается только при обновлении llama.cpp; Slate обновляется без остановки движка.",
+    ]
+    for key in keys:
+        assert ('"%s"' % key) in i18n, "нет i18n-ключа: " + key
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok", name)
+    print("COMPONENTS TESTS OK")

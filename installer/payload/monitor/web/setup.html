@@ -141,6 +141,12 @@
         <button type="button" class="btn solid" id="apply-rec">Скачать и настроить</button>
       </div>
     </section>
+
+    <section class="card" id="components-card">
+      <h3>Установка/обновление компонентов</h3>
+      <p class="note" style="margin-bottom:12px">Официальные релизы: пин-сборки сверяются по SHA256. Движок останавливается только при обновлении llama.cpp; Slate обновляется без остановки движка.</p>
+      <div id="components-list"><p class="note">Проверяем компоненты…</p></div>
+    </section>
   </div>
 </main>
 
@@ -156,6 +162,16 @@
     <div class="price-foot"><span class="price-msg" id="apply-msg"></span><span class="grow"></span>
       <button type="button" class="price-ghost" id="apply-no">Отмена</button>
       <button type="submit" class="price-save" id="apply-yes">Скачать и настроить</button></div>
+  </form>
+</dialog>
+
+<dialog id="comp-dlg" class="price">
+  <form method="dialog">
+    <div class="price-head"><h3 id="comp-dlg-title">Подтвердите установку</h3></div>
+    <p class="note" id="comp-dlg-msg" style="padding:14px 18px;margin:0;white-space:pre-line"></p>
+    <div class="price-foot"><span class="price-msg" id="comp-dlg-status"></span><span class="grow"></span>
+      <button type="button" class="price-ghost" id="comp-dlg-no">Отмена</button>
+      <button type="button" class="price-save" id="comp-dlg-yes">Установить</button></div>
   </form>
 </dialog>
 

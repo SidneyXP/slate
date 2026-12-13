@@ -517,8 +517,197 @@ $("#apply-form").addEventListener("submit", async e => {
 $("#apply-no").onclick = () => $("#apply-dlg").close();
 $("#apply-dlg").onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
 
+/* ---- установка/обновление компонентов (Task 9) ---- */
+const COMP = { items: [], busy: false, run: 0, pending: null };
+
+function compBadge(it) {
+  if (it.status === "missing") return `<span class="badge">не установлено</span>`;
+  if (it.status === "update-available") return `<span class="badge warn">есть обновление</span>`;
+  if (it.status === "up-to-date") return `<span class="badge ok">актуально</span>`;
+  if (it.status === "unknown") return `<span class="badge err" title="${esc(it.latest_error || "")}">не удалось проверить</span>`;
+  return `<span class="badge ok">установлено</span>`;
+}
+
+function compLatestBadge(it) {
+  if (it.latest_error && !it.latest_version && !it.packages_updates) {
+    return `<span class="badge err" title="${esc(it.latest_error)}">не удалось проверить</span>`;
+  }
+  if (it.id === "packages") {
+    if (it.packages_updates) return `<span class="badge warn"><span>обновления</span>: ${esc(String(it.packages_updates))}</span>`;
+    if (it.latest_checked) return `<span class="badge ok">актуально</span>`;
+    return "";
+  }
+  if (it.latest_version) {
+    const cls = it.status === "update-available" ? "warn" : "";
+    return `<span class="badge ${cls}" title="последняя версия"><span>доступно</span> <b style="font-weight:600">${esc(it.latest_version)}</b></span>`;
+  }
+  if (it.latest_error) return `<span class="badge err" title="${esc(it.latest_error)}">не удалось проверить</span>`;
+  return "";
+}
+
+function compInstallButton(it) {
+  if (it.update_disabled) {
+    return `<button type="button" class="btn small" disabled title="${esc(it.update_note || "самообновление подключается отдельно (Task 10)")}">Обновить компонент</button>`;
+  }
+  const newer = it.status === "update-available" && (it.latest_version || it.packages_updates);
+  const target = newer ? "latest" : "pinned";
+  const partialPkgs = it.id === "packages" && it.packages_installed < it.packages_total;
+  let label;
+  if (!it.installed || partialPkgs) label = "Установить";
+  else if (it.id === "packages") label = "Обновить пакеты";
+  else if (newer && it.latest_version) label = `<span>Обновить до</span> <b>${esc(it.latest_version)}</b>`;
+  else label = "Переустановить";
+  const dis = COMP.busy ? " disabled" : "";
+  return `<button type="button" class="btn small solid" data-install="${esc(it.id)}" data-target="${target}"${dis}>${label}</button>`;
+}
+
+function renderComponents() {
+  const box = $("#components-list");
+  if (!COMP.items.length) {
+    box.innerHTML = `<p class="note">Проверяем компоненты…</p>`;
+    return;
+  }
+  box.innerHTML = COMP.items.map(it => {
+    const ver = it.installed
+      ? `<span class="badge ok">установлено</span> <b style="font-family:var(--font-mono);font-size:12.5px">${esc(it.installed_version || "—")}</b>`
+      : `<span class="badge">не установлено</span>`;
+    const pin = it.pinned_version
+      ? `<span class="badge"><span>пин</span>&nbsp;<b style="font-weight:600">${esc(it.pinned_version)}</b></span>` : "";
+    const desc = [it.desc].concat(it.notes || []).filter(Boolean).join(" · ");
+    const dis = COMP.busy ? " disabled" : "";
+    return `<div class="dl-row" data-comp="${esc(it.id)}">
+      <div style="min-width:0">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <b>${esc(it.title)}</b>${ver}${compBadge(it)}${compLatestBadge(it)}${pin}
+        </div>
+        <div class="note" style="margin-top:3px">${esc(desc)}</div>
+        <div class="note" id="comp-job-${esc(it.id)}" style="margin-top:6px" hidden></div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;justify-content:flex-end">
+        ${compInstallButton(it)}
+        <button type="button" class="btn small ghost" data-check="${esc(it.id)}"${dis}>Проверить обновление</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function compJobLine(id, job) {
+  const el = document.getElementById("comp-job-" + id);
+  if (!el) return;
+  const pct = Math.max(0, Math.min(100, Number(job.progress) || 0));
+  const bad = job.status === "failed";
+  const text = (job.message || "") + (job.error ? " — " + job.error : "");
+  el.hidden = false;
+  el.innerHTML = `<span class="bar4" style="display:block;margin-bottom:5px"><i style="width:${pct}%"></i></span>`
+    + `<span style="color:${bad ? "var(--err)" : "var(--fg-3)"}">${esc(text)}</span>`;
+}
+
+function compSetBusy(on) {
+  COMP.busy = !!on;
+  document.querySelectorAll("#components-list [data-install], #components-list [data-check]").forEach(b => {
+    if (COMP.busy) b.disabled = true;
+  });
+}
+
+async function compPoll(jobId, compId) {
+  const run = ++COMP.run;
+  compSetBusy(true);
+  let finalJob = null;
+  try {
+    for (;;) {
+      const job = await apiJson("api/components/jobs/" + encodeURIComponent(jobId));
+      if (run !== COMP.run) return;
+      compJobLine(compId || job.component || "", job);
+      if (job.status === "done" || job.status === "failed") { finalJob = job; break; }
+      await new Promise(r => setTimeout(r, 700));
+    }
+  } catch (e) {
+    if (run === COMP.run) foot("Задача компонента: " + e.message, false);
+  }
+  if (run !== COMP.run) return;
+  COMP.busy = false;
+  await loadComponents();
+  if (finalJob && finalJob.status === "failed") compJobLine(compId || finalJob.component || "", finalJob);
+}
+
+async function loadComponents() {
+  try {
+    const d = await apiJson("api/components");
+    COMP.items = d.components || [];
+    COMP.busy = !!d.busy;
+    renderComponents();
+    if (d.busy && d.job && d.job.id) compPoll(d.job.id, d.job.component);
+  } catch (e) {
+    $("#components-list").innerHTML = `<p class="note" style="color:var(--err)">Не удалось получить компоненты: ${esc(e.message)}</p>`;
+  }
+}
+
+async function compCheck(id) {
+  compSetBusy(true);
+  try {
+    const res = await apiJson("api/components/check", postJson({ id }));
+    await compPoll(res.job, id);
+  } catch (e) {
+    foot("Проверка обновлений: " + e.message, false);
+    COMP.busy = false;
+    renderComponents();
+  }
+}
+
+function compConfirmHtml(it, target) {
+  const head = `<div><span>Установка/обновление</span>: <b>${esc(it.title)}</b></div>`;
+  const latestNote = target === "latest"
+    ? "GitHub может не отдать digest ассета: тогда целостность latest-сборки не проверяется (будет предупреждение в задаче)."
+    : "Пин-сборка сверяется по SHA256 из installer/pins.json.";
+  let lines = [];
+  if (it.id === "llama") lines = ["Движок будет остановлен, bin/ сохранится в bin.backup-<ts>.", latestNote];
+  else if (it.id === "strata") lines = ["Strata будет остановлена, tools/strata сохранится в backup.", latestNote];
+  else if (it.id === "python") lines = ["Python будет заменён; если он используется Slate, обновление применится при перезапуске (Task 10).", latestNote];
+  else if (it.id === "packages") lines = ["Пакеты будут установлены через pip. Трей перезапустится."];
+  return head + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
+}
+
+function compOpenDialog(id, target) {
+  const it = COMP.items.find(x => x.id === id);
+  if (!it) return;
+  COMP.pending = { id, target: target === "latest" ? "latest" : "pinned" };
+  $("#comp-dlg-title").textContent = "Установка компонента";
+  $("#comp-dlg-msg").innerHTML = compConfirmHtml(it, COMP.pending.target);
+  $("#comp-dlg-status").textContent = "";
+  $("#comp-dlg-yes").textContent = COMP.pending.target === "latest" ? "Обновить компонент" : "Установить";
+  $("#comp-dlg").showModal();
+}
+
+$("#components-list").addEventListener("click", e => {
+  const chk = e.target.closest("[data-check]");
+  if (chk) { compCheck(chk.dataset.check); return; }
+  const ins = e.target.closest("[data-install]");
+  if (!ins || ins.disabled) return;
+  compOpenDialog(ins.dataset.install, ins.dataset.target);
+});
+
+$("#comp-dlg-yes").onclick = async () => {
+  if (!COMP.pending) return;
+  const yes = $("#comp-dlg-yes");
+  const { id, target } = COMP.pending;
+  try {
+    yes.disabled = true;
+    $("#comp-dlg-status").textContent = "Запускаем установку…";
+    const res = await apiJson("api/components/install", postJson({ id, target, confirm: true }));
+    $("#comp-dlg").close();
+    await compPoll(res.job, id);
+  } catch (e) {
+    $("#comp-dlg-status").textContent = "Ошибка: " + e.message;
+  } finally {
+    yes.disabled = false;
+  }
+};
+$("#comp-dlg-no").onclick = () => $("#comp-dlg").close();
+$("#comp-dlg").onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
+
 $("#host").textContent = location.host;
 
 loadProfile().then(loadLocalPicks);
+loadComponents();
 
 
