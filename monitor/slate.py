@@ -2125,20 +2125,46 @@ def model_path_problem(path):
 
 
 def restart_engine(dry_run=False):
-    """Перезапуск llama-server через боевой start-engine.bat (WMI - вне дерева процессов Slate).
+    """Запуск/перезапуск llama-server из сохранённых настроек Slate.
 
-    Slate при этом не трогаем: он продолжит проксировать, когда движок встанет.
-    Реальный запуск - только по явному confirm из страницы Settings."""
-    bat = APP["conf"]["start_bat"]
+    Источник правды — сохранённые настройки (draft/bat fallback), а не ручной
+    запуск bat. start-engine.bat остаётся артефактом/ручным fallback, но не
+    используется как control-plane запуск.
+    """
+    conf = APP["conf"]
+    bat = conf["start_bat"]
     cur = engine_settings.current_from_process()
     plan = {"bat": bat, "old_pid": cur["pid"] if cur else None, "dry_run": bool(dry_run)}
-    if dry_run:
-        return plan
-    up_port = str(APP["conf"]["upstream_port"])
+    up_port = str(conf["upstream_port"])
     if cur and cur.get("port") and cur["port"] != up_port:
-        plan["error"] = ("запущен llama-server на порту %s, а Slate проксирует на %s - "
-                         "это чужой/тестовый движок (fitprobe?), его не трогаем"
+        plan["error"] = ("Запущен llama-server на порту %s, а Slate управляет %s - "
+                         "это чужой/тестовый процесс (fitprobe?), его не трогаем"
                          % (cur["port"], up_port))
+        return plan
+    values = launch_values()
+    if not values:
+        plan["error"] = "Нет сохранённых настроек запуска: сначала сохраните/примените настройки"
+        return plan
+    exe = conf.get("engine_exe") or engine_settings.EXE_DEFAULT
+    launch = engine_settings.build_launch(values, exe=exe)
+    argv = launch["argv"]
+    plan["command"] = launch["command"]
+    plan["argv"] = argv
+    plan["exe"] = exe
+    plan["values_source"] = "draft" if draft_values() else "bat"
+    model = str(values.get("model") or "").strip()
+    hf_repo = str(values.get("hf_repo") or "").strip()
+    if not hf_repo and not model:
+        plan["error"] = "В настройках запуска не выбрана модель (--model/--hf-repo)"
+        return plan
+    if not hf_repo and model and not os.path.isfile(model):
+        plan["error"] = "Файл модели из настроек не найден: %s" % model
+        return plan
+    if not os.path.isfile(exe):
+        plan["error"] = "Не найден llama-server.exe: %s" % exe
+        return plan
+    if dry_run:
+        plan["ok"] = True
         return plan
     if cur and cur.get("pid"):
         import psutil
@@ -2148,17 +2174,20 @@ def restart_engine(dry_run=False):
             proc.wait(timeout=8)
         except Exception:
             proc.kill()
-    # скрытый запуск: pythonw + CREATE_NO_WINDOW (как в llama-tray), без окна cmd на рабочем столе
-    import shutil
-    pythonw = shutil.which("pythonw") or os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine-start.pyw")
-    ps = ("$a=@{CommandLine='\"%s\" \"%s\" \"%s\"';CurrentDirectory='C:\\llama'};"
-          "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $a;"
-          "Write-Output $r.ReturnValue" % (pythonw, launcher, bat))
-    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                         capture_output=True, text=True, timeout=30)
-    plan["wmi"] = (out.stdout or "").strip()
-    plan["wmi_err"] = (out.stderr or "").strip()[:300]
+    popen_kwargs = {
+        "cwd": HOME,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    try:
+        child = subprocess.Popen(argv, **popen_kwargs)
+        plan["pid"] = child.pid
+    except Exception as exc:
+        plan["error"] = "Не удалось запустить движок: %s" % exc
+        plan["ok"] = False
+        return plan
     waited = 0.0
     status = ""
     while waited < 90:
@@ -2169,11 +2198,16 @@ def restart_engine(dry_run=False):
             except Exception:
                 status = "ok"
             break
+        # если процесс сразу умер - не ждём 90 секунд
+        if child.poll() is not None and waited >= 2:
+            plan["exit_code"] = child.returncode
+            break
         time.sleep(1.0)
         waited += 1.0
     plan.update({"health": status, "waited_s": waited, "ok": bool(status)})
+    if not status and child.poll() is not None:
+        plan.setdefault("error", "llama-server завершился сразу после запуска (код %s)" % child.returncode)
     return plan
-
 
 def engine_pids_on(port):
     """PID llama-server, слушающего именно наш порт (--port без значения тоже наш)."""
@@ -2238,7 +2272,7 @@ def stop_engine(dry_run=False):
 
 
 def bat_values():
-    """Значения из start-engine.bat ({} если файла нет или он не читается)."""
+    """Значения из start-engine.bat ({} если файла нет или не читается)."""
     bat = APP["conf"]["start_bat"]
     if not os.path.exists(bat):
         return {}
@@ -2249,6 +2283,25 @@ def bat_values():
     except Exception:
         return {}
 
+
+def draft_values():
+    """Сохранённые значения из slate.settings.json (черновик/последняя применённая конфигурация)."""
+    try:
+        with open(APP["conf"]["settings_file"], encoding="utf-8") as fh:
+            d = json.load(fh)
+        if isinstance(d, dict) and isinstance(d.get("values"), dict):
+            return dict(d["values"])
+    except Exception:
+        pass
+    return {}
+
+
+def launch_values():
+    """Единый источник значений для запуска: draft -> bat (legacy fallback)."""
+    vals = draft_values()
+    if vals:
+        return vals
+    return bat_values()
 
 def effective_model_values(path):
     """Эффективные значения для модели: общие настройки + её per-модель профиль.
@@ -2344,6 +2397,13 @@ def switch_model(path):
     res = engine_settings.apply_bat(bat, new_values, confirm=True, exe=conf["engine_exe"])
     plan["backup"] = res.get("backup")
     plan["changed"] = res.get("changed")
+    # Сохраняем как источник правды для запуска (restart_engine читает draft).
+    try:
+        with open(conf["settings_file"], "w", encoding="utf-8") as fh:
+            json.dump({"values": new_values, "saved_at": time.time()}, fh, ensure_ascii=False, indent=1)
+        engine_settings.put_model_profile(conf["model_settings_file"], target, new_values)
+    except Exception:
+        pass
     # 3) запуск движка с выбранной моделью (restart_engine ждёт /health)
     start_res = restart_engine(dry_run=False)
     plan["start"] = start_res
@@ -2586,30 +2646,45 @@ def start_router_engine(dry_run=False):
     rendered = _eol.join(_header + _rlines[_idx:]) + _eol
     with open(router_bat, "w", encoding=codec, newline="") as fh:
         fh.write(rendered)
+    exe = conf.get("engine_exe") or engine_settings.EXE_DEFAULT
+    launch = engine_settings.build_launch(rvals, exe=exe)
+    argv = launch["argv"]
+    plan["command"] = launch["command"]
+    plan["argv"] = argv
+    plan["exe"] = exe
+    plan["values_source"] = "router-settings"
     if dry_run:
+        plan["ok"] = True
         return plan
     cur = engine_settings.current_from_process()
     waited_clear = 0
     while cur and cur.get("pid") and waited_clear < 30:
-        # Остановленный Slate движок (роутер+воркер) может ещё завершаться:
-        # ждём, пока процесс реально исчезнет, а не отказываемся с первого взгляда.
+        # Останавливаемый Slate движок (лёд+дерево) может ещё дожираться:
+        # пидов нет, когда память реально отжалась, а не откатилась в первый секунду.
         time.sleep(1)
         waited_clear += 1
         cur = engine_settings.current_from_process()
     plan["waited_clear_s"] = waited_clear
     if cur and cur.get("pid"):
-        plan["error"] = "движок уже работает (pid %s); роутер поверх не стартуем" % cur["pid"]
+        plan["error"] = "Движок уже работает (pid %s); старый движок не трогаем" % cur["pid"]
         return plan
-    import shutil
-    pythonw = shutil.which("pythonw") or os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine-start.pyw")
-    cwd = os.path.dirname(os.path.abspath(bat)).replace("'", "")
-    ps = ("$a=@{CommandLine='\"%s\" \"%s\" \"%s\"';CurrentDirectory='%s'};"
-          "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $a;"
-          "Write-Output $r.ReturnValue" % (pythonw, launcher, router_bat, cwd))
-    out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                         capture_output=True, text=True, timeout=30)
-    plan["wmi"] = (out.stdout or "").strip()
+    if not os.path.isfile(exe):
+        plan["error"] = "Не найден llama-server.exe: %s" % exe
+        return plan
+    popen_kwargs = {
+        "cwd": HOME,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    try:
+        child = subprocess.Popen(argv, **popen_kwargs)
+        plan["pid"] = child.pid
+    except Exception as exc:
+        plan["error"] = "Не удалось запустить роутер-движок: %s" % exc
+        plan["ok"] = False
+        return plan
     waited, status = 0.0, ""
     while waited < 90:
         got = fetch(*upstream()[:2], "/health", 2.0)
@@ -2619,14 +2694,15 @@ def start_router_engine(dry_run=False):
             except Exception:
                 status = "ok"
             break
+        if child.poll() is not None and waited >= 2:
+            plan["exit_code"] = child.returncode
+            break
         time.sleep(1.0)
         waited += 1.0
     plan.update({"health": status, "waited_s": waited, "ok": bool(status)})
     if not status:
-        plan["error"] = "роутер не ответил за 90 с (проверьте models-preset.ini и лог движка)"
+        plan.setdefault("error", "Роутер не ответил за 90 с (проверьте models-preset.ini и пути моделей)")
     return plan
-
-
 def load_router_model(path):
     """Загрузить модель в роутере: сначала выгрузить загруженные отличные, потом
     /models/load выбранной. Движок остановлен -> сначала пустой роутер.
@@ -3116,7 +3192,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": {"message": "; ".join(errors)}, "errors": errors,
                                "warnings": warnings}, 400)
         res = self._settings_result(values, confirm=bool(obj.get("confirm")))
-        if obj.get("confirm") and res.get("backup"):
+        if obj.get("confirm") and (res.get("backup") or res.get("missing_bat") or res.get("changed") is False):
+            # Сохраняем draft как источник правды для запуска (даже если bat не менялся/отсутствует).
             self.api_settings_save(json.dumps({"values": values}).encode("utf-8"))
             try:
                 engine_settings.put_model_profile(

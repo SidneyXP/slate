@@ -847,6 +847,44 @@ def build_chunks(values):
     return [c for c in chunks if c]
 
 
+def build_argv(values, exe=EXE_DEFAULT):
+    """Значения -> argv для subprocess.Popen (без shell-кавычек).
+
+    Единый источник правды для реального запуска движка: порядок и фильтрация
+    совпадают с build_chunks/command_text, но значения передаются аргументами.
+    """
+    values = {k: ("" if v is None else str(v).strip()) for k, v in (values or {}).items()}
+    hf_wins = bool(values.get("hf_repo"))
+    argv = [str(exe or EXE_DEFAULT)]
+    for g in GROUPS:
+        for p in g["params"]:
+            v = values.get(p["id"], "")
+            if v == "":
+                continue
+            if p["id"] == "model" and hf_wins:
+                continue                      # --hf-repo перекрывает локальный путь
+            if p["kind"] == "B2":
+                flag = p["flag"] if v == "on" else (p.get("neg") or "")
+                if flag:
+                    argv.append(flag)
+            elif p["kind"] == "B1":
+                if v in ("on", "true", "1", "yes"):
+                    argv.append(p["flag"])
+            else:
+                argv.extend([p["flag"], v])
+    return argv
+
+
+def build_launch(values, exe=EXE_DEFAULT):
+    """Команда запуска движка из сохранённых настроек (argv + command text)."""
+    exe_path = str(exe or EXE_DEFAULT)
+    return {
+        "argv": build_argv(values, exe=exe_path),
+        "command": command_text(values, exe=exe_path),
+        "exe": exe_path,
+    }
+
+
 def command_text(values, exe=EXE_DEFAULT):
     chunks = build_chunks(values)
     return " ".join([exe] + chunks)
