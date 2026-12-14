@@ -244,6 +244,7 @@
     "Strata (.strata)": "Strata (.strata)",
     /* подсказка о движке при загрузке модели (pre-flight по заголовку GGUF) */
     "Переключить движок": "Switch engine", "Скачать движок": "Download engine",
+    "по метаданным": "from metadata",
     "Движок определён по метаданным Hugging Face (теги и имена квантов): типы тензоров в GGUF HF не отдаёт. Точно — только Strata, по расширению .strata.": "The engine is inferred from Hugging Face metadata (tags and quant names): HF does not expose GGUF tensor types. Only Strata is exact, by the .strata extension.",
     "Не удалось начать установку движка: ": "Could not start the engine installation: ",
     "Установка движка ": "Engine installation "

@@ -220,6 +220,24 @@ def test_hf_fixture_detail_marks_each_quant_engine():
     assert row["engine_hint"] == "llama", row
 
 
+def test_ui_marks_metadata_engine_hint():
+    """UI помечает «по метаданным»: точный движок есть только у Strata-паков."""
+    detail = _fixture("hf_ternary_bonsai_detail.json")
+    saved = catalog._get_json
+    catalog._get_json = lambda url, timeout=20: (detail, {})
+    try:
+        row = catalog.detail(BONSAI)
+    finally:
+        catalog._get_json = saved
+    assert row["engine_basis"] == "metadata", row
+    assert row["groups"] and all(g["engine_basis"] == "metadata" for g in row["groups"]), row["groups"]
+    js = (ROOT / "monitor" / "web" / "setup.js").read_text(encoding="utf-8")
+    assert "engineMetaMark" in js and "по метаданным" in js, "нет пометки «по метаданным»"
+    assert "engine_basis" in js, "пометка не привязана к основанию движка"
+    i18n = (ROOT / "monitor" / "web" / "i18n.js").read_text(encoding="utf-8")
+    assert '"по метаданным":' in i18n, "нет перевода пометки"
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

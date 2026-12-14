@@ -168,7 +168,7 @@ function rowHtml(id) {
   if (a && a.best) {
     const v = FIT_LABEL[a.verdict] || ["", "нет данных"];
     const size = `${esc(a.best.quant || a.best.series)} · ${gb(a.best.size)}`;
-    badges = eng + `<span class="badge" title="${esc((a.best.fit && a.best.fit[1]) || "")}">${metric("size", size)}</span>`
+    badges = eng + engineMetaMark(a.engine_basis) + `<span class="badge" title="${esc((a.best.fit && a.best.fit[1]) || "")}">${metric("size", size)}</span>`
       + `<span class="badge ${v[0]}">${v[1]}</span>`;
   } else if (a && a.error) {
     badges = `<span class="badge err" title="${esc(a.error)}">нет данных</span>`;
@@ -363,6 +363,13 @@ function engineBadge(kind, title) {
 function engineBadges(kinds) {
   return (kinds || []).map(k => engineBadge(k)).join("");
 }
+/* Точный движок известен только у Strata (.strata-паки); у остальных он выведен
+   по метаданным Hugging Face — теги и имя кванта из таблицы реестра, потому что
+   типы тензоров HF не отдаёт. Так и помечаем результат в UI. */
+function engineMetaMark(basis) {
+  if (basis !== "metadata") return "";
+  return `<span class="badge" style="opacity:.7" title="Движок определён по метаданным Hugging Face (теги и имена квантов): типы тензоров в GGUF HF не отдаёт. Точно — только Strata, по расширению .strata.">по метаданным</span>`;
+}
 function groupEngineKind(g) {
   if (!g) return "";
   if (g.aux) return "aux";
@@ -401,6 +408,7 @@ function quantBlockHtml(d) {
         <span class="dim" style="color:var(--fg-3);font-size:11.5px">· ${gb(g.total_size)}${g.files.length > 1 ? " · " + g.files.length + " шарда" : ""}${g.quant ? " · " + esc(g.quant) : ""}</span></span>
       <span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
         ${engineBadge(groupEngineKind(g))}
+        ${engineMetaMark(g.engine_basis)}
         ${isRec ? `<span class="badge ok" title="Самый крупный квант, влезающий в бюджет режима на вашей VRAM">рекомендуемый</span>` : ""}
         ${draft ? `<span class="badge warn">драфт, не модель</span>` : ""}
         ${fitBadge(g.fit)}
