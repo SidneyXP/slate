@@ -37,7 +37,7 @@ $runtimeLog = Join-Path $logDir 'runtime.json'
 $env:SLATE_HOME = $InstallDir
 $result = [ordered]@{ ok = $false; errors = @(); warnings = @(); install_dir = $InstallDir;
                       python = ''; pythonw = ''; key_created = $false; autostart = $false;
-                      copied = @(); runtime = @(); start_bat = ''; ports = @{} }
+                      copied = @(); runtime = @(); start_bat = ''; ports = @{}; strata_entry = '' }
 
 function Add-Error([string]$Text) { $script:result.errors += $Text; Write-Host "ОШИБКА: $Text" -ForegroundColor Red }
 function Add-Warn([string]$Text) { $script:result.warnings += $Text; Write-Host "Внимание: $Text" -ForegroundColor Yellow }
@@ -237,6 +237,52 @@ function Find-ModelForBat([string]$ModelsDir) {
   return $null
 }
 
+# Точки входа бандла Strata (13a): терминальная поставка - bin\strata.cmd (свой
+# python внутри), старые сборки - strata.exe. Зеркало fetch-runtime.ps1 и
+# slate_provider.find_bundle_entry (runtime-фикс a4ed4cc): bin\ важнее корня.
+$script:StrataEntryNames = @("strata.cmd", "strata.exe", "strata.bat", "strata")
+# Рантайм/данные: точку входа там не ищем (~200 МБ python/ в бандле).
+$script:StrataSkipDirs = @("python", "site-packages", "lib", "dlls", "libs", "data",
+                           "docs", "ref", "third_party", ".git", "__pycache__", "node_modules")
+
+function Get-StrataSearchedNames {
+  # Что именно искали - для сообщения об ошибке после распаковки.
+  return "bin\strata.cmd, bin\strata.exe, strata.cmd, strata.exe, strata.bat, strata"
+}
+
+function Find-StrataEntry([string]$Root) {
+  # "" - точки входа нет. Порядок: bin\ главнее корня, .cmd главнее .exe.
+  if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return "" }
+  foreach ($n in @("bin\strata.cmd", "bin\strata.exe", "strata.cmd", "strata.exe")) {
+    $p = Join-Path $Root $n
+    if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+  }
+  # архив мог распаковаться в подпапку: strata-terminal-<версия>\bin\strata.cmd
+  $cand = New-Object System.Collections.Generic.List[object]
+  $queue = New-Object System.Collections.Queue
+  $queue.Enqueue($Root)
+  while ($queue.Count -gt 0) {
+    $dir = [string]$queue.Dequeue()
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue)) {
+      $kind = [Array]::IndexOf($script:StrataEntryNames, $f.Name.ToLowerInvariant())
+      if ($kind -lt 0) { continue }
+      $rel = $f.FullName.Substring($Root.Length).TrimStart('\')
+      $parts = @($rel -split '\\' | Select-Object -SkipLast 1)
+      $cand.Add([pscustomobject]@{
+        Path = $f.FullName
+        InBin = $(if ($parts -contains 'bin') { 0 } else { 1 })
+        Depth = $parts.Count
+        Kind = $kind
+      })
+    }
+    foreach ($d in @(Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue)) {
+      if ($script:StrataSkipDirs -notcontains $d.Name.ToLowerInvariant()) { $queue.Enqueue($d.FullName) }
+    }
+  }
+  if ($cand.Count -eq 0) { return "" }
+  return [string]($cand | Sort-Object InBin, Depth, Kind, Path | Select-Object -First 1).Path
+}
+
 function Write-StartBat([string]$Path, [string]$Template, [hashtable]$Vars) {
   $t = Get-Content -LiteralPath $Template -Raw
   foreach ($k in $Vars.Keys) { $t = $t.Replace("{{$k}}", $Vars[$k]) }
@@ -281,6 +327,24 @@ try {
   $fetchCode = $LASTEXITCODE
   $fetchOut | ForEach-Object { Write-Host $_ }
   if ($fetchCode -ne 0) { throw "fetch-runtime.ps1 завершился с кодом $fetchCode" }
+
+  # 13a: Strata ставится как терминальный бандл (bin\strata.cmd со своим python)
+  # или старой сборкой (strata.exe). Проверяем точку входа после распаковки:
+  # иначе мастер «успешен», а Slate не видит провайдера. Ошибка называет искомое.
+  if (@($Components.Split(',') | ForEach-Object { $_.Trim().ToLowerInvariant() }) -contains 'strata') {
+    if ($WhatIf) {
+      Write-Host "  будет проверена точка входа Strata (bin\strata.cmd / strata.exe)"
+    } else {
+      $strataRoot = Join-Path $InstallDir 'tools\strata'
+      $strataEntry = Find-StrataEntry $strataRoot
+      if (-not $strataEntry) {
+        throw ("Strata установлена, но точка входа не найдена: искали " +
+               (Get-StrataSearchedNames) + " в " + $strataRoot)
+      }
+      $result.strata_entry = $strataEntry
+      Write-Host "  Strata: $strataEntry"
+    }
+  }
 
   Write-Host "[2/7] Python"
   $py = Resolve-Python $InstallDir
@@ -461,6 +525,9 @@ try {
 }
 catch {
   Add-Error $_.Exception.Message
+  # error-путь обязан оставить отчёт: без каталога логов Save-Result падал
+  # вторичной ошибкой, и мастер терял настоящую причину сбоя
+  if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
   Save-Result
   try { Stop-Transcript | Out-Null } catch {}
   exit 1

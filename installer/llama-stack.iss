@@ -123,6 +123,104 @@ Type: dirifempty; Name: "{app}"
 [Code]
 var
   PortsPage: TInputQueryWizardPage;
+  PrereqShown: Boolean;
+  NvidiaChecked: Boolean;
+  NvidiaDetected: Boolean;
+
+{ ------------------------------------- предварительные требования (Task 13d) }
+{ NVIDIA есть? Тогда по умолчанию CUDA-сборка llama.cpp; без NVIDIA мастер
+  принудительно ставит CPU-вариант (CUDA без видеокарты NVIDIA не запустится). }
+function DetectNvidiaGpu(): Boolean;
+var
+  Code: Integer;
+  Cmd: String;
+begin
+  Cmd := '-NoProfile -NonInteractive -Command "if (Get-CimInstance Win32_VideoController ' +
+    '-ErrorAction SilentlyContinue | Where-Object { $_.Name -match ''NVIDIA'' }) { exit 0 } ' +
+    'else { exit 1 }"';
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Cmd, '',
+                 SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+function HasNvidiaGpu(): Boolean;
+begin
+  { детект запускает PowerShell: кэшируем, чтобы не дёргать его на каждой странице }
+  if not NvidiaChecked then begin
+    NvidiaDetected := DetectNvidiaGpu();
+    NvidiaChecked := True;
+  end;
+  Result := NvidiaDetected;
+end;
+
+{ VC++ Redistributable (x64): без него CUDA-бинарники llama.cpp могут не стартовать.
+  Ключ есть и в 32-битном (WOW6432Node), и в нативном виде - проверяем оба. }
+function VCRedistInstalled(): Boolean;
+var
+  Installed: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64',
+                               'Installed', Installed) and (Installed = 1);
+  if not Result then
+    Result := RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64',
+                                 'Installed', Installed) and (Installed = 1);
+end;
+
+{ tar.exe нужен fetch-runtime для python runtime (tar.gz). В Windows 10 1803+ он
+  есть в System32; дополнительно смотрим PATH через PowerShell. }
+function TarAvailable(): Boolean;
+var
+  Code: Integer;
+begin
+  Result := FileExists(ExpandConstant('{sys}\tar.exe'));
+  if Result then Exit;
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "if (Get-Command tar.exe -ErrorAction SilentlyContinue) ' +
+    '{ exit 0 } else { exit 1 }"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+function EngineFlavorName(): String;
+begin
+  if HasNvidiaGpu() then
+    Result := 'CUDA (NVIDIA найдена)'
+  else
+    Result := 'CPU (NVIDIA не найдена)';
+end;
+
+{ Один информационный диалог на странице задач: GPU/VC++/tar. Не блокирует
+  установку (только предупреждает) и молчит в тихом режиме. }
+procedure ShowPrereqs();
+var
+  Msg: String;
+  NeedWarn: Boolean;
+begin
+  if PrereqShown then Exit;
+  PrereqShown := True;
+  if WizardSilent() then Exit;
+
+  NeedWarn := False;
+  if HasNvidiaGpu() then
+    Msg := 'Видеокарта NVIDIA найдена: движок ставится в CUDA-варианте.'
+  else begin
+    Msg := 'Видеокарта NVIDIA не найдена: движок будет поставлен в CPU-варианте.' + #13#10 +
+           'CUDA-сборка без видеокарты NVIDIA не запустится.';
+    NeedWarn := True;
+  end;
+  if not VCRedistInstalled() then begin
+    Msg := Msg + #13#10#13#10 +
+      'Не найден Microsoft Visual C++ 2015-2022 Redistributable (x64).' + #13#10 +
+      'Без него llama-server может не запуститься. Скачать: https://aka.ms/vs/17/release/vc_redist.x64.exe';
+    NeedWarn := True;
+  end;
+  if not TarAvailable() then begin
+    Msg := Msg + #13#10#13#10 +
+      'Не найден tar.exe (нужен для загрузки Python, tar.gz).' + #13#10 +
+      'Он входит в Windows 10 1803+: включите компонент или поставьте bsdtar вручную.';
+    NeedWarn := True;
+  end;
+  if NeedWarn then
+    MsgBox(Msg, mbInformation, MB_OK);
+end;
 
 { ------------------------------------------------------------------ порты }
 { Порт занят ЧУЖИМ процессом? Свои (llama-server из <app>\bin, python со slate.py
@@ -226,7 +324,14 @@ function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoType
 begin
   Result := MemoDirInfo + NewLine + NewLine +
     'Порты:' + NewLine + Space + 'Slate: ' + GetSlatePort('') + NewLine +
-    Space + 'Движок: ' + GetEnginePort('') + NewLine + NewLine + MemoTasksInfo;
+    Space + 'Движок: ' + GetEnginePort('') + NewLine +
+    Space + 'Сборка движка: ' + EngineFlavorName() + NewLine + NewLine + MemoTasksInfo;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  { страница задач: один раз показываем GPU/VC++/tar-предупреждения }
+  if CurPageID = wpSelectTasks then ShowPrereqs();
 end;
 
 { --------------------------------------------- настройка: Python, ключ, порты }
@@ -245,7 +350,7 @@ begin
          ' -SlatePort ' + GetSlatePort('') +
          ' -EnginePort ' + GetEnginePort('') +
          ' -Components ' + ComponentsParam('') + ' ' + AutostartFlag('');
-  if WizardIsTaskSelected('cpu') then Cmd := Cmd + ' -Cpu';
+  if WizardIsTaskSelected('cpu') or (not HasNvidiaGpu()) then Cmd := Cmd + ' -Cpu';
   if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Cmd, '',
                SW_HIDE, ewWaitUntilTerminated, Code)) or (Code <> 0) then
     MsgBox('Настройка не завершилась (код ' + IntToStr(Code) + ').' + #13#10 + #13#10 +
