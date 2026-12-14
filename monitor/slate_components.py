@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -49,6 +50,9 @@ COMPONENTS = [
      "engine": False, "kind": "packages"},
     {"id": "slate", "title": "Slate", "desc": "панель и сервер",
      "engine": False, "kind": "self"},
+    {"id": "cuda", "title": "CUDA (runtime llama.cpp)",
+     "desc": "cudart/cublas DLL для GPU-оффлоада; без них llama.cpp работает в CPU-режиме",
+     "engine": True, "kind": "runtime"},
 ]
 BY_ID = {c["id"]: c for c in COMPONENTS}
 ENGINE_COMPONENTS = {c["id"] for c in COMPONENTS if c["engine"]}
@@ -110,6 +114,8 @@ FALLBACK_PINS = {
 }
 
 _GH_LLAMA = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+_GH_LLAMA_RELEASES = ("https://api.github.com/repos/ggml-org/llama.cpp/releases"
+                      "?per_page=10")
 _GH_STRATA = "https://api.github.com/repos/Niko1221/Strata/releases/latest"
 _GH_PYTHON = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
 _GH_SLATE = "https://api.github.com/repos/SidneyXP/slate/releases/latest"
@@ -393,6 +399,120 @@ def probe_llama(home=None):
     if not os.path.isfile(exe):
         return {"installed": False, "version": "", "exe": exe}
     return {"installed": True, "version": _llama_version(exe), "exe": exe}
+
+
+_CUDART_DLL_RE = re.compile(r"^cudart64_(\d+)\.dll$", re.I)
+_CUDA_DLL_RE = re.compile(r"^(?:cudart|cublas)[^\\/]*\.dll$", re.I)
+_CUDA_VER_RE = re.compile(r"(\d+\.\d+(?:\.\d+)?)")
+
+
+def _file_version_info(path):
+    """Версия DLL из ресурса Windows (stdlib ctypes). {} — если недоступна.
+
+    Возвращает то, что реально лежит в ресурсе: file_version (fixed «a.b.c.d»),
+    file_version_string, product_version, file_description, product_name.
+    """
+    if os.name != "nt":
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return {}
+    try:
+        api = ctypes.WinDLL("version")
+        api.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR,
+                                                ctypes.POINTER(wintypes.DWORD)]
+        api.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        api.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                                            wintypes.DWORD, ctypes.c_void_p]
+        api.GetFileVersionInfoW.restype = wintypes.BOOL
+        api.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                       ctypes.POINTER(ctypes.c_void_p),
+                                       ctypes.POINTER(wintypes.UINT)]
+        api.VerQueryValueW.restype = wintypes.BOOL
+        size = int(api.GetFileVersionInfoSizeW(str(path), None) or 0)
+        if not size:
+            return {}
+        buf = ctypes.create_string_buffer(size)
+        if not api.GetFileVersionInfoW(str(path), 0, size, buf):
+            return {}
+        ptr = ctypes.c_void_p()
+        ln = wintypes.UINT()
+        out = {}
+        if api.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(ln)):
+            raw = ctypes.string_at(ptr, ln.value)
+            if len(raw) >= 16:
+                ms, ls = struct.unpack_from("<II", raw, 8)
+                out["file_version"] = "%d.%d.%d.%d" % (ms >> 16, ms & 0xFFFF,
+                                                       ls >> 16, ls & 0xFFFF)
+        if api.VerQueryValueW(buf, "\\VarFileInfo\\Translation",
+                              ctypes.byref(ptr), ctypes.byref(ln)):
+            raw = ctypes.string_at(ptr, ln.value)
+            if len(raw) >= 4:
+                lang, codepage = struct.unpack_from("<HH", raw, 0)
+                for key, name in (("file_version_string", "FileVersion"),
+                                  ("product_version", "ProductVersion"),
+                                  ("file_description", "FileDescription"),
+                                  ("product_name", "ProductName")):
+                    query = "\\StringFileInfo\\%04x%04x\\%s" % (lang, codepage, name)
+                    if api.VerQueryValueW(buf, query, ctypes.byref(ptr), ctypes.byref(ln)):
+                        out[key] = ctypes.wstring_at(ptr, ln.value).rstrip("\x00").strip()
+        return out
+    except Exception:
+        return {}
+
+
+def _cuda_version_from_info(info, major):
+    """Полная версия CUDA из version info DLL ("" если нет версии с мажором major).
+
+    У NVIDIA в строках ресурса лежит «NVIDIA CUDA Runtime, Version 13.5.37», а
+    fixed file version — внутренний билд (6.14.x). Поэтому сначала строки, а
+    fixed берём лишь когда его мажор совпадает с мажором имени DLL.
+    """
+    if not major:
+        return ""
+    for key in ("file_description", "product_name", "product_version",
+                "file_version_string"):
+        for m in _CUDA_VER_RE.finditer(str((info or {}).get(key) or "")):
+            if int(m.group(1).split(".")[0]) == int(major):
+                return m.group(1)
+    for m in _CUDA_VER_RE.finditer(str((info or {}).get("file_version") or "")):
+        if int(m.group(1).split(".")[0]) == int(major):
+            return m.group(1)
+    return ""
+
+
+def cuda_dlls(home=None):
+    """cudart64_<major>.dll в bin/: [(имя, major)] по убыванию мажора."""
+    bin_dir = os.path.join(home or HOME, "bin")
+    try:
+        names = os.listdir(bin_dir)
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        m = _CUDART_DLL_RE.match(name)
+        if m:
+            found.append((name, int(m.group(1))))
+    found.sort(key=lambda x: (-x[1], x[0].lower()))
+    return found
+
+
+def probe_cuda(home=None):
+    """Установленный CUDA runtime llama.cpp: cudart DLL в bin/ и версия из ресурса."""
+    home = home or HOME
+    bin_dir = os.path.join(home, "bin")
+    dlls = cuda_dlls(home)
+    if not dlls:
+        return {"installed": False, "version": "", "dll": "", "major": 0,
+                "dlls": [], "bin": bin_dir}
+    name, major = dlls[0]
+    path = os.path.join(bin_dir, name)
+    version = _cuda_version_from_info(_file_version_info(path), major)
+    return {"installed": True, "version": version or ("%d.x" % major),
+            "dll": path, "major": major, "dlls": sorted(n for n, _m in dlls),
+            "bin": bin_dir}
 
 
 def probe_strata(home=None):
@@ -741,6 +861,13 @@ def check_latest(comp, home=None):
             rel = _get_json(_GH_PYTHON)
             got = _check_python_asset(rel, home)
             return {"version": got["version"], "assets": got["assets"], "error": ""}
+        if comp == "cuda":
+            release = cuda_release_entry()
+            pick = cuda_latest_choice(release, cuda_major(home))
+            return {"version": pick["variant"].split("cuda-", 1)[1],
+                    "assets": [pick["asset"]],
+                    "variants": [x["variant"] for x in cuda_variants(release)],
+                    "error": ""}
         if comp == "slate":
             info = slate_check(home)
             return {"version": str(info.get("version") or ""), "assets": [],
@@ -779,6 +906,8 @@ def _check_worker(job, ids, home):
                          "error": result.get("error") or ""}
                 if result.get("slate") is not None:
                     entry["slate"] = result.get("slate") or {}
+                if result.get("variants") is not None:
+                    entry["variants"] = result.get("variants") or []
                 if comp == "packages":
                     entry["packages"] = result.get("packages") or {}
                 latest[comp] = entry
@@ -966,16 +1095,22 @@ def download_verify_extract(url, sha256="", dest="", job_cb=None, cache_dir="",
 
 # ---------------------------------------------------------------- установка
 
-def _backup_dir(path):
-    """Сдвинуть каталог в <path>.backup-<ts>; вернуть путь бэкапа ('' если нет)."""
-    if not os.path.exists(path):
-        return ""
+def _backup_path_for(path):
+    """Свободный путь <path>.backup-<ts> (без перемещения самого каталога)."""
     stamp = time.strftime("%Y%m%d-%H%M%S")
     backup = path + ".backup-" + stamp
     n = 1
     while os.path.exists(backup):
         backup = path + ".backup-" + stamp + "-" + str(n)
         n += 1
+    return backup
+
+
+def _backup_dir(path):
+    """Сдвинуть каталог в <path>.backup-<ts>; вернуть путь бэкапа ('' если нет)."""
+    if not os.path.exists(path):
+        return ""
+    backup = _backup_path_for(path)
     shutil.move(path, backup)
     return backup
 
@@ -1092,6 +1227,105 @@ def llama_artifacts(home, target="pinned", entry=None):
              "extract": "bin/"} for a in chosen]
 
 
+def cuda_pinned_variant(home=None):
+    """CUDA-вариант пина (pins llama.cuda), например 13.5."""
+    return str(pins_for("llama", home).get("cuda")
+               or FALLBACK_PINS["llama"].get("cuda") or "")
+
+
+def cuda_pinned_artifact(home=None):
+    """cudart-артефакт пина llama.cpp; SHA256 обязателен (пин-сборка)."""
+    home = home or HOME
+    cfg = pins_for("llama", home)
+    arts = [a for a in (cfg.get("artifacts") or [])
+            if _CUDART_RE.match(str(a.get("file") or ""))]
+    if not arts:
+        raise RuntimeError("в pins.json нет cudart-артефакта llama.cpp")
+    want = str(cfg.get("cuda") or "")
+    art = arts[0]
+    if want:
+        for cand in arts:
+            m = _CUDART_RE.match(str(cand.get("file") or ""))
+            if m and m.group(1).lower() == "cuda-" + want:
+                art = cand
+                break
+    sha = _digest_sha(art.get("sha256"))
+    if not sha:
+        raise RuntimeError("пин cudart без sha256: %s" % (art.get("file") or "?"))
+    return {"name": art.get("file") or "", "url": art.get("url") or "",
+            "sha256": sha, "digest": "sha256:" + sha,
+            "extract": art.get("extract") or "bin/"}
+
+
+def cuda_variants(entry):
+    """cudart-варианты latest-релиза llama.cpp: [{'variant','asset'}] в порядке ассетов."""
+    out = []
+    for art in (entry or {}).get("assets") or []:
+        m = _CUDART_RE.match(str(art.get("name") or ""))
+        if m:
+            out.append({"variant": m.group(1).lower(), "asset": art})
+    return out
+
+
+def cuda_latest_choice(entry, major):
+    """Свежий cudart-вариант той же мажорной версии: CUDA молча не апгрейдим."""
+    items = cuda_variants(entry)
+    if not items:
+        raise RuntimeError("в latest-релизе llama.cpp нет cudart-сборки для Windows")
+    same = [x for x in items
+            if not major or _cuda_key(x["variant"])[0] == int(major)]
+    if not same:
+        raise RuntimeError("в latest-релизе llama.cpp нет cudart для CUDA %d.x "
+                           "(доступны: %s)"
+                           % (int(major), ", ".join(x["variant"] for x in items)))
+    return max(same, key=lambda x: _cuda_key(x["variant"]))
+
+
+def cuda_major(home=None):
+    """Мажор CUDA: старший из установленного DLL и пина.
+
+    Пин 13.5 при старом cudart64_12.dll в bin/ -> 13: проверка обновления не
+    должна упираться в мажор, который сам пин уже перерос.
+    """
+    majors = [major for _name, major in cuda_dlls(home)]
+    m = re.match(r"(\d+)", cuda_pinned_variant(home))
+    if m:
+        majors.append(int(m.group(1)))
+    return max(majors) if majors else 0
+
+
+def cuda_release_entry():
+    """Ассеты свежего релиза llama.cpp, где есть Windows cudart.
+
+    У ggml-org/llama.cpp «latest» бывает nightly-тегом без сборок (v1.1.1 ->
+    один nightly-tag.txt): тогда берём самый свежий релиз списка, в котором
+    cudart-ассеты действительно есть. Pinned-путь это не затрагивает.
+    """
+    entry = {"assets": _release_assets(_get_json(_GH_LLAMA))}
+    if cuda_variants(entry):
+        return entry
+    releases = _get_json(_GH_LLAMA_RELEASES)
+    if isinstance(releases, list):
+        for rel in releases:
+            entry = {"assets": _release_assets(rel)}
+            if cuda_variants(entry):
+                return entry
+    return {"assets": []}
+
+
+def cuda_artifact(home, target="pinned", entry=None):
+    if target == "pinned":
+        return cuda_pinned_artifact(home)
+    entry = entry or _latest_entry("cuda", home, fresh=False)
+    assets = entry.get("assets") or []
+    if not assets:
+        raise RuntimeError("в кэше нет cudart-ассета: сначала проверьте обновление")
+    art = assets[0]
+    return {"name": art.get("name") or "", "url": art.get("url") or "",
+            "sha256": _digest_sha(art.get("digest")), "digest": art.get("digest") or "",
+            "extract": "bin/"}
+
+
 def strata_artifact(home, target="pinned", entry=None):
     if target == "pinned":
         arts = _github_pinned_artifacts("strata", home)
@@ -1174,6 +1408,76 @@ def _install_llama(job, target, home):
         _restore_dir(bin_dir, backup)
         raise
     return {"backup": backup, "files": [a["name"] for a in artifacts]}
+
+
+def cuda_dll_files(bin_dir):
+    """cudart*/cublas* DLL в bin/: ggml-cuda.dll принадлежит сборке llama.cpp."""
+    try:
+        names = os.listdir(bin_dir)
+    except OSError:
+        return []
+    return sorted(n for n in names if _CUDA_DLL_RE.match(n))
+
+
+def _backup_cuda_dlls(bin_dir):
+    """Копия ТОЛЬКО cudart*/cublas* DLL в bin.backup-<ts>; оригиналы остаются в bin/.
+
+    Копия, а не перенос: неудачная распаковка восстанавливается поверх
+    наполовину записанных файлов, не оставляя bin/ без runtime.
+    """
+    names = cuda_dll_files(bin_dir)
+    if not names:
+        return {"dir": "", "files": []}
+    backup = _backup_path_for(os.path.normpath(bin_dir))
+    os.makedirs(backup, exist_ok=True)
+    for name in names:
+        shutil.copy2(os.path.join(bin_dir, name), os.path.join(backup, name))
+    return {"dir": backup, "files": names}
+
+
+def _restore_cuda_dlls(bin_dir, backup):
+    """Распаковка не удалась: вернуть прежние cudart/cublas DLL."""
+    if not backup or not backup.get("dir"):
+        return
+    for name in backup.get("files") or []:
+        src = os.path.join(backup["dir"], name)
+        if not os.path.isfile(src):
+            continue
+        try:
+            shutil.copy2(src, os.path.join(bin_dir, name))
+        except OSError:
+            pass
+
+
+def _install_cuda(job, target, home):
+    """cudart-архив в bin/: движок стоп (DLL залочены), бэкап только cudart/cublas.
+
+    Движок после установки НЕ стартует: llama.cpp поднимется при загрузке модели.
+    """
+    entry = _latest_entry("cuda", home, fresh=False) if target == "latest" else {}
+    art = cuda_artifact(home, target, entry)
+    _warn_unverified(job, [art])
+    cache = os.path.join(home, "tools", "cuda-src")
+    src = fetch_verified(art["url"], sha256=art.get("sha256"), cache_dir=cache,
+                         archive=art["name"], job_cb=_job_cb(job))
+    _stop_engine(job, "stop_llama",
+                 "останавливаю движок (DLL CUDA заняты llama-server)")
+    bin_dir = os.path.join(home, "bin")
+    backup = _backup_cuda_dlls(bin_dir)
+    if backup["dir"]:
+        _set_job(job, progress=70, message="бэкап DLL: %s (%d)"
+                 % (os.path.basename(backup["dir"]), len(backup["files"])))
+    try:
+        os.makedirs(bin_dir, exist_ok=True)
+        _set_job(job, progress=80, message="распаковка %s" % art["name"])
+        extract_archive(src, bin_dir)
+    except Exception:
+        _restore_cuda_dlls(bin_dir, backup)
+        raise
+    _set_job(job, progress=93,
+             message="движок не запускаю: он поднимется при загрузке модели")
+    return {"backup": backup["dir"], "files": backup["files"],
+            "artifact": art["name"], "engine_started": False}
 
 
 def _install_strata(job, target, home):
@@ -1311,6 +1615,8 @@ def _install_worker(job, comp, target, home):
             info = _install_python(job, target, home)
         elif comp == "packages":
             info = _install_packages(job, target, home)
+        elif comp == "cuda":
+            info = _install_cuda(job, target, home)
         else:
             raise RuntimeError("для %s установка не поддерживается" % comp)
         _set_job(job, progress=100, message="установлено", status="done")
@@ -1341,9 +1647,12 @@ def start_install(comp, target="pinned", home=None):
         entry = _latest_entry(comp, home, fresh=False)
         if not entry.get("version"):
             return {"error": "сначала проверьте обновление: нет данных о latest-версии"}
-    if target == "pinned" and comp in ("llama", "strata", "python"):
+    if target == "pinned":
         try:
-            _github_pinned_artifacts(comp, home)
+            if comp == "cuda":
+                cuda_pinned_artifact(home)
+            elif comp in ("llama", "strata", "python"):
+                _github_pinned_artifacts(comp, home)
         except Exception as exc:
             return {"error": str(exc)}
     with _INSTALL_LOCK:
@@ -1760,6 +2069,13 @@ def list_components(home=None):
             status = component_status(probe["version"], pinned, latest,
                                       installed=probe["installed"])
             installed_version = probe["version"]
+        elif cid == "cuda":
+            probe = probe_cuda(home)
+            pinned = cuda_pinned_variant(home)
+            latest = str(entry.get("version") or "")
+            status = component_status(probe["version"], pinned, latest,
+                                      installed=probe["installed"])
+            installed_version = probe["version"]
         elif cid == "packages":
             probe = probe_packages(home)
             pinned = ""
@@ -1829,6 +2145,13 @@ def list_components(home=None):
             item["packages_installed"] = probe.get("count") or 0
             item["packages_total"] = probe.get("total") or 0
             item["packages_updates"] = probe.get("updates") or 0
+        elif cid == "cuda":
+            item["notes"] = ["обновление останавливает движок (DLL заняты llama-server)",
+                             "cudart/cublas DLL сохраняются в bin.backup-<ts>",
+                             "ggml-cuda.dll приходит со сборкой llama.cpp"]
+            variants = [str(v) for v in (entry or {}).get("variants") or []]
+            if variants:
+                item["notes"].append("доступные варианты: " + ", ".join(variants))
         elif cid == "slate":
             item["notes"] = ["обновление не трогает движок и модель",
                              "панель перезапустится автоматически"]
