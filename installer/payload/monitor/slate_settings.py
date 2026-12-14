@@ -20,6 +20,8 @@ import os
 import re
 import time
 
+import slate_platform
+
 # kind: B2 - пара --flag/--no-flag; B1 - только --flag;
 #       I/F - число; T - свободный текст; S - select со списком opts
 _FIELDS = ("id", "flag", "label", "kind", "dflt", "help")
@@ -743,7 +745,7 @@ PRESETS = [
      "values": {"ngl": "0", "cpu_moe": "on", "spec_type": "none", "kv_offload": "off", "flash_attn": "off"}},
 ]
 
-EXE_DEFAULT = os.path.join(os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "llama-server.exe")
+EXE_DEFAULT = os.path.join(os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", slate_platform.exe_name("llama-server"))
 BAT_DEFAULT = os.path.join(os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "start-engine.bat")
 UPSTREAM_PORT_DEFAULT = 8082
 

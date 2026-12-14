@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slate_catalog as catalog          # noqa: E402
+import slate_platform                    # noqa: E402
 import slate_settings as engine_settings  # noqa: E402
 import slate_components as components    # noqa: E402
 
@@ -60,7 +61,7 @@ CONF = {
     # вкладки Models / Settings: скачать GGUF, запустить и править .bat движка
     "models_dir": os.path.join(HOME, "models"),
     "start_bat": os.path.join(HOME, "start-engine.bat"),
-    "engine_exe": os.path.join(HOME, "bin", "llama-server.exe"),
+    "engine_exe": slate_platform.llama_server_path(HOME),
     "settings_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "slate.settings.json"),
     # общий конструктор + per-модель профили (дополняют шаблон; параметры в шаблоне)
     "model_settings_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "model-settings.json"),
@@ -2554,12 +2555,65 @@ def load_model(path, confirm=False):
     return result
 
 
-def _terminate_pid(pid):
-    """Остановить процесс: psutil, без него - taskkill (Windows) / SIGTERM.
+def _pid_alive(pid):
+    """Процесс ещё существует? (os.kill(pid, 0) — проверка без сигнала).
 
-    Возвращает способ ('psutil' / 'taskkill' / 'sigterm' / 'gone' / '' при неудаче).
-    Без psutil не падаем: мастер до установки зависимостей тоже должен работать.
+    Только POSIX: на Windows os.kill(pid, 0) завершает процесс (TerminateProcess),
+    там ветка taskkill и эта проверка не нужна.
     """
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True                 # EPERM: процесс есть, но чужой
+    return True
+
+
+def _terminate_posix(pid, kill=None, alive=None, wait_s=5.0, sleep=time.sleep):
+    """POSIX-остановка: SIGTERM, ожидание, затем SIGKILL.
+
+    Возврат: 'gone' (процесса уже нет), 'sigterm' (вышел), 'sigkill'
+    (пришлось добивать), '' — сигнал отправить не удалось. kill/alive/sleep
+    инъектируются тестами: на Windows-хосте сигнальной группы нет.
+    """
+    import signal
+    kill = kill or os.kill
+    alive = alive or _pid_alive
+    try:
+        kill(int(pid), signal.SIGTERM)
+    except ProcessLookupError:
+        return "gone"
+    except OSError:
+        return ""
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    while time.monotonic() < deadline:
+        if not alive(pid):
+            return "sigterm"
+        sleep(0.1)
+    if not alive(pid):
+        return "sigterm"
+    try:
+        # На POSIX это SIGKILL; на Windows-хосте (тесты) SIGKILL нет — fallback
+        # SIGTERM: ветка всё равно вызывается только при platform != nt.
+        kill(int(pid), getattr(signal, "SIGKILL", signal.SIGTERM))
+    except OSError:
+        return "sigterm"            # SIGTERM уже ушёл: лучший достижимый способ
+    return "sigkill"
+
+
+def _terminate_pid(pid, platform=None, kill=None, alive=None):
+    """Остановить процесс: psutil, без него — taskkill (Windows) / SIGTERM.
+
+    Возвращает способ ('psutil' / 'taskkill' / 'sigterm' / 'sigkill' / 'gone' /
+    '' при неудаче). Windows: дерево процессов убивает taskkill /T /F. POSIX:
+    SIGTERM и SIGKILL-эскалация (killpg не используем — llama-server живёт в
+    нашей группе). Без psutil не падаем: мастер до установки зависимостей тоже
+    должен работать.
+    """
+    platform = platform or slate_platform.platform_name()
     try:
         import psutil
     except Exception:
@@ -2577,19 +2631,14 @@ def _terminate_pid(pid):
             return "gone"
         except Exception:
             pass  # процесс недоступен/упал - пробуем системный способ ниже
-    if os.name == "nt":
+    if platform == "nt":
         try:
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                            capture_output=True, timeout=15, creationflags=0x08000000)
             return "taskkill"
         except Exception:
             return ""
-    try:
-        import signal
-        os.kill(pid, signal.SIGTERM)
-        return "sigterm"
-    except Exception:
-        return ""
+    return _terminate_posix(pid, kill=kill, alive=alive)
 
 
 def restart_engine(dry_run=False):
@@ -2629,7 +2678,7 @@ def restart_engine(dry_run=False):
         plan["error"] = "Файл модели из настроек не найден: %s" % model
         return plan
     if not os.path.isfile(exe):
-        plan["error"] = "Не найден llama-server.exe: %s" % exe
+        plan["error"] = "Не найден %s: %s" % (os.path.basename(exe), exe)
         return plan
     if dry_run:
         plan["ok"] = True
@@ -3150,7 +3199,7 @@ def start_router_engine(dry_run=False):
         plan["error"] = "Движок уже работает (pid %s); старый движок не трогаем" % cur["pid"]
         return plan
     if not os.path.isfile(exe):
-        plan["error"] = "Не найден llama-server.exe: %s" % exe
+        plan["error"] = "Не найден %s: %s" % (os.path.basename(exe), exe)
         return plan
     popen_kwargs = {
         "cwd": HOME,
@@ -4383,8 +4432,23 @@ class Handler(BaseHTTPRequestHandler):
         obj = self._body_json(body)
         if obj is None:
             return self._json({"error": {"message": "bad json"}}, 400)
+        repo = obj.get("repo") or ""
+        files = obj.get("files") or []
+        # Компаньоны (tokenizer/*, PLE/MTP/mmproj GGUF, README): только по явному
+        # companions=true ИЛИ если ВСЕ имена запроса каталог уже отдаёт в
+        # other_files/aux-наборах detail(). Смешанный запрос требует явного флага.
+        allow = bool(obj.get("companions"))
+        if not allow and catalog.has_companion_files(files):
+            try:
+                allow = catalog.companions_listed(repo, files)
+            except Exception:
+                allow = False       # каталог недоступен: без явного флага не рискуем
+        if allow and not obj.get("confirm"):
+            return self._json({"error": {"message":
+                                         "нужно явное подтверждение (confirm): скачивание компаньонов"}},
+                              400)
         try:
-            job = APP["downloads"].start(obj.get("repo") or "", obj.get("files") or [])
+            job = APP["downloads"].start(repo, files, allow_companions=allow)
         except ValueError as exc:
             return self._json({"error": {"message": str(exc)}}, 400)
         return self._json(job, 201)

@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+import slate_platform
 import slate_provider as provider
 import slate_update as updater
 
@@ -38,7 +39,10 @@ DOWNLOAD_TIMEOUT = 120
 HOME = os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Реестр компонентов. engine=True: установка останавливает движок и блокирует load_model.
-COMPONENTS = [
+# CUDA — компонент Windows-сборки llama.cpp; на macOS/Linux в реестре его нет:
+# Metal/CPU работает без отдельного runtime, а строка-примечание добавляется в
+# list_components (id "platform", без установки и без гейта движка).
+_COMPONENTS_ALL = [
     {"id": "llama", "title": "llama.cpp", "desc": "движок GGUF: llama-server",
      "engine": True, "kind": "runtime"},
     {"id": "strata", "title": "Strata", "desc": "внешний движок (stock CLI)",
@@ -54,8 +58,27 @@ COMPONENTS = [
      "desc": "cudart/cublas DLL для GPU-оффлоада; без них llama.cpp работает в CPU-режиме",
      "engine": True, "kind": "runtime"},
 ]
-BY_ID = {c["id"]: c for c in COMPONENTS}
-ENGINE_COMPONENTS = {c["id"] for c in COMPONENTS if c["engine"]}
+
+
+def _build_registry():
+    """(components, by_id, engine_ids) для текущей платформы: CUDA только Windows."""
+    comps = [c for c in _COMPONENTS_ALL
+             if c["id"] != "cuda" or slate_platform.is_windows()]
+    return comps, {c["id"]: c for c in comps}, {c["id"] for c in comps if c["engine"]}
+
+
+COMPONENTS, BY_ID, ENGINE_COMPONENTS = _build_registry()
+
+
+def set_platform(name=""):
+    """Переопределить платформу (тесты): реестр и CUDA-строка пересобираются."""
+    global COMPONENTS, BY_ID, ENGINE_COMPONENTS
+    slate_platform.set_platform(name)
+    COMPONENTS, BY_ID, ENGINE_COMPONENTS = _build_registry()
+
+
+def platform():
+    return slate_platform.platform_name()
 
 PACKAGES = [
     {"name": "pystray", "dist": "pystray"},
@@ -395,7 +418,7 @@ def _llama_version(exe):
 
 def probe_llama(home=None):
     home = home or HOME
-    exe = os.path.join(home, "bin", "llama-server.exe")
+    exe = slate_platform.llama_server_path(home)
     if not os.path.isfile(exe):
         return {"installed": False, "version": "", "exe": exe}
     return {"installed": True, "version": _llama_version(exe), "exe": exe}
@@ -556,7 +579,7 @@ def python_candidates(home=None):
     path = _read_python_path(home)
     if path:
         out.append(path)
-    out.append(os.path.join(home, "runtime", "python", "python.exe"))
+    out.append(os.path.join(home, "runtime", "python", *slate_platform.python_exe_rel()))
     out.append(sys.executable)
     seen, uniq = set(), []
     for p in out:
@@ -1064,6 +1087,23 @@ def _extract_tar(src, dest, strip_root=""):
                 continue
             with src_file, open(target, "wb") as wf:
                 shutil.copyfileobj(src_file, wf)
+            _keep_exec_bit(target, member.mode)
+
+
+def _keep_exec_bit(path, mode):
+    """POSIX: сохранить бит исполнения из tar.
+
+    Бандл Strata (bin/strata) и astral python (bin/python3) приходят как
+    исполняемые файлы; копирование байтов без mode оставляло их не-x, и
+    запуск падал с «Permission denied».
+    """
+    if os.name == "nt":
+        return
+    try:
+        if int(mode or 0) & 0o111:
+            os.chmod(path, (os.stat(path).st_mode & 0o7777) | (int(mode) & 0o777))
+    except OSError:
+        pass
 
 
 def extract_archive(src, dest, strip_root=""):
@@ -1544,8 +1584,8 @@ def _install_strata(job, target, home):
         exe = provider.find_bundle_entry(target_dir)
         if not exe:
             raise RuntimeError(
-                "после распаковки не найдена точка входа Strata: искали "
-                "bin\\strata.cmd, strata.cmd и strata.exe в %s" % target_dir)
+                "после распаковки не найдена точка входа Strata: искали %s в %s"
+                % (provider.searched_entry_names(), target_dir))
         version = (entry.get("version") if target == "latest"
                    else str(pins_for("strata", home).get("version") or ""))
         with open(os.path.join(target_dir, "version.json"), "w", encoding="utf-8") as fh:
@@ -1558,11 +1598,16 @@ def _install_strata(job, target, home):
 
 
 def _flatten_python_dir(stage):
-    """astral-архив кладёт python.exe в python/: после strip_root он должен быть в корне."""
-    if os.path.isfile(os.path.join(stage, "python.exe")):
+    """astral-архив кладёт python.exe в python/: после strip_root он должен быть в корне.
+
+    POSIX-сборка (aarch64-apple-darwin) приходит как python/bin/python3 —
+    поэтому наличие интерпретатора проверяем платформенным путём.
+    """
+    rel = slate_platform.python_exe_rel()
+    if os.path.isfile(os.path.join(stage, *rel)):
         return stage
     nested = os.path.join(stage, "python")
-    if os.path.isfile(os.path.join(nested, "python.exe")):
+    if os.path.isfile(os.path.join(nested, *rel)):
         tmp = stage + ".flat"
         if os.path.exists(tmp):
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1570,11 +1615,11 @@ def _flatten_python_dir(stage):
         for name in os.listdir(nested):
             shutil.move(os.path.join(nested, name), os.path.join(tmp, name))
         shutil.rmtree(nested, ignore_errors=True)
-        return tmp if os.path.isfile(os.path.join(tmp, "python.exe")) else stage
-    for root, _dirs, files in os.walk(stage):
-        if "python.exe" in files:
+        return tmp if os.path.isfile(os.path.join(tmp, *rel)) else stage
+    for root, _dirs, _files in os.walk(stage):
+        if os.path.isfile(os.path.join(root, *rel)):
             return root
-    raise RuntimeError("в архиве Python нет python.exe")
+    raise RuntimeError("в архиве Python нет %s" % os.path.join(*rel))
 
 
 def _same_path(a, b):
@@ -1598,7 +1643,7 @@ def _install_python(job, target, home):
         shutil.rmtree(stage, ignore_errors=True)
     _set_job(job, progress=70, message="распаковка %s" % art["name"])
     target_dir = os.path.join(runtime, "python")
-    target_exe = os.path.join(target_dir, "python.exe")
+    target_exe = os.path.join(target_dir, *slate_platform.python_exe_rel())
     backup = ""
     try:
         extract_archive(src, stage, strip_root="python")
@@ -1679,6 +1724,9 @@ def start_install(comp, target="pinned", home=None):
     comp = str(comp or "").strip()
     target = str(target or "pinned").strip()
     if comp not in BY_ID:
+        if comp == "cuda":
+            return {"error": "CUDA-компонент есть только в Windows-сборке: на этой "
+                             "платформе llama.cpp работает через Metal/CPU"}
         return {"error": "неизвестный компонент: " + (comp or "(пусто)")}
     if comp == "slate":
         return {"error": "самообновление Slate перезапускает панель: используется "
@@ -2216,6 +2264,8 @@ def list_components(home=None):
             item["rollback_label"] = _backup_label(backup)
             item["latest_error"] = latest_error or str(info.get("error") or "")
         items.append(item)
+    if not slate_platform.is_windows():
+        items.append(_platform_note_item())
     checked = [float((cache.get("latest", {}).get(c["id"]) or {}).get("checked_at") or 0)
                for c in COMPONENTS]
     return {"components": items,
@@ -2223,6 +2273,42 @@ def list_components(home=None):
             "busy": bool(_active_install_job()),
             "cache_ttl": CACHE_TTL,
             "checked_at": max(checked) if checked else 0}
+
+
+def _platform_note_item():
+    """Строка-примечание вместо CUDA на macOS/Linux: установки нет, гейта нет.
+
+    Ускорение даёт сам бинарник llama.cpp (Metal на macOS), отдельного runtime,
+    как CUDA на Windows, здесь не бывает. id "platform" не входит в BY_ID:
+    start_install по нему отвечает «неизвестный компонент».
+    """
+    mac = slate_platform.is_macos()
+    return {
+        "id": "platform",
+        "title": "Metal/CPU" if mac else "CPU",
+        "desc": ("llama.cpp на macOS ускоряется Metal; CUDA-компонент — только в "
+                 "Windows-сборке" if mac else
+                 "llama.cpp на Linux использует CPU-сборку; CUDA-компонент — только "
+                 "в Windows-сборке"),
+        "kind": "info",
+        "engine": False,
+        "installable": False,
+        "info": True,
+        "installed": True,
+        "installed_version": "Metal" if mac else "CPU",
+        "pinned_version": "",
+        "latest_version": "",
+        "latest_checked": 0.0,
+        "latest_error": "",
+        "status": "info",
+        "update_disabled": True,
+        "update_note": "",
+        "notes": (["Metal включён в macos-сборку llama.cpp (arm64/x64)",
+                   "CUDA runtime и DLL на macOS не нужны и не ставятся"]
+                  if mac else
+                  ["Linux-сборка llama.cpp — CPU (или своя CUDA/ROCm сборка)",
+                   "CUDA-компонент Slate ставится только на Windows"]),
+    }
 
 
 def get_job(job_id):

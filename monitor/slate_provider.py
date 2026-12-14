@@ -9,6 +9,8 @@ import tempfile
 import time
 import urllib.request
 
+import slate_platform
+
 # HOME — как в slate.py: SLATE_HOME или родитель каталога monitor.
 HOME = os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -21,38 +23,53 @@ CONFIG_DEFAULT = {
 }
 
 # Точки входа бандла Strata: терминальная поставка — bin/strata.cmd (несёт свой
-# Python внутри), старые сборки — strata.exe. bin/ главнее корня.
-ENTRY_NAMES = ("strata.cmd", "strata.exe")
+# Python внутри), старые сборки — strata.exe; mac/linux tar — extensionless
+# bin/strata. Принимаем все формы на всех платформах, ранг решает платформа.
+ENTRY_NAMES = ("strata.cmd", "strata.exe", "strata.bat", "strata")
 # Рантайм/данные: точку входа там не ищем (обход ~200 МБ python/ на каждый запрос).
 _SKIP_DIRS = {"python", "site-packages", "lib", "dlls", "libs", "data", "docs",
               "ref", "third_party", ".git", "__pycache__", "node_modules"}
+
+
+def entry_names():
+    """Точки входа в порядке предпочтения текущей платформы."""
+    return slate_platform.strata_entry_names()
+
+
+def searched_entry_names():
+    """Человеческий список «что искали» для сообщения об ошибке."""
+    names = entry_names()
+    return ", ".join(["bin/" + n for n in names] + list(names))
 
 
 def _entry_rank(path, root):
     rel_dir = os.path.relpath(os.path.dirname(path), root)
     parts = [p.lower() for p in rel_dir.replace("\\", "/").split("/")
              if p not in ("", ".")]
-    kind = 0 if path.lower().endswith(".cmd") else 1
+    try:
+        kind = entry_names().index(os.path.basename(path).lower())
+    except ValueError:
+        kind = len(entry_names())
     return (0 if "bin" in parts else 1, len(parts), kind, os.path.normcase(path))
 
 
 def find_bundle_entry(root):
-    """Лучшая точка входа в распакованном бандле: bin/strata.cmd или strata.exe.
+    """Лучшая точка входа в распакованном бандле: bin/strata[.cmd] или strata[.exe].
 
     Ищем рекурсивно: архив может распаковаться в подпапку
-    (strata-terminal-<версия>/bin/strata.cmd). bin/ важнее корня, при равенстве
-    — .cmd (документированный вход терминала). "" — если ничего нет.
+    (strata-terminal-<версия>/bin/strata.cmd). bin/ важнее корня, при равенстве —
+    платформенный порядок entry_names (Windows: .cmd; macOS/Linux: extensionless
+    bin/strata из tar.gz). "" — если ничего нет.
     """
     if not root or not os.path.isdir(root):
         return ""
+    accepted = {n.lower() for n in ENTRY_NAMES}
     found = []
     for base, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d.lower() not in _SKIP_DIRS]
-        low = {f.lower(): f for f in files}
-        for name in ENTRY_NAMES:
-            real = low.get(name)
-            if real:
-                found.append(os.path.join(base, real))
+        for f in files:
+            if f.lower() in accepted:
+                found.append(os.path.join(base, f))
     if not found:
         return ""
     return sorted(found, key=lambda p: _entry_rank(p, root))[0]
@@ -61,12 +78,15 @@ def find_bundle_entry(root):
 def find_exe(cfg, home=None):
     """CLI Strata: явный cfg, затем наш tools/strata, затем PATH и Programs."""
     tools = os.path.join(home or HOME, "tools", "strata")
-    for cand in (cfg.get("strata_exe"),
-                 os.path.join(tools, "bin", "strata.cmd"),
-                 os.path.join(tools, "bin", "strata.exe"),
-                 os.path.join(tools, "strata.exe")):
-        if cand and os.path.isfile(cand):
-            return cand
+    explicit = cfg.get("strata_exe")
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    names = entry_names()
+    for base in (os.path.join(tools, "bin"), tools):
+        for name in names:
+            cand = os.path.join(base, name)
+            if os.path.isfile(cand):
+                return cand
     # архив мог распаковаться в подпапку (strata-terminal-<версия>/bin/strata.cmd)
     nested = find_bundle_entry(tools)
     if nested:
@@ -75,7 +95,7 @@ def find_exe(cfg, home=None):
     if found:
         return found
     programs = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs",
-                            "Strata", "strata.exe")
+                            "Strata", slate_platform.exe_name("strata"))
     return programs if os.path.isfile(programs) else ""
 
 
@@ -84,6 +104,28 @@ def config_path(monitor_dir):
 
 
 _CREATE_NO_WINDOW = 0x08000000
+
+# POSIX: сколько ждать добровольного выхода после SIGTERM перед SIGKILL.
+POSIX_TERM_WAIT = 3.0
+
+
+def _posix_kill_group(pid, sig):
+    """Сигнал группе процесса (свой лидер сессии: start_new_session=True).
+
+    Best effort: EPERM/ESRCH не пробрасываем — убийство не должно валить панель.
+    """
+    import signal
+    signum = getattr(signal, sig) if isinstance(sig, str) else sig
+    try:
+        os.killpg(os.getpgid(pid), signum)
+        return True
+    except OSError:
+        pass
+    try:
+        os.kill(pid, signum)
+        return True
+    except OSError:
+        return False
 
 
 def launch_log_path(home=None):
@@ -217,17 +259,33 @@ def engine_log_tail(home=None, engine_dir=None, lines=5):
     return out
 
 
+def _pid_alive(pid):
+    """Процесс ещё существует? (os.kill(pid, 0) — проверка без сигнала).
+
+    Только POSIX: на Windows os.kill(pid, 0) завершает процесс, а ветка
+    там taskkill /T /F.
+    """
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except OSError:
+        return False
+    return True
+
+
 def _kill_process_tree(pid):
     """Убить дерево процесса, а не только прямого ребёнка.
 
     Windows: cmd.exe (обёртка .cmd/.bat) умирает от обычного kill, а внук
     (python бандла Strata) остаётся жить и держит унаследованные дескрипторы;
-    поэтому нужен taskkill /T /F. POSIX: свой процесс-лидер сессии (killpg),
-    затем psutil-дети. Ошибки не пробрасываем: убийство — best effort.
+    поэтому нужен taskkill /T /F. POSIX: свой процесс-лидер сессии (killpg):
+    сначала SIGTERM, короткое ожидание, затем SIGKILL и psutil-дети. Ошибки не
+    пробрасываем: убийство — best effort.
     """
     if not pid:
         return
-    if os.name == "nt":
+    if slate_platform.is_windows():
         try:
             cp = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                                 stdout=subprocess.DEVNULL,
@@ -238,12 +296,20 @@ def _kill_process_tree(pid):
         except (OSError, subprocess.SubprocessError):
             pass
     else:
-        try:
-            import signal
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-            return
-        except OSError:
-            pass
+        if _posix_kill_group(pid, "SIGTERM"):
+            # Вендорский CLI завершается не мгновенно: даём ему шанс убрать
+            # движок сам, и только потом добиваем группу.
+            try:
+                import signal
+                deadline = time.monotonic() + POSIX_TERM_WAIT
+                while time.monotonic() < deadline:
+                    if not _pid_alive(pid):
+                        return
+                    time.sleep(0.1)
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+                return
+            except OSError:
+                pass
     try:
         import psutil
         parent = psutil.Process(pid)
