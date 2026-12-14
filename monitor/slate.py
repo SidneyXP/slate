@@ -2250,7 +2250,9 @@ def model_path_problem(path):
     if not path or not os.path.isfile(path):
         return "файл модели не найден"
     name = os.path.basename(path)
-    if catalog.is_aux(name):
+    # .strata - не компаньон: AUX_RE ловит расширение, но падает он ниже по движку,
+    # иначе пользователь получает неверное «это компаньон» вместо «это движок Strata».
+    if catalog.is_aux(name) and not name.lower().endswith(".strata"):
         return "это компаньон Strata (PLE/mmproj/токенизатор), llama.cpp его не открывает"
     arch = ""
     try:
@@ -3403,6 +3405,25 @@ def _hf_budget_left():
 APP = {}
 
 
+def download_pending_for(path):
+    """Id активной задачи загрузки, которая скачивает именно этот файл ('' если нет)."""
+    path = os.path.normcase(os.path.abspath(str(path or "")))
+    if not path:
+        return ""
+    try:
+        jobs = APP["downloads"].list()
+    except Exception:
+        return ""
+    for j in jobs:
+        if j.get("status") not in ("queued", "running"):
+            continue
+        dest = str(j.get("dest_dir") or "")
+        for name in j.get("files") or []:
+            if os.path.normcase(os.path.abspath(os.path.join(dest, str(name)))) == path:
+                return j.get("id") or ""
+    return ""
+
+
 class Sse1(Sse):
     def __init__(self, handler):
         Sse.__init__(self, handler)
@@ -3734,10 +3755,24 @@ class Handler(BaseHTTPRequestHandler):
         if obj is None:
             return self._json({"error": {"message": "bad json"}}, 400)
         values = obj.get("values") or {}
-        problem = model_path_problem(values.get("model") or "")
+        model_path = values.get("model") or ""
+        problem = model_path_problem(model_path)
+        pending = ""
+        if (problem == "файл модели не найден"
+                and catalog.engine_of(os.path.basename(model_path)) == "llama.cpp"):
+            # Мастер применяет настройки сразу после старта загрузки: воркер пишет
+            # <name>.part-slate и переименовывает файл только на финише, поэтому путь
+            # ещё не существует. Настоящая проверка - при запуске движка
+            # (restart_engine), так что здесь достаточно предупредить.
+            pending = download_pending_for(model_path)
+            if pending:
+                problem = ""
         if problem:
             return self._json({"error": {"message": problem}, "errors": [problem]}, 400)
         errors, warnings = engine_settings.validate(values, APP["conf"]["upstream_port"], gpu_count=machine_info().get("gpu_count") or None)
+        if pending:
+            warnings = list(warnings) + [
+                "файл модели ещё скачивается (задача %s): запускайте движок после завершения загрузки" % pending]
         if errors:
             return self._json({"error": {"message": "; ".join(errors)}, "errors": errors,
                                "warnings": warnings}, 400)
@@ -4103,6 +4138,20 @@ class Handler(BaseHTTPRequestHandler):
             elif kind == "remote":
                 repo = spec.get("repo") or ""
                 meta, _d = model_meta_remote(repo, spec.get("series") or "", spec.get("quant") or "")
+                # Мастер настраивает start-engine.bat для llama.cpp: Strata-паки и
+                # репозитории без GGUF-квантов здесь не модель - честно отказываем.
+                groups = _d.get("groups") or []
+                g = next((x for x in groups if x.get("series") == meta.get("series")), None)
+                if g is not None and (g.get("engine") or "llama.cpp") != "llama.cpp":
+                    return self._json({"error": {"message":
+                        "%s запускается движком Strata, а мастер настраивает llama.cpp. "
+                        "Скачайте Strata-пакет на странице Models и загрузите его через провайдер Strata."
+                        % (g.get("series") or repo)}}, 400)
+                if not (_d.get("gguf_groups") or []):
+                    return self._json({"error": {"message":
+                        "В репозитории %s нет GGUF-квантов для llama.cpp (только Strata-паки/компаньоны). "
+                        "Скачайте Strata-пакет на странице Models и загрузите его через провайдер Strata."
+                        % repo}}, 400)
                 label = repo + (" · " + meta["series"] if meta.get("series") else "")
                 hf = repo + (":" + meta["quant"] if meta.get("quant") else "")
                 source = {"model": "", "hf_repo": hf}

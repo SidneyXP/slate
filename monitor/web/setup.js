@@ -304,10 +304,13 @@ $("#rsearch").onclick = () => { RW.q = $("#rq").value.trim(); RW.page = 0; loadW
 $("#rq").addEventListener("keydown", e => { if (e.key === "Enter") { RW.q = $("#rq").value.trim(); RW.page = 0; loadWindow(); } });
 
 const isDraftSeries = g => !!(g && (g.draft || /dflash|-mtp|mtp[-_.]|eagle|draft|vocab|mmproj|refusal/i.test(String(g.series || ""))));
+/* Strata-пак - не модель llama.cpp: мастер настраивает start-engine.bat, поэтому
+   такие группы можно скачать (страница Models), но не выбрать здесь. */
+const isStrataGroup = g => !!(g && (g.engine === "strata" || g.kind === "strata" || String(g.series || "").toLowerCase().endsWith(".strata")));
 
 function recommendedSeries() {
   const groups = ((remoteDetail && remoteDetail.groups) || [])
-    .filter(g => !isDraftSeries(g));
+    .filter(g => !isDraftSeries(g) && !isStrataGroup(g));
   if (!groups.length) return "";
   // по умолчанию — самый крупный квант, который полностью влезает в VRAM:
   // тот же критерий, что у серверного бейджа «Полностью в VRAM» (fit_hint).
@@ -357,14 +360,21 @@ function quantBlockHtml(d) {
   const tierOf = f => f === "vram" ? "vram" : f === "ram" ? "fit" : f;
   const onFits = new Set([...document.querySelectorAll("#rfilters input[data-fit]:checked")].map(i => i.dataset.fit));
   const all = (d.groups || []).filter(g => !isDraftSeries(g));
+  const selectable = all.filter(g => !isStrataGroup(g));
   const vis = all.filter(g => !g.fit || onFits.has(tierOf(g.fit[0])));
   const recSeries = recommendedSeries();
   const rows = vis.map(g => {
     const draft = isDraftSeries(g);
-    const isRec = !draft && g.series === recSeries;
-    const checked = !draft && selection.kind === "remote" && selection.repo === d.id && selection.series === g.series;
+    const strata = isStrataGroup(g);
+    const isRec = !draft && !strata && g.series === recSeries;
+    const checked = !draft && !strata && selection.kind === "remote" && selection.repo === d.id && selection.series === g.series;
+    const off = draft
+      ? 'data-draft="1" aria-disabled="true" style="opacity:.55" title="Draft-модель для speculative decoding — не основная модель"'
+      : strata
+        ? 'data-strata="1" aria-disabled="true" style="opacity:.55" title="Strata-пакет: скачивается на странице Models и запускается провайдером Strata, не llama.cpp"'
+        : "";
     return `<div class="pick-row qrow" role="radio" tabindex="0" aria-checked="${checked}"
-        ${draft ? 'data-draft="1" aria-disabled="true" style="opacity:.55" title="Draft-модель для speculative decoding — не основная модель"' : ""}
+        ${off}
         data-series="${esc(g.series)}" data-repo="${esc(d.id)}" data-label="${esc(g.series)}">
       <span class="dot"></span>
       <span style="font-family:var(--font-mono);font-size:12px">${esc(g.series)}
@@ -379,9 +389,11 @@ function quantBlockHtml(d) {
   }).join("");
   return `<div class="rquant">
     <div class="rq-head">Кванты: <b>${esc(d.id)}</b><span class="dim"> · выбран рекомендуемый, можно переопределить</span></div>
-    ${rows || (all.length
+    ${rows || (selectable.length
       ? '<p class="note">Нет квантов под включённые фильтры памяти — включите нужные тиры выше.</p>'
-      : '<p class="note">GGUF-файлов нет.</p>')}
+      : all.length
+        ? '<p class="note">В репозитории нет GGUF-квантов для llama.cpp — только Strata-паки. Скачайте их на странице Models: такие пакеты запускает провайдер Strata.</p>'
+        : '<p class="note">GGUF-файлов нет.</p>')}
   </div>`;
 }
 
@@ -404,7 +416,7 @@ async function openRepo(id) {
     const rec = recommendedSeries();
     const tierOf2 = f => f === "vram" ? "vram" : f === "ram" ? "fit" : f;
     const onFits2 = new Set([...document.querySelectorAll("#rfilters input[data-fit]:checked")].map(i => i.dataset.fit));
-    const vis = groups.filter(x => !isDraftSeries(x) && (!x.fit || onFits2.has(tierOf2(x.fit[0]))));
+    const vis = groups.filter(x => !isDraftSeries(x) && !isStrataGroup(x) && (!x.fit || onFits2.has(tierOf2(x.fit[0]))));
     const g = vis.find(x => x.series === rec) || vis[0];
     if (g) selection = { kind: "remote", repo: id, series: g.series, label: id + " · " + g.series };
   }
@@ -417,6 +429,10 @@ $("#remote-repos").addEventListener("click", e => {
   if (q) {
     if (q.dataset.draft) {
       foot("Это draft-модель для speculative decoding — её нельзя выбрать как основную. Выберите квант основной модели.", false);
+      return;
+    }
+    if (q.dataset.strata) {
+      foot("Это Strata-пакет: он запускается провайдером Strata, а мастер настраивает llama.cpp. Скачайте пакет на странице Models.", false);
       return;
     }
     selection = { kind: "remote", repo: q.dataset.repo, series: q.dataset.series,
@@ -504,11 +520,29 @@ $("#copy-rec").onclick = async () => {
   try { await navigator.clipboard.writeText(rec.command); foot("Команда скопирована.", true); }
   catch (_) { foot("Буфер обмена недоступен.", false); }
 };
-$("#apply-rec").onclick = () => {
+$("#apply-rec").onclick = async () => {
   if (!rec) return;
   const dl = needsDownload();
   $("#apply-msg").textContent = "";
-  $("#apply-diff").textContent = rec.changed ? (rec.diff || "(дифф недоступен)") : "Изменений нет.";
+  let diff = rec.changed ? (rec.diff || "(дифф недоступен)") : "Изменений нет.";
+  if (dl) {
+    // Честный дифф: с загрузкой в .bat попадёт путь в папке моделей, а не --hf-repo,
+    // поэтому спрашиваем превью у сервера с теми значениями, которые реально уйдут
+    // в api/settings/apply (см. обработчик apply-form).
+    const g = selectedGroup();
+    const first = (g && g.files && g.files[0] && g.files[0].name) || "";
+    const modelsDir = String((profileData && profileData.profile && profileData.profile.models_dir) || "")
+      .replace(/[\\/]+$/, "");
+    const values = Object.assign({}, rec.values, {
+      model: modelsDir + "\\" + repoDirName(selection.repo) + "\\" + first.replace(/\//g, "\\"),
+      hf_repo: "" });
+    try {
+      const pv = await apiJson("api/settings/preview", postJson({ values }));
+      diff = pv.changed ? (pv.diff || "(дифф недоступен)") : "Изменений нет.";
+    } catch (_) { /* превью недоступно - показываем дифф подбора */ }
+    $("#apply-msg").textContent = "Модель скачивается в папку models; настройки применятся сразу, движок запускайте после завершения загрузки.";
+  }
+  $("#apply-diff").textContent = diff;
   $("#apply-dlg").showModal();
 };
 $("#apply-form").addEventListener("submit", async e => {

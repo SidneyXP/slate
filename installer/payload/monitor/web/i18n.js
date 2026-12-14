@@ -670,8 +670,18 @@
   Object.assign(EXACT, {
     "В настройки": "To Settings", "Slate · Мастер настройки": "Slate · Setup wizard",
     "Мастер настройки": "Setup wizard", "Требуется этим сервером": "Required by this server",
-    "Содержание запроса": "Request contents", "перемещение · вкладки · копирование": "move · tabs · copy"
+    "Содержание запроса": "Request contents", "перемещение · вкладки · копирование": "move · tabs · copy",
+    /* мастер /setup: Strata-паки скачиваются, но не настраиваются как llama.cpp */
+    "Это Strata-пакет: он запускается провайдером Strata, а мастер настраивает llama.cpp. Скачайте пакет на странице Models.": "This is a Strata pack: the Strata provider runs it, while this wizard configures llama.cpp. Download the pack on the Models page.",
+    "Strata-пакет: скачивается на странице Models и запускается провайдером Strata, не llama.cpp": "Strata pack: downloaded on the Models page, run by the Strata provider, not llama.cpp",
+    "В репозитории нет GGUF-квантов для llama.cpp — только Strata-паки. Скачайте их на странице Models: такие пакеты запускает провайдер Strata.": "This repository has no GGUF quants for llama.cpp — only Strata packs. Download them on the Models page: the Strata provider runs such packs.",
+    "Модель скачивается в папку models; настройки применятся сразу, движок запускайте после завершения загрузки.": "The model is downloading into the models folder; settings apply right away — start the engine after the download finishes."
   });
+  FRAG.push(
+    ["провайдером", "provider"], ["провайдер", "provider"],
+    ["Strata-паки", "Strata packs"], ["Strata-пакет", "Strata pack"],
+    ["пакеты", "packs"], ["пакет", "pack"]
+  );
 
   FRAG.push(
     ["с", "with"], ["токены", "tokens"], ["а", "but"], ["гиб", "GiB"], ["один", "one"],
