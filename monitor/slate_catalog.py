@@ -611,6 +611,57 @@ def _safe_rel(name):
     return "/".join(parts)
 
 
+def companion_file_names(d):
+    """Имена компаньонов/не-модельных файлов из detail(): other_files + aux-списки.
+
+    Только по этим именам API может вывести разрешение компаньона без явного
+    companions=true: other_files (tokenizer/*, README, config.json) и
+    собственные списки detail() - companions (aux GGUF), mmproj_files,
+    draft_files. Небезопасные/пустые имена отбрасывает тот же _safe_rel.
+    """
+    names = set()
+    for key in ("other_files", "companions", "mmproj_files", "draft_files"):
+        for f in ((d or {}).get(key) or []):
+            name = (f.get("name") if isinstance(f, dict) else f) or ""
+            rel = _safe_rel(name)
+            if rel:
+                names.add(rel)
+    return names
+
+
+def _request_names(files):
+    """Нормализованные имена из payload files; None, если есть недопустимое имя."""
+    out = []
+    for f in files or []:
+        name = (f.get("name") if isinstance(f, dict) else f) or ""
+        rel = _safe_rel(name)
+        if not rel:
+            return None
+        out.append(rel)
+    return out
+
+
+def has_companion_files(files):
+    """True, если среди запрошенных имён есть не-модельный файл (компаньон/aux)."""
+    names = _request_names(files)
+    if not names:
+        return False
+    return any(not is_downloadable_file(n) for n in names)
+
+
+def companions_listed(repo, files):
+    """True, если КАЖДОЕ запрошенное имя есть в other_files/aux-наборе detail(repo).
+
+    Послабление только для запросов целиком из известных компаньонов: смешанный
+    запрос (модель + компаньон) требует явного companions=true. Ходит в HF
+    (detail) - вызывающий код сам решает, когда этот запрос допустим.
+    """
+    names = _request_names(files)
+    if not names:
+        return False
+    return set(names) <= companion_file_names(detail(repo))
+
+
 class Downloads:
     """Очередь загрузок GGUF с Hugging Face: один воркер, .part3 -> rename, отмена по чанкам."""
 
@@ -622,8 +673,15 @@ class Downloads:
         self.seq = 0
         self.worker = None
 
-    def start(self, repo, files):
-        """files: [{'name': 'x.gguf', 'size': 123}] или список имён. Возвращает job."""
+    def start(self, repo, files, allow_companions=False):
+        """files: [{'name': 'x.gguf', 'size': 123}] или список имён. Возвращает job.
+
+        allow_companions=True разрешает только явно перечисленные компаньоны
+        (tokenizer/*, PLE/MTP/mmproj GGUF, README и т.п.): воркер качает их как
+        обычные файлы в папку репозитория (подпапки, .part-slate, размер,
+        отмена), но они не становятся моделью и не меняют классификацию
+        каталога. Без флага поведение прежнее: не-модельный файл - ValueError.
+        """
         if not valid_repo(repo):
             raise ValueError("Неверный id репозитория: %r" % (repo,))
         norm = []
@@ -635,9 +693,11 @@ class Downloads:
             clean = _safe_rel(name)
             if not clean:
                 raise ValueError("Недопустимое имя файла: %r" % (name,))
-            if not is_downloadable_file(clean):
-                raise ValueError("Модель не поддерживается (нужен GGUF для llama.cpp или Strata pack)")
-            norm.append({"name": clean, "size": size})
+            companion = not is_downloadable_file(clean)
+            if companion and not allow_companions:
+                raise ValueError("Файл-компаньон %r требует явного разрешения (allow_companions)"
+                                 % (name,))
+            norm.append({"name": clean, "size": size, "companion": companion})
         if not norm:
             raise ValueError("Не выбран ни одного файла")
         need = sum(f["size"] for f in norm)
@@ -648,6 +708,7 @@ class Downloads:
         with self.lock:
             self.seq += 1
             job = {"id": "dl_%03d" % self.seq, "repo": repo, "files": norm,
+                   "companions": [f["name"] for f in norm if f["companion"]],
                    "dest_dir": _dest_dir(self.models_dir, repo),
                    "total": sum(f["size"] for f in norm), "done": 0,
                    "status": "queued", "current": "", "error": "",
@@ -680,6 +741,7 @@ class Downloads:
         total, done = job["total"], job["done"]
         return {"id": job["id"], "repo": job["repo"], "status": job["status"],
                 "files": [f["name"] for f in job["files"]], "dest_dir": job["dest_dir"],
+                "companions": [f["name"] for f in job["files"] if f.get("companion")],
                 "total": total, "done": done,
                 "percent": round(done * 100.0 / total, 1) if total else None,
                 "current": job["current"], "error": job["error"],

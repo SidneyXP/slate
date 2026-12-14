@@ -130,6 +130,112 @@ def test_safe_rel_rejects_unsafe_paths_per_segment():
         assert catalog._safe_rel(name) == "", name
 
 
+def test_companion_file_names_cover_other_and_aux_lists():
+    d = {
+        "other_files": [{"name": "tokenizer/tokenizer.json", "size": 1}],
+        "companions": [{"name": "Model-PLE-Q4.gguf", "size": 2}],
+        "mmproj_files": [{"name": "mmproj-Model-f16.gguf", "size": 3}],
+        "draft_files": [{"name": "DFlash2/Model-MTP.gguf", "size": 4}],
+    }
+    assert catalog.companion_file_names(d) == {
+        "tokenizer/tokenizer.json", "Model-PLE-Q4.gguf",
+        "mmproj-Model-f16.gguf", "DFlash2/Model-MTP.gguf",
+    }
+    # небезопасные/пустые имена в набор не попадают
+    assert catalog.companion_file_names(
+        {"other_files": [{"name": "../x.json"}, {"name": "C:/y.bin"}, {"name": ""}]}) == set()
+
+
+def test_companions_listed_requires_every_requested_name():
+    d = {
+        "other_files": [{"name": "tokenizer/tokenizer.json"}],
+        "companions": [{"name": "Model-PLE-Q4.gguf"}],
+        "mmproj_files": [], "draft_files": [],
+    }
+    orig = catalog.detail
+    catalog.detail = lambda repo: d
+    try:
+        assert catalog.companions_listed("org/model", [{"name": "tokenizer/tokenizer.json"}]) is True
+        assert catalog.companions_listed("org/model", ["Model-PLE-Q4.gguf"]) is True
+        # модель в запросе не из other_files/aux-набора: нужен явный companions
+        assert catalog.companions_listed(
+            "org/model", [{"name": "tokenizer/tokenizer.json"},
+                          {"name": "Model-Q4_K_M.gguf"}]) is False
+        assert catalog.companions_listed("org/model", [{"name": "secret/unknown.bin"}]) is False
+        assert catalog.companions_listed("org/model", []) is False
+    finally:
+        catalog.detail = orig
+
+
+def test_has_companion_files_detects_non_model_requests():
+    assert catalog.has_companion_files([{"name": "Model-Q4_K_M.gguf"}]) is False
+    assert catalog.has_companion_files([{"name": "pack.strata"}]) is False
+    assert catalog.has_companion_files([{"name": "tokenizer/tokenizer.json"}]) is True
+    assert catalog.has_companion_files([{"name": "mmproj-Model-f16.gguf"}]) is True
+    assert catalog.has_companion_files([]) is False
+
+
+def test_downloads_start_rejects_companions_without_flag():
+    with tempfile.TemporaryDirectory() as tmp:
+        dl = catalog.Downloads(tmp)
+        for name in ("tokenizer/tokenizer.json", "Qwen4-35B-A3B-PLE-Q4.gguf",
+                     "MTP/sidecar.json", "README.md"):
+            try:
+                dl.start("org/model", [{"name": name, "size": 1}])
+            except ValueError as exc:
+                assert "разрешения" in str(exc), (name, exc)
+            else:
+                raise AssertionError("компаньон принят без флага: %r" % (name,))
+        assert dl.list() == []
+
+
+def _wait_terminal(dl, job_id, timeout=20):
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        job = {x["id"]: x for x in dl.list()}.get(job_id)
+        if job and job["status"] in ("done", "error", "cancelled"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError("job не завершился: %r" % (job_id,))
+
+
+def test_downloads_start_accepts_explicit_companions_with_flag():
+    old = catalog.HF_WEB
+    catalog.HF_WEB = "http://127.0.0.1:1"      # воркер не должен идти в реальный HF
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            dl = catalog.Downloads(tmp)
+            job = dl.start("org/model", [
+                {"name": "Model-Q4_K_M.gguf", "size": 0},
+                {"name": "tokenizer/tokenizer.json", "size": 0},
+                {"name": "Qwen4-35B-A3B-PLE-Q4.gguf", "size": 0},
+            ], allow_companions=True)
+            assert job["files"] == ["Model-Q4_K_M.gguf", "tokenizer/tokenizer.json",
+                                    "Qwen4-35B-A3B-PLE-Q4.gguf"], job
+            assert job["companions"] == ["tokenizer/tokenizer.json",
+                                         "Qwen4-35B-A3B-PLE-Q4.gguf"], job
+            assert job["dest_dir"] == catalog._dest_dir(tmp, "org/model")
+            final = _wait_terminal(dl, job["id"])
+            assert final["status"] in ("error", "cancelled"), final   # сеть отключена
+    finally:
+        catalog.HF_WEB = old
+
+
+def test_companion_gate_does_not_change_catalog_filtering():
+    # классификация/фильтры каталога не расслабляются: компаньон не становится моделью
+    files = [{"name": "Model-Q4_K_M.gguf", "size": 1},
+             {"name": "tokenizer/tokenizer.json", "size": 2},
+             {"name": "Model-PLE-Q4.gguf", "size": 3},
+             {"name": "pack.strata", "size": 4}]
+    assert [f["name"] for f in catalog.pick_downloadable_files(files)] == [
+        "Model-Q4_K_M.gguf", "pack.strata"]
+    assert catalog.downloadable_kind({"filename": "tokenizer/tokenizer.json"}) == ""
+    assert catalog.downloadable_kind({"filename": "Model-PLE-Q4.gguf"}) == ""
+    assert catalog.is_downloadable_file("tokenizer/tokenizer.json") is False
+    assert catalog.is_downloadable_file("Model-PLE-Q4.gguf") is False
+
+
 def test_scan_local_marks_ple():
     with tempfile.TemporaryDirectory() as tmp:
         d = os.path.join(tmp, "strata-engine__Repo")
