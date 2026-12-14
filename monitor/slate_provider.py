@@ -390,11 +390,23 @@ class Provider:
         return self.wait_up(seconds=wait_seconds)
 
     def wait_up(self, seconds=90):
-        """Ждать /health до seconds; семантика пробы не меняется."""
-        for _ in range(int(seconds * 2)):
+        """Ждать /health до seconds; семантика пробы не меняется.
+
+        Бюджет — монотонное время на стене, а не число итераций. Раньше цикл
+        был `for _ in range(int(seconds*2))`, и каждая итерация стоила до
+        0.5 с + socket timeout пробы, т.е. стена ~4x бюджета: живой
+        wait_seconds=300 шёл >380 с, клиент отменял load-запрос, а обработчик
+        продолжал ждать. Теперь стена ≤ seconds + один probe timeout: спим
+        только остаток до дедлайна.
+        """
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while time.monotonic() < deadline:
             if self.health():
                 return True
-            time.sleep(0.5)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
         return False
 
     def stop(self):
@@ -403,7 +415,9 @@ class Provider:
 
     def health(self):
         try:
-            with urllib.request.urlopen("http://127.0.0.1:%s/health" % (self.cfg.get("strata_port") or 8081), timeout=1.5) as r:
+            # таймаут короткий: проба локальная (127.0.0.1), а зависший порт
+            # не должен съедать бюджет wait_up на каждой итерации
+            with urllib.request.urlopen("http://127.0.0.1:%s/health" % (self.cfg.get("strata_port") or 8081), timeout=1.0) as r:
                 return r.status == 200
         except Exception:
             return False
