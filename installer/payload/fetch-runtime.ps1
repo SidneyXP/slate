@@ -129,7 +129,8 @@ function Get-Pinned([string]$Url, [string]$File, [string]$Sha, [string]$WorkDir)
   $part = Join-Path $WorkDir ($Sha + ".part")
   $offline = ""
   if ($OfflineDir) { $offline = Join-Path $OfflineDir $File }
-  if (Test-Path $offline) {
+  # PS 5.1: Test-Path '' бросает ParameterBindingValidationException - онлайн-режим без -OfflineDir
+  if ($offline -and (Test-Path $offline)) {
     Info "using offline: $File"
     Copy-Item $offline $dest -Force
   } else {
