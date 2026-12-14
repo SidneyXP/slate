@@ -282,6 +282,107 @@ def test_scan_local_ple_only_dir_shows_row():
         assert r["files"][0]["name"].endswith("PLE-Q4.gguf"), r
 
 
+def test_lora_and_imatrix_are_companions():
+    # LoRA-адаптер и imatrix-калибровка - не кванты модели: 0.2 ГиБ "модель" 35B
+    for name in ("lora/Model-LoRA.gguf",
+                 "v2/lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf",
+                 "Qwen4-35B-A3B-LoRA.gguf",
+                 "Qwen4-35B-A3B-imatrix.gguf",
+                 "imatrix.gguf"):
+        assert catalog.is_aux(name) is True, name
+        assert catalog.is_downloadable_file(name) is False, name
+        assert catalog.engine_of(name=name) == "unknown", name
+    assert catalog.is_aux("Model-Q4_K_M.gguf") is False
+    assert catalog.is_aux("flora-Q4_K_M.gguf") is False
+
+
+def test_detail_lora_and_imatrix_not_quants():
+    fake = {"id": "acme/Model-GGUF", "siblings": [
+        {"rfilename": "Model-Q4_K_M.gguf", "size": 20_000_000_000},
+        {"rfilename": "v2/lora/Model-LoRA.gguf", "size": 200_000_000},
+        {"rfilename": "Model-imatrix.gguf", "size": 400_000_000},
+    ], "gguf": {"architecture": "qwen3moe"}}
+    d = _with_fake_json(fake, lambda: catalog.detail("acme/Model-GGUF"))
+    assert [g["series"] for g in d["groups"]] == ["Model-Q4_K_M.gguf"], d["groups"]
+    comp = {f["name"] for f in d["companions"]}
+    assert comp == {"v2/lora/Model-LoRA.gguf", "Model-imatrix.gguf"}, comp
+    assert d["gguf_packs"] == 1, d["gguf_packs"]
+
+
+def test_adapter_only_repo_is_not_a_model():
+    fake = {"id": "acme/Model-LoRA-GGUF", "siblings": [
+        {"rfilename": "lora/Model-LoRA.gguf", "size": 200_000_000},
+    ], "gguf": {"architecture": "qwen3moe"}}
+    d = _with_fake_json(fake, lambda: catalog.detail("acme/Model-LoRA-GGUF"))
+    assert d["groups"] == [], d["groups"]
+    assert d["downloadable"] is False
+    assert d["downloadable_kind"] == ""
+    assert catalog.filter_downloadable_search_items([d]) == []
+
+
+def test_strata_mtp_pack_is_draft_not_model():
+    # MTP-пак Strata - draft-голова (~0.3 ГиБ), а не модель: в группы не попадает
+    fake = {"id": "strata-engine/Model-Strata", "siblings": [
+        {"rfilename": "Model-Compact.strata", "size": 11_000_000_000},
+        {"rfilename": "Model-MTP.strata", "size": 300_000_000},
+    ], "gguf": {"architecture": "strata-ple"}}
+    d = _with_fake_json(fake, lambda: catalog.detail("strata-engine/Model-Strata"))
+    assert [g["series"] for g in d["groups"]] == ["Model-Compact.strata"], d["groups"]
+    assert [f["name"] for f in d["draft_files"]] == ["Model-MTP.strata"], d["draft_files"]
+
+
+def test_strata_vision_pack_is_companion():
+    # Vision-пак Strata - проектор изображений (аналог mmproj), не модель
+    assert catalog.is_downloadable_file("Model-Vision.strata") is False
+    assert catalog.is_downloadable_file("Model-Compact.strata") is True
+    fake = {"id": "strata-engine/Model-Strata", "siblings": [
+        {"rfilename": "Model-Compact.strata", "size": 11_000_000_000},
+        {"rfilename": "Model-Vision.strata", "size": 900_000_000},
+    ], "gguf": {"architecture": "strata-ple"}}
+    d = _with_fake_json(fake, lambda: catalog.detail("strata-engine/Model-Strata"))
+    assert [g["series"] for g in d["groups"]] == ["Model-Compact.strata"], d["groups"]
+    assert [f["name"] for f in d["companions"]] == ["Model-Vision.strata"], d["companions"]
+
+
+def test_scan_local_vision_strata_is_companion():
+    with tempfile.TemporaryDirectory() as tmp:
+        d = os.path.join(tmp, "strata-engine__Model")
+        os.makedirs(d)
+        for n in ("Model-Compact.strata", "Model-Vision.strata"):
+            with open(os.path.join(d, n), "wb") as fh:
+                fh.write(b"pack")
+        rows = catalog.scan_local(tmp, None, "")
+        assert len(rows) == 1, rows
+        assert [c["name"] for c in rows[0]["companions"]] == ["Model-Vision.strata"]
+
+
+def test_scan_local_lora_is_not_a_model():
+    with tempfile.TemporaryDirectory() as tmp:
+        d = os.path.join(tmp, "acme__Model-GGUF")
+        os.makedirs(os.path.join(d, "lora"))
+        with open(os.path.join(d, "Model-Q4_K_M.gguf"), "wb") as fh:
+            fh.write(b"GGUF")
+        with open(os.path.join(d, "lora", "Model-LoRA.gguf"), "wb") as fh:
+            fh.write(b"GGUF")
+        rows = catalog.scan_local(tmp, None, "")
+        model = [r for r in rows if r["runnable"]]
+        assert len(model) == 1, rows
+        assert model[0]["total_size"] == 4
+        aux = [r for r in rows if not r["runnable"]]
+        assert len(aux) == 1 and aux[0]["aux"] is True, rows
+        assert "Strata" not in aux[0]["reason"], aux[0]
+    with tempfile.TemporaryDirectory() as tmp:
+        d = os.path.join(tmp, "acme__Model-GGUF")
+        os.makedirs(d)
+        with open(os.path.join(d, "Model-Q4_K_M.gguf"), "wb") as fh:
+            fh.write(b"GGUF")
+        with open(os.path.join(d, "Model-LoRA.gguf"), "wb") as fh:
+            fh.write(b"GGUF")
+        rows = catalog.scan_local(tmp, None, "")
+        assert len(rows) == 1, rows
+        assert [c["name"] for c in rows[0]["companions"]] == ["Model-LoRA.gguf"]
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

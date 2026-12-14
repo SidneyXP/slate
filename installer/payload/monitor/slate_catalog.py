@@ -148,12 +148,24 @@ def is_draft(name):
     return bool(DRAFT_RE.search(low))
 
 
-AUX_RE = re.compile(r"(mmproj|vocab|refusal|tokenizer|projector|[-_.]ple[-_.]|\.strata$)")
+AUX_RE = re.compile(r"(mmproj|vocab|refusal|tokenizer|projector|imatrix|[-_.]ple[-_.]|\.strata$)")
+LORA_RE = re.compile(r"(?:^|[-_.])lora(?:[-_.]|$)")
+# Strata Vision-пак - проектор изображений (аналог mmproj), а не модель: доли ГиБ.
+STRATA_COMPANION_RE = re.compile(r"[-_.]vision[-_.]")
 
 
 def is_aux(name):
-    base = str(name or "").lower().replace("\\", "/").rsplit("/", 1)[-1]
-    return bool(AUX_RE.search(base))
+    """Компаньон: mmproj/vocab/tokenizer/PLE/imatrix и LoRA-адаптеры.
+
+    LoRA ловим и по маркеру в имени (-LoRA.gguf), и по подпапке lora/:
+    имя адаптера внутри неё может маркера не содержать. Адаптер и imatrix-
+    калибровка весят доли ГиБ и не являются квантами модели.
+    """
+    low = str(name or "").lower().replace("\\", "/")
+    base = low.rsplit("/", 1)[-1]
+    if AUX_RE.search(base) or LORA_RE.search(base):
+        return True
+    return any(LORA_RE.search(seg) for seg in low.split("/")[:-1])
 
 
 # Архитектуры, которые llama.cpp не грузит вообще.
@@ -208,7 +220,7 @@ def downloadable_kind(meta):
         return b.endswith(".gguf") or b.endswith(".strata") or ("/" not in v and "\\" not in v and "." in b)
 
     # AUX-имя файла никогда не является целью скачивания/запуска.
-    if file_base and _looks_like_filename(file_name) and is_aux(file_base) and not file_base.endswith(".strata"):
+    if file_base and _looks_like_filename(file_name) and is_aux(file_name) and not file_base.endswith(".strata"):
         return ""
 
     siblings = meta.get("siblings") or []
@@ -260,7 +272,8 @@ def pack_counts(meta):
              for s in (meta.get("siblings") or [])]
     low = [n.lower() for n in names]
     gguf = sum(1 for n in low if n.endswith(".gguf") and not is_aux(n))
-    strata = sum(1 for n in low if n.endswith(".strata"))
+    strata = sum(1 for n in low if n.endswith(".strata")
+                 and not STRATA_COMPANION_RE.search(n.rsplit("/", 1)[-1]))
     if not strata and "strata" in [str(t).lower() for t in (meta.get("tags") or [])]:
         strata = 1                      # тег — тот же сигнал, что у downloadable_kind
     return gguf, strata
@@ -278,12 +291,13 @@ def engine_labels(gguf_packs=0, strata_packs=0, kind=""):
 
 def is_downloadable_file(name):
     """True for a file selectable as model target (llama.cpp GGUF non-aux or Strata pack)."""
-    base = os.path.basename(str(name or "")).lower()
+    rel = str(name or "").replace("\\", "/")
+    base = os.path.basename(rel).lower()
     if not base:
         return False
     if base.endswith(".strata"):
-        return True
-    if base.endswith(".gguf") and not is_aux(base):
+        return not STRATA_COMPANION_RE.search(base)
+    if base.endswith(".gguf") and not is_aux(rel):
         return True
     return False
 
@@ -317,12 +331,16 @@ def detail(repo):
     m, _hdrs = _get_json(url, timeout=30)
     files = []
     packs = []
+    strata_companions = []
     other = []
     for s in m.get("siblings") or []:
         name = s.get("rfilename") or ""
         low = name.lower()
         if low.endswith(".strata"):
-            packs.append({"name": name, "size": s.get("size") or 0})
+            if STRATA_COMPANION_RE.search(low.rsplit("/", 1)[-1]):
+                strata_companions.append({"name": name, "size": s.get("size") or 0})
+            else:
+                packs.append({"name": name, "size": s.get("size") or 0})
             continue
         if not low.endswith(".gguf"):
             # не-модельные файлы репозитория (tokenizer/*, README, config): UI
@@ -356,12 +374,18 @@ def detail(repo):
         g["engine"] = "llama.cpp"
         g["kind"] = "llama.cpp"
         g["runnable"] = True
-    strata_groups = [{
-        "series": p["name"], "quant": "STRATA",
-        "files": [{"name": p["name"], "size": p["size"]}],
-        "total_size": p["size"], "draft": False,
-        "engine": "strata", "kind": "strata", "runnable": False,
-    } for p in packs]
+    strata_groups = []
+    draft_packs = []
+    for p in packs:
+        if is_draft(p["name"]):
+            draft_packs.append(p)   # MTP/draft-голова Strata: не модель, как и GGUF draft
+            continue
+        strata_groups.append({
+            "series": p["name"], "quant": "STRATA",
+            "files": [{"name": p["name"], "size": p["size"]}],
+            "total_size": p["size"], "draft": False,
+            "engine": "strata", "kind": "strata", "runnable": False,
+        })
     downloadable_groups = list(gguf_groups) + strata_groups
     has_runnable_gguf = bool(gguf_groups)
     has_strata = bool(packs) or arch in FOREIGN_ARCH
@@ -387,9 +411,11 @@ def detail(repo):
                 "engine": engine, "runnable": runnable, "reason": reason,
                 "strata_packs": packs,
                 "mmproj_files": [{"name": f["name"], "size": f["size"]} for f in files if f["mmproj"]],
-                "draft_files": [{"name": f["name"], "size": f["size"]} for f in files if f["draft"]],
-                "companions": [{"name": f["name"], "size": f["size"]} for f in files
-                               if f["aux"] and not f["mmproj"] and not f["draft"]],
+                "draft_files": ([{"name": f["name"], "size": f["size"]} for f in files if f["draft"]]
+                                + draft_packs),
+                "companions": ([{"name": f["name"], "size": f["size"]} for f in files
+                                if f["aux"] and not f["mmproj"] and not f["draft"]]
+                               + strata_companions),
                 "other_files": sorted(other, key=lambda f: f["name"]),
                 "url": HF_WEB + "/" + repo})
     # какие движки реально есть в репозитории: список для бейджей на карточке
@@ -452,7 +478,8 @@ def scan_local(models_dir, weights_cls=None, active_path=""):
             except OSError:
                 continue
             rel = os.path.relpath(path, models_dir) if models_dir else name
-            if low.endswith(".gguf") and ("mmproj" in low or is_aux(name)):
+            if (low.endswith(".gguf") and ("mmproj" in low or is_aux(name))) \
+                    or (low.endswith(".strata") and STRATA_COMPANION_RE.search(low)):
                 companions.setdefault(root, []).append({"name": name, "path": path, "size": size})
                 continue
             series = series_of(name)
@@ -472,12 +499,15 @@ def scan_local(models_dir, weights_cls=None, active_path=""):
     for root, clist in sorted(companions.items()):
         if root.lower() in seen_dirs:
             continue
+        ple = any(engine_of(c["name"]) == "strata" for c in clist)
         row = {"series": clist[0]["name"], "dir": root,
                "files": clist,
                "total_size": sum(f["size"] for f in clist), "quant": "",
-               "header": None, "draft": False, "aux": True, "engine": "strata",
+               "header": None, "draft": False, "aux": True,
+               "engine": "strata" if ple else "unknown",
                "runnable": False,
-               "reason": "PLE-файл — модель собрана движком Strata, llama.cpp её не открывает",
+               "reason": "PLE-файл — модель собрана движком Strata, llama.cpp её не открывает"
+                         if ple else "Вспомогательный файл (LoRA-адаптер/компаньон) — не самостоятельная модель",
                "active": False}
         rows.append(row)
     for g in out.values():
