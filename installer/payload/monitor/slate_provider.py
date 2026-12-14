@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.request
 
@@ -78,6 +79,95 @@ def find_exe(cfg, home=None):
 
 def config_path(monitor_dir):
     return os.path.join(monitor_dir, "provider.json")
+
+
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def launch_log_path(home=None):
+    """Лог запуска Strata (stdout+stderr вендорского CLI), append.
+
+    Раньше поток шёл в DEVNULL, и неудачный запуск (скачивание движка, отказ
+    --yes и т.п.) не оставлял следов. logs/ — runtime-каталог, дрейф-гард его
+    не сравнивает.
+    """
+    return os.path.join(home or HOME, "logs", "strata-launch.out")
+
+
+def _open_temp(prefix):
+    """(path, handle) временного файла вывода: пайпы для внука не годятся."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".txt")
+    try:
+        os.close(fd)
+        return path, open(path, "wb")
+    except OSError:
+        _unlink(path)
+        raise
+
+
+def _unlink(path):
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _read_text(path):
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return ""
+    return data.decode("utf-8", "replace")
+
+
+def _kill_process_tree(pid):
+    """Убить дерево процесса, а не только прямого ребёнка.
+
+    Windows: cmd.exe (обёртка .cmd/.bat) умирает от обычного kill, а внук
+    (python бандла Strata) остаётся жить и держит унаследованные дескрипторы;
+    поэтому нужен taskkill /T /F. POSIX: свой процесс-лидер сессии (killpg),
+    затем psutil-дети. Ошибки не пробрасываем: убийство — best effort.
+    """
+    if not pid:
+        return
+    if os.name == "nt":
+        try:
+            cp = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=5,
+                                creationflags=_CREATE_NO_WINDOW)
+            if cp.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            import signal
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        import psutil
+        parent = psutil.Process(pid)
+        for child in parent.children(recursive=True):
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
+        parent.kill()
+        return
+    except Exception:
+        pass
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
 
 
 # Стоковый CLI v0.2.30: `--model NAME` принимает только tier/имя (Q2_0,
@@ -161,22 +251,82 @@ class Provider:
     args_prefix добавляет команды перед CLI-аргументами (фикс-пример: exe=python).
     """
 
-    def __init__(self, cfg=None, exe=None, args_prefix=None, run=subprocess.run):
+    def __init__(self, cfg=None, exe=None, args_prefix=None, run=None):
         self.cfg = cfg if cfg is not None else dict(CONFIG_DEFAULT)
         self.exe = exe if exe is not None else find_exe(self.cfg)
         self.args_prefix = list(args_prefix or [])
+        # run=None -> штатный путь (temp-файлы + убийство дерева по таймауту).
+        # Инъекция runner'а (тесты) сохраняет старый контракт subprocess.run.
         self.run = run
 
     def _run(self, args, timeout=20):
+        """CLI-вызов с жёстким бюджетом: timeout не может повесить панель.
+
+        Живой регресс (Windows): strata.cmd -> cmd.exe -> python бандла (внук).
+        subprocess.run(capture_output=True, timeout=N) по таймауту убивает
+        только cmd.exe, а внук продолжает держать пайпы открытыми: post-kill
+        communicate() ждёт EOF бесконечно, prov.status(timeout=3) висел >400 с
+        и load_model не доходил до start. Поэтому stdout/stderr пишутся во
+        ВРЕМЕННЫЕ ФАЙЛЫ (без пайпов), по TimeoutExpired дерево убивается
+        (taskkill /T /F, POSIX — killpg/psutil), файлы читаются и только потом
+        TimeoutExpired уходит наверх — try/except у вызывающих (slate._strata_probe,
+        load_model, provider_key) работают как раньше.
+        """
         if not self.exe:
             raise RuntimeError("strata.exe не найден — укажите путь в настройки")
         # .cmd/.bat идут тем же argv-списком, без shell=True: CreateProcess сам
         # запускает батник через системный cmd.exe (проверено на живой Windows,
         # в т.ч. путь с пробелами и exit code), поэтому аргументы CLI не меняем.
-        cp = self.run([self.exe] + self.args_prefix + args,
-                       capture_output=True, text=True, timeout=timeout,
-                       encoding="utf-8", errors="replace")
-        return cp
+        argv = [self.exe] + self.args_prefix + list(args)
+        if self.run is not None and self.run is not subprocess.run:
+            # Инъекция runner'а (тесты): старый контракт capture_output.
+            return self.run(argv, capture_output=True, text=True, timeout=timeout,
+                            encoding="utf-8", errors="replace")
+        return self._run_isolated(argv, timeout)
+
+    def _run_isolated(self, argv, timeout):
+        """subprocess с файловым захватом вывода и убийством дерева по timeout."""
+        out_path = err_path = ""
+        timed_out = False
+        rc = None
+        try:
+            out_path, out_fh = _open_temp("strata-out-")
+            try:
+                err_path, err_fh = _open_temp("strata-err-")
+            except BaseException:
+                out_fh.close()
+                raise
+            try:
+                with out_fh, err_fh:
+                    popen_kwargs = {}
+                    if os.name == "nt":
+                        popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
+                    else:
+                        # своя сессия: по таймауту убьём всю группу разом
+                        popen_kwargs["start_new_session"] = True
+                    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                            stdout=out_fh, stderr=err_fh,
+                                            **popen_kwargs)
+                    try:
+                        rc = proc.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        _kill_process_tree(proc.pid)
+                        try:
+                            rc = proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            rc = None
+            finally:
+                # читаем ДО raise: частичный вывод вендора — главная улика
+                stdout = _read_text(out_path)
+                stderr = _read_text(err_path)
+        finally:
+            _unlink(out_path)
+            _unlink(err_path)
+        if timed_out:
+            raise subprocess.TimeoutExpired(argv, timeout,
+                                            output=stdout, stderr=stderr)
+        return subprocess.CompletedProcess(argv, rc, stdout, stderr)
 
     def status(self, timeout=20):
         cp = self._run(["launch", "--status", "--output", "json"], timeout)
@@ -202,9 +352,11 @@ class Provider:
         по пути (живой регресс: «There is no model called '<path>'»).
         --yes снимает вопрос первого запуска «скачать движок?» (сотни МБ);
         stdin=DEVNULL гарантирует, что любой вопрос не повесит поток-обработчик
-        (живой load-запрос висел >240 с). wait_seconds — бюджет только на этот
-        запуск: первому (со скачиванием движка) load_model даёт больше времени,
-        короткие пробы статуса оставляют стоковые 90 с.
+        (живой load-запрос висел >240 с). stdout/stderr идут в logs/strata-launch.out
+        (append): вывод вендора диагностируем, DEVNULL его скрывал.
+        wait_seconds — бюджет только на этот запуск: первому (со скачиванием
+        движка) load_model даёт больше времени, короткие пробы статуса
+        оставляют стоковые 90 с.
         """
         if not self.exe:
             raise RuntimeError("strata.exe не найден — укажите путь в настройки")
@@ -218,11 +370,23 @@ class Provider:
         args += extra
         popen_kwargs = {}
         if os.name == "nt":
-            popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+            popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
         # .cmd/.bat запускает CreateProcess через системный cmd.exe (shell=False).
-        subprocess.Popen([self.exe] + self.args_prefix + args,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, **popen_kwargs)
+        log_path = launch_log_path()
+        log_fh = None
+        try:
+            try:
+                os.makedirs(os.path.dirname(log_path), exist_ok=True)
+                log_fh = open(log_path, "ab", buffering=0)
+            except OSError:
+                log_fh = None            # лог не критичен для запуска
+            sink = log_fh if log_fh is not None else subprocess.DEVNULL
+            subprocess.Popen([self.exe] + self.args_prefix + args,
+                             stdin=subprocess.DEVNULL, stdout=sink,
+                             stderr=sink, **popen_kwargs)
+        finally:
+            if log_fh is not None:
+                log_fh.close()
         return self.wait_up(seconds=wait_seconds)
 
     def wait_up(self, seconds=90):

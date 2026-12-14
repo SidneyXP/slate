@@ -94,11 +94,43 @@ def test_start_yes_injected_once_and_not_duplicated_from_extra():
     assert len([a for a in argv3 if a.lower() == "--yes"]) == 1, argv3
 
 
-def test_start_popen_stdin_closed_so_questions_cannot_block():
-    _argv, kw = _run_start(_cfg(), model="Q2_0")
-    assert kw.get("stdin") == DEVNULL, kw
-    assert kw.get("stdout") == DEVNULL, kw
-    assert kw.get("stderr") == DEVNULL, kw
+def test_start_popen_stdin_closed_and_vendor_output_logged():
+    """stdin закрыт (вопросы не вешают поток), а stdout/stderr — в лог-файл.
+
+    DEVNULL скрывал причину неудачного запуска вендора; logs/strata-launch.out
+    (append) делает вывод диагностируемым, не меняя CREATE_NO_WINDOW.
+    """
+    with tempfile.TemporaryDirectory(prefix="strata-home-") as home:
+        store = []
+
+        class LoggingPopen:
+            def __init__(self, args, **kw):
+                store.append({"argv": list(args), "kwargs": dict(kw)})
+                kw["stdout"].write(b"vendor: engine downloading\n")
+
+        orig = provider.subprocess
+        orig_home = provider.HOME
+        provider.subprocess = types.SimpleNamespace(Popen=LoggingPopen,
+                                                    DEVNULL=DEVNULL)
+        provider.HOME = home
+        try:
+            prov = provider.Provider(exe=r"C:\tools\strata\bin\strata.cmd",
+                                     cfg=_cfg())
+            prov.health = lambda: True
+            assert prov.start(model="Q2_0") is True
+        finally:
+            provider.subprocess = orig
+            provider.HOME = orig_home
+        kw = store[0]["kwargs"]
+        assert kw.get("stdin") == DEVNULL, kw
+        out = kw.get("stdout")
+        assert out is not None and out is not DEVNULL, kw
+        assert out is kw.get("stderr"), "stdout и stderr в один лог-файл"
+        assert os.path.basename(getattr(out, "name", "")) == "strata-launch.out", out
+        log = provider.launch_log_path(home)
+        assert os.path.dirname(log) == os.path.join(home, "logs"), log
+        with open(log, "rb") as fh:
+            assert b"vendor: engine downloading" in fh.read()
 
 
 def test_start_passes_wait_budget_to_wait_up():
