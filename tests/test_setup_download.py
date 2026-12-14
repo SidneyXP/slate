@@ -24,12 +24,14 @@ class Fake(object):
 
 
 def _conf(tmp, bat_name="start-engine.bat"):
+    # exe только подставляется в текст .bat (никто его не запускает), поэтому путь
+    # синтетический: в тестах не должно быть жёстких путей установки.
     return {"start_bat": os.path.join(tmp, bat_name),
             "settings_file": os.path.join(tmp, "slate.settings.json"),
             "model_settings_file": os.path.join(tmp, "model-settings.json"),
             "upstream_port": 8082,
             "models_dir": tmp,
-            "engine_exe": r"C:\llama\bin\llama-server.exe"}
+            "engine_exe": os.path.join(tmp, "bin", "llama-server.exe")}
 
 
 class DlStub(object):
