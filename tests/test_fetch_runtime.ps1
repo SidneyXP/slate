@@ -75,3 +75,9 @@ try {
 } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 
 Write-Host "fetch-runtime tests ok"
+
+# Явный успех: case 2 намеренно запускает powershell, который падает по bad hash,
+# и оставляет $LASTEXITCODE = 1. GitHub Actions запускает шаг как
+# `pwsh -Command ". '<script>'"`, а такой процесс наследует ненулевой
+# $LASTEXITCODE последней native-команды — шаг краснел бы при зелёных тестах.
+exit 0
