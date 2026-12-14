@@ -119,6 +119,42 @@ PROVIDER_CFG = provider.load(provider.config_path(os.path.dirname(os.path.abspat
 # Правило флага модели (локальный пак -> --model-path) общее с провайдером;
 # держим ссылку, чтобы подменённый в тестах slate.provider не ломал хелпер.
 _STRATA_MODEL_FLAG = provider.model_flag_for
+# Хвост логов запуска берём у настоящего провайдера даже когда тесты подменяют
+# slate.provider целиком (как _STRATA_MODEL_FLAG выше).
+_ENGINE_LOG_TAIL = provider.engine_log_tail
+
+
+def _strata_engine_log_tail():
+    try:
+        return list(_ENGINE_LOG_TAIL() or [])
+    except Exception:
+        return []
+
+
+def _strata_same_model(reported, target):
+    """Совпадает ли model из CLI --status с загружаемым файлом.
+
+    Полный путь сравниваем как путь (регистр/сепараторы нормализуются): другой
+    каталог с тем же basename — НЕ та же модель. Голый custom-label CLI сравниваем
+    с basename/stem файла без учёта регистра и расширения .strata/.gguf: вендор
+    показывает «Qwen4-35B-A3B-Balanced», а файл лежит как ...-Balanced.strata.
+    """
+    rep = str(reported or "").strip()
+    if not rep:
+        return False
+    if os.sep in rep or (os.path.altsep and os.path.altsep in rep):
+        return (os.path.normcase(os.path.normpath(rep))
+                == os.path.normcase(os.path.normpath(target)))
+
+    def stem(name):
+        base = os.path.basename(str(name or "").strip())
+        low = base.casefold()
+        for ext in (".strata", ".gguf"):
+            if low.endswith(ext):
+                return low[:-len(ext)]
+        return low
+
+    return stem(rep) == stem(target)
 
 LLAMA_ONLY = ("/props", "/slots", "/load", "/unload", "/tokenize",
               "/embeddings", "/infill", "/v1/embeddings", "/v1/infill")
@@ -166,7 +202,9 @@ def strata_control(action):
         st = prov.status()
         if st.get("running"):
             prov.stop()
-        ok = prov.start()
+        # Первый запуск на машине без движка Strata скачивает его (сотни МБ):
+        # стоковых 90 с не хватает, даём 300 с (как load_model).
+        ok = prov.start(wait_seconds=300)
         st = prov.status()
         return {"ok": ok, "provider": "strata",
                 "up": bool(ok and st.get("running")),
@@ -2477,16 +2515,9 @@ def load_model(path, confirm=False):
             prov = provider.Provider(cfg=PROVIDER_CFG)
             running = cli_running
             reported = str(st.get("model") or "").strip()
-            # Сверяем полные пути без учёта регистра. Если CLI вернул только имя
-            # без разделителей пути, допустимо сравнение по basename. С
-            # --model-path CLI по умолчанию показывает custom-label — имя файла
-            # (--custom-label не задаём), поэтому правило basename остаётся
-            # основным для локальных паков; tier/имя с путём не совпадёт.
-            if os.sep in reported or (os.path.altsep and os.path.altsep in reported):
-                same = (os.path.normcase(os.path.normpath(reported))
-                        == os.path.normcase(os.path.normpath(target)))
-            else:
-                same = reported.lower() == os.path.basename(target).lower()
+            # Полный путь — только точное совпадение; голый custom-label — по
+            # basename/stem файла (вендор показывает имя без пути и расширения).
+            same = _strata_same_model(reported, target)
             if running and same:
                 result.update({"ok": True, "status": "already-loaded", "already": True, "engine_model": st.get("model") or ""})
                 return result
@@ -2501,7 +2532,9 @@ def load_model(path, confirm=False):
             # Provider.start снимают интерактивный вопрос.
             ok = prov.start(model=target, wait_seconds=300)
         except Exception as exc:
-            result.update({"ok": False, "status": "failed", "error": str(exc) or exc.__class__.__name__})
+            result.update({"ok": False, "status": "failed",
+                           "error": str(exc) or exc.__class__.__name__,
+                           "engine_log_tail": _strata_engine_log_tail()})
             return result
         st2 = {}
         try:
@@ -2511,6 +2544,10 @@ def load_model(path, confirm=False):
         result.update({"ok": bool(ok), "status": "loaded" if ok else "failed",
                        "engine_model": st2.get("model") or target,
                        "error": "" if ok else "Strata failed to start for model"})
+        if not ok:
+            # Сообщение выше остаётся человеческим; сырой хвост launch.out и
+            # свежего engine.log едет отдельным полем для диагностики.
+            result["engine_log_tail"] = _strata_engine_log_tail()
         return result
 
     result["error"] = "unsupported engine: %s" % eng
@@ -3941,6 +3978,7 @@ class Handler(BaseHTTPRequestHandler):
                                "engine": res.get("engine"), "model": res.get("model"),
                                "port": res.get("port"), "status": res.get("status"),
                                "applied_settings": res.get("applied_settings"),
+                               "engine_log_tail": res.get("engine_log_tail"),
                                "error": err}, code)
         if action == "start-router":
             if not confirm:
@@ -3969,6 +4007,7 @@ class Handler(BaseHTTPRequestHandler):
                                "path": res.get("path"), "port": res.get("port"),
                                "status": res.get("status"),
                                "applied_settings": res.get("applied_settings"),
+                               "engine_log_tail": res.get("engine_log_tail"),
                                "error": err}, code)
         if action == "warm":
             if PROVIDER_CFG.get("provider") == "strata":

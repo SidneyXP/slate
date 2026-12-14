@@ -98,6 +98,24 @@ def _stop_strata_with_fake(fake_mod):
         slate.provider = orig
 
 
+def _write_log(path, lines):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def _with_log_paths(home, engine_dir, fn):
+    orig_home = provider.HOME
+    orig_dir = provider.engine_log_dir
+    provider.HOME = home
+    provider.engine_log_dir = lambda: engine_dir
+    try:
+        return fn()
+    finally:
+        provider.HOME = orig_home
+        provider.engine_log_dir = orig_dir
+
+
 def test_provider_start_without_exe_raises_runtime_error():
     prov = provider.Provider(cfg={}, exe="")
 
@@ -228,6 +246,181 @@ def test_stop_strata_runtime_no_exe_not_running():
     res = _stop_strata_with_fake(mod)
     assert res == {"stopped": False, "running": False}, res
     assert calls["stop"] == 0, calls
+
+
+def test_strata_same_model_label_matrix():
+    target = r"C:\models\Qwen4-35B-A3B-Balanced-v3.strata"
+    same = slate._strata_same_model
+    # full path: только точное совпадение (регистр/сепараторы нормализуются)
+    assert same(target.upper(), target) is True
+    assert same(r"C:/models/Qwen4-35B-A3B-Balanced-v3.strata", target) is True
+    assert same(r"D:\other\Qwen4-35B-A3B-Balanced-v3.strata", target) is False
+    # bare label: basename/stem без учёта регистра и расширения
+    assert same("Qwen4-35B-A3B-Balanced-v3", target) is True
+    assert same("Qwen4-35B-A3B-Balanced-v3.STRATA", target) is True
+    assert same("qwen4-35b-a3b-balanced-v3", target) is True
+    assert same("Qwen4-35B-A3B-Balanced", target) is False
+    assert same("", target) is False
+    # label == file stem другого файла
+    plain = r"C:\models\Qwen4-35B-A3B-Balanced.strata"
+    assert same("Qwen4-35B-A3B-Balanced", plain) is True
+    assert same("Qwen4-35B-A3B-Balanced.gguf", plain) is True
+
+
+def test_load_model_strata_custom_label_matches_file_stem():
+    path = _make_model(name="Qwen4-35B-A3B-Balanced.strata")
+    mod, calls = _fake_provider_module(running=True,
+                                       status_model="Qwen4-35B-A3B-Balanced")
+    res = _load_with_fake(path, mod)
+    assert res["ok"] is True and res["status"] == "already-loaded", res
+    assert res.get("already") is True, res
+    assert calls["stop"] == 0 and calls["start"] == [], calls
+
+
+def test_load_model_strata_custom_label_v3_not_matching_plain_stem_restarts():
+    path = _make_model(name="Qwen4-35B-A3B-Balanced-v3.strata")
+    mod, calls = _fake_provider_module(running=True,
+                                       status_model="Qwen4-35B-A3B-Balanced")
+    res = _load_with_fake(path, mod)
+    assert res.get("already") is not True, res
+    assert res["ok"] is True and res["status"] == "loaded", res
+    assert calls["stop"] == 1, calls
+    assert calls["start"] == [os.path.normpath(path)], calls
+
+
+def test_engine_log_tail_reads_launch_and_newest_engine_log():
+    home = tempfile.mkdtemp(prefix="slate-home-")
+    eng = tempfile.mkdtemp(prefix="strata-engine-")
+    _write_log(os.path.join(home, "logs", "strata-launch.out"),
+               ["launch-a", "launch-b"])
+    old = os.path.join(eng, "old.engine.log")
+    _write_log(old, ["old-marker"])
+    os.utime(old, (1000, 1000))
+    new = os.path.join(eng, "new.engine.log")
+    _write_log(new, ["engine-a", "engine-b"])
+    os.utime(new, (2000, 2000))
+    tail = provider.engine_log_tail(home=home, engine_dir=eng, lines=5)
+    joined = "\n".join(tail)
+    assert "launch-b" in joined and "engine-b" in joined, tail
+    assert "old-marker" not in joined, tail
+
+
+def test_sanitize_log_text_masks_personal_paths():
+    raw = (r"C:\Users\Alice\AppData\Local\Strata\launch\x.engine.log "
+           r"/home/bob/models/x.strata /Users/Carol/Library/Logs/x.log")
+    out = provider.sanitize_log_text(raw)
+    for name in ("Alice", "bob", "Carol"):
+        assert name not in out, out
+    assert out.count("<user>") == 3, out
+
+
+def test_load_model_strata_failure_attaches_log_tail():
+    path = _make_model()
+    home = tempfile.mkdtemp(prefix="slate-home-")
+    eng = tempfile.mkdtemp(prefix="strata-engine-")
+    _write_log(os.path.join(home, "logs", "strata-launch.out"), [
+        "L1", "L2", "L3", "L4",
+        r"L5 C:\Users\Alice\models\Qwen4.strata",
+        "L6 launching", "L7 vendor stopped",
+    ])
+    old = os.path.join(eng, "old.engine.log")
+    _write_log(old, ["old-marker"])
+    os.utime(old, (1000, 1000))
+    new = os.path.join(eng, "new.engine.log")
+    _write_log(new, [
+        "E1", "E2", "E3",
+        r"E4 /Users/Carol/Library/Logs/strata/x.log",
+        r"E5 /home/bob/models/x.strata",
+        "E6 mtp = load both",
+        "E7 engine stopped",
+    ])
+    os.utime(new, (2000, 2000))
+    mod, calls = _fake_provider_module(start_ok=False)
+    res = _with_log_paths(home, eng, lambda: _load_with_fake(path, mod))
+    assert res["ok"] is False and res["status"] == "failed", res
+    assert res["error"] == "Strata failed to start for model", res
+    tail = res["engine_log_tail"]
+    assert isinstance(tail, list), tail
+    joined = "\n".join(tail)
+    # последние ~5 строк каждого источника, новые важнее старых
+    assert "L1" not in joined and "L2" not in joined, tail
+    assert "L3" in joined and "L7 vendor stopped" in joined, tail
+    assert "E1" not in joined and "E2" not in joined, tail
+    assert "E6 mtp = load both" in joined and "E7 engine stopped" in joined, tail
+    assert "old-marker" not in joined, tail
+    # персональные пути вычищены
+    for name in ("Alice", "bob", "Carol"):
+        assert name not in joined, tail
+    assert joined.count("<user>") >= 3, tail
+
+
+def test_load_model_strata_start_exception_attaches_log_tail():
+    path = _make_model()
+    home = tempfile.mkdtemp(prefix="slate-home-")
+    eng = tempfile.mkdtemp(prefix="strata-engine-")
+    _write_log(os.path.join(home, "logs", "strata-launch.out"),
+               ["boom-line-one", "boom-line-two"])
+    mod, calls = _fake_provider_module(start_error=RuntimeError("vendor boom"))
+    res = _with_log_paths(home, eng, lambda: _load_with_fake(path, mod))
+    assert res["ok"] is False and res["status"] == "failed", res
+    assert res["error"] == "vendor boom", res
+    assert "boom-line-two" in "\n".join(res.get("engine_log_tail") or []), res
+
+
+def test_load_model_strata_failure_without_logs_has_empty_tail():
+    path = _make_model()
+    home = tempfile.mkdtemp(prefix="slate-home-")
+    eng = tempfile.mkdtemp(prefix="strata-engine-")
+    mod, calls = _fake_provider_module(start_ok=False)
+    res = _with_log_paths(home, eng, lambda: _load_with_fake(path, mod))
+    assert res["ok"] is False and res["status"] == "failed", res
+    assert res["engine_log_tail"] == [], res
+
+
+def _fake_control_provider(running):
+    calls = {"start": [], "stop": 0}
+
+    class FakeProvider:
+        def __init__(self, cfg=None, **kw):
+            self._up = running
+
+        def status(self, timeout=20):
+            return {"running": self._up, "model": "M.strata", "port": 8081}
+
+        def stop(self):
+            calls["stop"] += 1
+            self._up = False
+            return True
+
+        def start(self, model=None, wait_seconds=None):
+            calls["start"].append(wait_seconds)
+            self._up = True
+            return True
+
+    return types.SimpleNamespace(Provider=FakeProvider), calls
+
+
+def _with_slate_provider(mod, fn):
+    orig = slate.provider
+    slate.provider = mod
+    try:
+        return fn()
+    finally:
+        slate.provider = orig
+
+
+def test_strata_control_start_uses_long_wait_budget():
+    mod, calls = _fake_control_provider(running=False)
+    res = _with_slate_provider(mod, lambda: slate.strata_control("start"))
+    assert res["ok"] is True and res["up"] is True, res
+    assert calls["start"] == [300], calls
+
+
+def test_strata_control_restart_uses_long_wait_budget():
+    mod, calls = _fake_control_provider(running=True)
+    res = _with_slate_provider(mod, lambda: slate.strata_control("restart"))
+    assert res["ok"] is True and res["up"] is True, res
+    assert calls["stop"] == 1 and calls["start"] == [300], calls
 
 
 if __name__ == "__main__":

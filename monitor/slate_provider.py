@@ -1,8 +1,10 @@
 """Внешний провайдер Strata: установка, запуск, статус. Модели — не наши."""
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -94,6 +96,28 @@ def launch_log_path(home=None):
     return os.path.join(home or HOME, "logs", "strata-launch.out")
 
 
+def engine_log_dir():
+    """Каталог *.engine.log вендорского движка Strata.
+
+    Windows: %LOCALAPPDATA%\\Strata\\launch (вендорский CLI пишет лог движка
+    рядом с launch-json). macOS/Linux: обычные пользовательские каталоги логов
+    (Library/Logs и XDG_STATE_HOME). STRATA_ENGINE_LOG_DIR — явный override
+    (тесты/нестандартная установка), по умолчанию не задан.
+    """
+    override = os.environ.get("STRATA_ENGINE_LOG_DIR")
+    if override:
+        return override
+    if os.name == "nt":
+        base = (os.environ.get("LOCALAPPDATA")
+                or os.path.join(os.path.expanduser("~"), "AppData", "Local"))
+        return os.path.join(base, "Strata", "launch")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Logs", "Strata", "launch")
+    base = (os.environ.get("XDG_STATE_HOME")
+            or os.path.join(os.path.expanduser("~"), ".local", "state"))
+    return os.path.join(base, "Strata", "launch")
+
+
 def _open_temp(prefix):
     """(path, handle) временного файла вывода: пайпы для внука не годятся."""
     fd, path = tempfile.mkstemp(prefix=prefix, suffix=".txt")
@@ -123,6 +147,74 @@ def _read_text(path):
     except OSError:
         return ""
     return data.decode("utf-8", "replace")
+
+
+_PERSONAL_PATH_RES = (
+    re.compile(r"(?i)\b[a-z]:[\\/]+Users[\\/]+[^\\/\r\n\"']+"),
+    re.compile(r"/Users/[^/\r\n\"']+"),
+    re.compile(r"/home/[^/\r\n\"']+"),
+)
+
+
+def sanitize_log_text(text):
+    """Убрать из лога персональные домашние пути: C:\\Users\\<name> -> <user>.
+
+    Логи вендора содержат полные пути модели/движка; наружу (JSON панели)
+    отдаём хвост без имени пользователя, чтобы диагностика не утекала.
+    """
+    out = str(text or "")
+    for rx in _PERSONAL_PATH_RES:
+        out = rx.sub("<user>", out)
+    return out
+
+
+def read_log_tail(path, lines=5):
+    """Последние ~lines строк файла (без хвостовых пустых), уже санитизированные."""
+    text = _read_text(path)
+    if not text.strip():
+        return []
+    rows = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while rows and not rows[-1].strip():
+        rows.pop()
+    if not rows:
+        return []
+    return [sanitize_log_text(row) for row in rows[-max(1, int(lines)):]]
+
+
+def newest_engine_log(directory=None):
+    """Самый свежий *.engine.log в каталоге движка ('' — если логов нет)."""
+    path = directory or engine_log_dir()
+
+    def _mtime(p):
+        try:
+            return os.path.getmtime(p)
+        except OSError:
+            return 0.0
+
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return ""
+    cands = [os.path.join(path, name) for name in names
+             if name.lower().endswith(".engine.log")
+             and os.path.isfile(os.path.join(path, name))]
+    if not cands:
+        return ""
+    return max(cands, key=lambda p: (_mtime(p), os.path.basename(p).lower()))
+
+
+def engine_log_tail(home=None, engine_dir=None, lines=5):
+    """Хвост диагностики запуска: logs/strata-launch.out + новый *.engine.log.
+
+    Возвращает список строк (последние ~lines каждого источника). Используется
+    load_model при неудачном старте Strata: сообщение остаётся человеческим,
+    а сырой хвост едет отдельным полем engine_log_tail.
+    """
+    out = read_log_tail(launch_log_path(home), lines)
+    engine_log = newest_engine_log(engine_dir)
+    if engine_log:
+        out.extend(read_log_tail(engine_log, lines))
+    return out
 
 
 def _kill_process_tree(pid):
