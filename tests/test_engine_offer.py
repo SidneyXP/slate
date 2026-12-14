@@ -27,12 +27,20 @@ def write_gguf(path, tensor_type=142, name="Ternary-Bonsai-2.5-27B-PQ2_0"):
 
 
 def with_engine_support(value, fn):
-    saved = slate.llama_engine_supports_prism_types
-    slate.llama_engine_supports_prism_types = lambda home=None: value
+    """Проба сборки слота: True/False/None без чтения bin/.
+
+    Отказ до старта идёт через serve_build_reads (типы из заголовка GGUF против
+    таблицы реестра), поэтому подменяем обе точки входа пробы.
+    """
+    saved_reads = slate.serve_build_reads
+    saved_probe = slate.llama_engine_supports_prism_types
+    slate.serve_build_reads = lambda types, bin_dir="": value
+    slate.llama_engine_supports_prism_types = lambda bin_dir="": value
     try:
         return fn()
     finally:
-        slate.llama_engine_supports_prism_types = saved
+        slate.serve_build_reads = saved_reads
+        slate.llama_engine_supports_prism_types = saved_probe
 
 
 class _NoJobs:

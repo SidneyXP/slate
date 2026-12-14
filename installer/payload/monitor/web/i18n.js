@@ -242,6 +242,8 @@
     "ikawrakow/ik_llama.cpp: официальных Windows-сборок нет": "ikawrakow/ik_llama.cpp: no official Windows builds",
     "Движок": "Engine", "любой": "any", "PrismML (PQ2_0/PTQ1_0)": "PrismML (PQ2_0/PTQ1_0)",
     "Strata (.strata)": "Strata (.strata)",
+    /* подсказка о движке при загрузке модели (pre-flight по заголовку GGUF) */
+    "Переключить движок": "Switch engine", "Скачать движок": "Download engine",
     "Движок определён по метаданным Hugging Face (теги и имена квантов): типы тензоров в GGUF HF не отдаёт. Точно — только Strata, по расширению .strata.": "The engine is inferred from Hugging Face metadata (tags and quant names): HF does not expose GGUF tensor types. Only Strata is exact, by the .strata extension.",
     "Не удалось начать установку движка: ": "Could not start the engine installation: ",
     "Установка движка ": "Engine installation "
@@ -745,6 +747,17 @@
   });
 
   FRAG.push(["ТТХ", "Specs"], ["ВНИМАНИЕ", "WARNING"], ["ВАЖНО", "IMPORTANT"], ["API-ключ", "API key"], ["скрыть", "hide"], ["т.п", "etc"], ["т.д", "etc"], ["т. п", "etc"], ["т. д", "etc"]);
+  /* подсказка «движок не читает квант»: предложение приходит с сервера */
+  FRAG.push(
+    ["Модель написана в формате", "The model is quantized as"],
+    ["такие файлы читает только движок", "only this engine reads such files:"],
+    ["её читает движок", "it is read by engine"],
+    ["и он уже установлен — переключите Slate на него в «Компонентах»", "and it is already installed — switch Slate to it in Components"],
+    ["В рабочем слоте bin/ его нет — поставьте пин-сборку в «Компонентах», и модель запустится.", "It is not in the bin/ serving slot — install the pinned build in Components and the model will start."],
+    ["не поддерживает тип квантования", "does not support the quantization type"],
+    ["его читает движок", "it is read by engine"],
+    ["поставьте его в «Компонентах»", "install it in Components"]
+  );
   var FRAG_RE = FRAG.map(function (p) {
     var ru = p[0], en = p[1];
     var esc = ru.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

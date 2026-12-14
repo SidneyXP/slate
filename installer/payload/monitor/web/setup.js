@@ -601,7 +601,7 @@ $("#apply-no").onclick = () => $("#apply-dlg").close();
 $("#apply-dlg").onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
 
 /* ---- установка/обновление компонентов (Task 9) ---- */
-const COMP = { items: [], busy: false, run: 0, pending: null };
+const COMP = { items: [], busy: false, run: 0, pending: null, focus: "" };
 
 function compBadge(it) {
   if (it.status === "missing") return `<span class="badge">не установлено</span>`;
@@ -795,10 +795,24 @@ async function loadComponents() {
     COMP.items = d.components || [];
     COMP.busy = !!d.busy;
     renderComponents();
+    compFocusEngine();
     if (d.busy && d.job && d.job.id) compPoll(d.job.id, d.job.component);
   } catch (e) {
     $("#components-list").innerHTML = `<p class="note" style="color:var(--err)">Не удалось получить компоненты: ${esc(e.message)}</p>`;
   }
+}
+
+/* ?engine=<id>: пришли из подсказки «движок не читает квант модели» — подсвечиваем
+   карточку нужного движка и прокручиваем к ней страницу компонентов. */
+function compFocusEngine() {
+  const id = new URLSearchParams(location.search).get("engine");
+  if (!id || COMP.focus === id) return;
+  const row = document.querySelector(`#components-list [data-comp="${CSS.escape(id)}"]`);
+  if (!row) return;
+  COMP.focus = id;
+  row.style.outline = "2px solid var(--accent)";
+  row.style.outlineOffset = "3px";
+  row.scrollIntoView({ block: "center", behavior: "smooth" });
 }
 
 async function compCheck(id) {

@@ -32,13 +32,20 @@ def write_gguf(path, tensor_type=142, name="Ternary-Bonsai-2.5-27B-PQ2_0", tenso
 
 
 def with_engine_support(value, fn):
-    """Проба движка: True/False/None без чтения реального bin/."""
-    saved = slate.llama_engine_supports_prism_types
-    slate.llama_engine_supports_prism_types = lambda home=None: value
+    """Проба движка: True/False/None без чтения реального bin/.
+
+    Предложение движка и отказ до старта идут через serve_build_reads (типы из
+    заголовка GGUF сравниваются с реестром), поэтому подменяем обе точки входа.
+    """
+    saved_reads = slate.serve_build_reads
+    saved_probe = slate.llama_engine_supports_prism_types
+    slate.serve_build_reads = lambda types, bin_dir="": value
+    slate.llama_engine_supports_prism_types = lambda bin_dir="": value
     try:
         return fn()
     finally:
-        slate.llama_engine_supports_prism_types = saved
+        slate.serve_build_reads = saved_reads
+        slate.llama_engine_supports_prism_types = saved_probe
 
 
 def test_weights_collect_tensor_types():

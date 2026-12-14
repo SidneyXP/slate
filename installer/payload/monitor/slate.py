@@ -2289,16 +2289,48 @@ def engine_for_model(path="", arch=""):
     return catalog.engine_of(name=os.path.basename(str(path or "")), arch=arch, path=str(path or ""))
 
 
-# ------------------------------------------------- несовместимое квантование
+# ------------------------------------- совместимость модели с движком (кванты)
 
-# Upstream llama.cpp знает типы 0..43 (GGML_TYPE_COUNT = 44). PQ2_0/PTQ1_0/PQ2_0M
-# (142/143/145) — приватные типы PrismML: их читает только форк PrismML-Eng/llama.cpp.
-# Файл модели с таким типом upstream-сборка отвергает в gguf_init_from_reader
-# («tensor ... has invalid ggml type 142»), ещё до загрузки весов.
-PRISM_ONLY_TYPES = {142: "PQ2_0", 143: "PTQ1_0", 145: "PQ2_0M"}
-GGML_TYPE_NAMES = {41: "Q1_0", 42: "Q2_0", 43: "Q3_0"}
-GGML_TYPE_NAMES.update(PRISM_ONLY_TYPES)
-_PRISM_PROBE = {}                     # normcase(bin_dir) -> (время, True/False/None)
+# Таблица «квант -> движок» живёт в реестре (slate_engines: ggml_types и quants):
+# здесь только отображение ggml-типа на имя кванта и решение, что предложить.
+# Тип 142 (PQ2_0) — приватный тип форка PrismML: upstream отвергает файл в
+# gguf_init_from_reader («tensor ... has invalid ggml type 142»), ещё до весов.
+STD_GGML_TYPE_NAMES = {41: "Q1_0", 42: "Q2_0", 43: "Q3_0"}
+_PRISM_PROBE = {}                     # (каталог сборки, имена типов) -> (время, True/False/None)
+
+
+def engine_type_names(engines=None):
+    """ggml-тип -> имя кванта: типы и кванты движка в реестре идут парами."""
+    out = dict(STD_GGML_TYPE_NAMES)
+    for eng in (engines if engines is not None else engine_registry.ENGINES):
+        types = [int(t) for t in (eng.get("ggml_types") or ())]
+        quants = [str(q) for q in (eng.get("quants") or ())]
+        if len(types) == len(quants):
+            out.update(dict(zip(types, quants)))
+    return out
+
+
+GGML_TYPE_NAMES = engine_type_names()
+
+
+def engine_type_claims(engines=None):
+    """ggml-тип -> id движка, который его читает (первый по порядку реестра)."""
+    out = {}
+    for eng in (engines if engines is not None else engine_registry.ENGINES):
+        for t in eng.get("ggml_types") or ():
+            out.setdefault(int(t), eng["id"])
+    return out
+
+
+def prism_only_types():
+    """Типы, которые читает только рабочий слот (форк PrismML), а не общий ggml."""
+    serve = engine_registry.serve_engine() or {}
+    names = engine_type_names()
+    return {int(t): names[int(t)] for t in (serve.get("ggml_types") or ())
+            if int(t) in names}
+
+
+PRISM_ONLY_TYPES = prism_only_types()  # 142: PQ2_0, 143: PTQ1_0, 145: PQ2_0M
 
 
 def _file_has_bytes(path, marker, chunk=4 << 20):
@@ -2318,49 +2350,73 @@ def _file_has_bytes(path, marker, chunk=4 << 20):
         return False
 
 
-def llama_engine_supports_prism_types(bin_dir=""):
-    """Умеет ли установленная сборка llama.cpp типы PrismML (PQ2_0, ggml type 142)?
+def _engine_bin_dir(bin_dir=""):
+    """Каталог сборки рабочего слота: явный, из конфига запуска или HOME/bin."""
+    if bin_dir:
+        return bin_dir
+    candidates = []
+    try:
+        candidates.append(os.path.dirname(slate_platform.llama_server_path(HOME)))
+    except Exception:
+        pass
+    exe = str((APP.get("conf") or {}).get("engine_exe") or "")
+    if exe:
+        candidates.append(os.path.dirname(exe))
+    candidates.append(os.path.join(HOME, "bin"))
+    for cand in candidates:
+        if any(os.path.isfile(os.path.join(cand, n)) for n in
+               ("llama.dll", "libllama.dylib", "libllama.so")):
+            return cand
+    return candidates[0]
 
-    Проба по имени типа в библиотеке движка: ggml_type_name отдаёт литерал "PQ2_0"
-    из llm/ggml-библиотеки, поэтому он есть ровно в той сборке, которая тип знает
-    (в upstream b13146 его нет, в форке PrismML — есть). True/False, None — если
-    библиотек не нашли (тогда не блокируем: честно сказать нечего).
+
+def _build_reads_literals(bin_dir, literals):
+    """Есть ли имена квантов в библиотеках сборки: True/False/None (нет библиотек).
+
+    ggml_type_name отдаёт литерал ("PQ2_0") из llm/ggml-библиотеки, поэтому имя
+    есть ровно в той сборке, которая тип знает (в upstream b13146 его нет, в
+    форке PrismML — есть). None — библиотек не нашли, тогда мы не блокируем
+    запуск: честно сказать нечего.
     """
-    if not bin_dir:
-        candidates = []
-        try:
-            candidates.append(os.path.dirname(slate_platform.llama_server_path(HOME)))
-        except Exception:
-            pass
-        exe = str((APP.get("conf") or {}).get("engine_exe") or "")
-        if exe:
-            candidates.append(os.path.dirname(exe))
-        candidates.append(os.path.join(HOME, "bin"))
-        for cand in candidates:
-            if any(os.path.isfile(os.path.join(cand, n)) for n in
-                   ("llama.dll", "libllama.dylib", "libllama.so")):
-                bin_dir = cand
-                break
-        else:
-            bin_dir = candidates[0]
-    key = os.path.normcase(os.path.abspath(bin_dir))
+    key = (os.path.normcase(os.path.abspath(bin_dir)), tuple(literals))
     hit = _PRISM_PROBE.get(key)
     if hit and time.time() - hit[0] < 10:
         return hit[1]
-    names = ("llama.dll", "ggml.dll", "ggml-base.dll", "libllama.dylib", "libllama.so",
-             "libggml-base.dylib", "libggml-base.so", "libggml.so")
-    found, verdict = False, False
-    for name in names:
-        p = os.path.join(bin_dir, name)
-        if not os.path.isfile(p):
-            continue
-        found = True
-        if _file_has_bytes(p, b"PQ2_0"):
-            verdict = True
-            break
-    value = verdict if found else None
+    libs = [os.path.join(bin_dir, n) for n in
+            ("llama.dll", "ggml.dll", "ggml-base.dll", "libllama.dylib", "libllama.so",
+             "libggml-base.dylib", "libggml-base.so", "libggml.so")]
+    libs = [p for p in libs if os.path.isfile(p)]
+    if not libs:
+        value = None
+    else:
+        value = True
+        for lit in literals:
+            if not any(_file_has_bytes(p, str(lit).encode("utf-8")) for p in libs):
+                value = False
+                break
     _PRISM_PROBE[key] = (time.time(), value)
     return value
+
+
+def serve_build_reads(types, bin_dir=""):
+    """Читает ли сборка рабочего слота эти ggml-типы: True/False/None (не проверить)."""
+    names = [GGML_TYPE_NAMES.get(int(t), "") for t in (types or ())]
+    names = [n for n in names if n]
+    if not names:
+        return None
+    return _build_reads_literals(_engine_bin_dir(bin_dir), names)
+
+
+def llama_engine_supports_prism_types(bin_dir=""):
+    """Умеет ли установленная сборка llama.cpp типы PrismML (PQ2_0, ggml type 142)?
+
+    True/False, None — если библиотек не нашли (тогда не блокируем). Проба одним
+    свидетелем: имя первого типа рабочего слота из реестра (PQ2_0). Этого
+    достаточно — имя типа идёт из одной таблицы ggml_type_name, и сборка,
+    которая знает PTQ1_0, знает и PQ2_0.
+    """
+    names = [PRISM_ONLY_TYPES[t] for t in sorted(PRISM_ONLY_TYPES)] or ["PQ2_0"]
+    return _build_reads_literals(_engine_bin_dir(bin_dir), names[:1])
 
 
 def _sibling_q2_0(path):
@@ -2382,8 +2438,15 @@ def _sibling_q2_0(path):
     return ""
 
 
-def engine_offer(engine_id):
-    """Что Slate предложит для файла, которому нужен другой движок ({} — нечего)."""
+def engine_offer(engine_id, types=(), action=""):
+    """Что Slate предложит для файла, которому нужен другой движок ({} — нечего).
+
+    Запись движка из реестра + состояние на диске (installed/installable/dir) и
+    решение ``action``: «switch» — движок уже установлен, его достаточно
+    включить; «download» — сборки нет, её надо поставить. types/quants —
+    типы тензоров файла и имена его квантов, message — фраза для UI, href —
+    ссылка на «Компоненты» к этому движку.
+    """
     eng = engine_registry.get(engine_id)
     if not eng:
         return {}
@@ -2391,20 +2454,32 @@ def engine_offer(engine_id):
         probe = components.probe_engine(eng["id"], HOME)
     except Exception:
         probe = {}
-    return {"engine": eng["id"], "title": eng["title"], "desc": eng.get("desc") or "",
-            "installed": bool(probe.get("installed")),
-            "installable": bool(engine_registry.supported(eng)),
-            "dir": engine_registry.dir_path(eng, HOME)}
-
-
-def quant_engine_offer(path=""):
-    """Движок, который прочитает типы тензоров файла ({} — предлагать нечего)."""
     try:
-        dtypes = {int(t) for t in (getattr(Weights(path), "dtypes", ()) or ())}
+        installable = bool(engine_registry.supported(eng))
+        dest = engine_registry.dir_path(eng, HOME)
     except Exception:
+        installable, dest = False, ""
+    installed = bool(probe.get("installed"))
+    action = action or ("switch" if installed else "download")
+    wanted = sorted({int(t) for t in (types or ()) if str(t).strip().isdigit()})
+    names = engine_type_names()
+    quants = [names[t] for t in wanted if t in names]
+    return {"engine": eng["id"], "title": eng["title"], "desc": eng.get("desc") or "",
+            "installed": installed, "installable": installable, "dir": dest,
+            "action": action, "types": wanted, "quants": quants,
+            "quant": quants[0] if quants else "", "current": engine_registry.serve_engine_id(),
+            "href": "setup.html?engine=%s#components-card" % eng["id"],
+            "message": proposal_message(action, eng, wanted, names)}
+
+
+def quant_engine_offer(path="", registry=None):
+    """Движок, который прочитает типы тензоров файла ({} — предлагать нечего)."""
+    prop = model_engine_proposal(path, registry=registry)
+    if not prop:
         return {}
-    prism = {t for t in dtypes if t in PRISM_ONLY_TYPES}
-    return engine_offer(engine_registry.engine_for_ggml_types(sorted(prism))) if prism else {}
+    offer = engine_offer(prop["engine"], prop.get("types") or (), action=prop["action"])
+    offer.update(prop)      # решение pre-flight главнее: action/installed/message
+    return offer
 
 
 def offer_from_engine_log(text=""):
@@ -2412,22 +2487,86 @@ def offer_from_engine_log(text=""):
     m = _GGML_BAD_TYPE_RE.search(str(text or ""))
     if not m:
         return {}
-    return engine_offer(engine_registry.engine_for_ggml_types([int(m.group(1))]))
+    tid = int(m.group(1))
+    engine_id = engine_registry.engine_for_ggml_types([tid])
+    return engine_offer(engine_id, [tid]) if engine_id else {}
 
 
-def unsupported_quant_problem(path=""):
-    """Причина отказа ДО запуска движка: тип квантования, которого нет в сборке. '' — можно грузить."""
+def engine_proposal_for_types(types, registry=None):
+    """Движок под типы тензоров и что с ним делать; None — всё совместимо.
+
+    Основной путь предложения при загрузке: типы берутся из заголовка GGUF,
+    решение — из таблицы реестра «ggml-тип -> движок» (не из текста ошибки).
+    Подходящий движок выбирается по порядку реестра, поэтому при нескольких
+    кандидатах ответ детерминирован. action:
+      * ``switch`` — движок уже установлен, его достаточно включить;
+      * ``download`` — сборки нет, её надо поставить (пин из «Компонентов»).
+    Обычные ggml-типы (не закреплённые ни за одним движком) предложения не дают.
+    """
+    reg = registry if registry is not None else engine_registry
+    engines = list(getattr(reg, "ENGINES", ()) or ())
+    names = engine_type_names(engines)
+    claims = engine_type_claims(engines)
+    wanted = {int(t) for t in (types or ()) if str(t).strip().isdigit()} & set(claims)
+    if not wanted:
+        return None                      # стандартные ggml-типы: предупреждать не о чем
+    target_id = str(reg.engine_for_ggml_types(wanted) or "")
+    if not target_id:
+        return None                      # ни один движок не читает все типы разом
+    eng = reg.get(target_id) or {}
+    serve = reg.serve_engine() or {}
+    if target_id == str(serve.get("id") or ""):
+        if serve_build_reads(wanted) is not False:
+            return None                  # сборка слота тип читает (или её не проверить)
+        installed, action = False, "download"   # в bin/ другая сборка: нужна пиновая
+    else:
+        installed = bool(reg.installed(eng, HOME))
+        action = "switch" if installed else "download"
+    quants = [names[t] for t in sorted(wanted) if t in names]
+    return {
+        "engine": target_id,
+        "title": str(eng.get("title") or target_id),
+        "repo": str(reg.repo(eng) or ""),
+        "action": action,
+        "installed": bool(installed),
+        "types": sorted(wanted),
+        "quants": quants,
+        "quant": quants[0] if quants else "",
+        "current": str(serve.get("id") or ""),
+        "href": "setup.html?engine=%s#components-card" % target_id,
+        "message": proposal_message(action, eng, sorted(wanted), names),
+    }
+
+
+def proposal_message(action, engine, types, names=None):
+    """Фраза для UI: какой формат у модели, какой движок её читает и что делать."""
+    names = names if names is not None else GGML_TYPE_NAMES
+    label = ", ".join("%s (ggml type %d)" % (names.get(int(t)) or "?", int(t))
+                      for t in (types or ()))
+    title = str((engine or {}).get("title") or (engine or {}).get("id") or "")
+    if action == "switch":
+        return ("Модель написана в формате %s: её читает движок «%s», и он уже установлен — "
+                "переключите Slate на него в «Компонентах»." % (label, title))
+    return ("Модель написана в формате %s: такие файлы читает только движок «%s». "
+            "В рабочем слоте bin/ его нет — поставьте пин-сборку в «Компонентах», "
+            "и модель запустится." % (label, title))
+
+
+def model_engine_proposal(path="", registry=None):
+    """Предложение по движку для файла модели: заголовок GGUF, без сети и запуска."""
     try:
-        dtypes = set(getattr(Weights(path), "dtypes", ()) or ())
+        types = set(getattr(Weights(path), "dtypes", ()) or ())
     except Exception:
+        return None
+    return engine_proposal_for_types(types, registry=registry)
+
+
+def unsupported_quant_problem(path="", proposal=None):
+    """Причина отказа ДО запуска движка: тип квантования, которого нет в сборке. '' — можно грузить."""
+    proposal = proposal if proposal is not None else model_engine_proposal(path)
+    if not proposal:
         return ""
-    bad = sorted(t for t in dtypes if t in PRISM_ONLY_TYPES)
-    if not bad or llama_engine_supports_prism_types() is not False:
-        return ""
-    names = ", ".join("%s (ggml type %d)" % (PRISM_ONLY_TYPES[t], t) for t in bad)
-    msg = ("Модель не запущена: файл использует тип квантования %s, которого нет в установленном "
-           "llama.cpp. Такие файлы читает только сборка PrismML (форк llama.cpp) — установите её "
-           "в «Компонентах» или возьмите эту же модель в формате Q2_0." % names)
+    msg = proposal["message"]
     alt = _sibling_q2_0(path)
     if alt:
         msg += " Рядом уже есть файл, который эта сборка прочитает: %s." % alt
@@ -2447,15 +2586,26 @@ def _last_error_line(text):
 
 
 def explain_engine_failure(text=""):
-    """Понятная причина по логу llama-server; '' — если причина не опознана."""
+    """Понятная причина по логу llama-server; '' — если причина не опознана.
+
+    Fallback к pre-flight: сюда текст ошибки попадает уже от живого движка
+    («tensor ... has invalid ggml type 142»), тип берём из текста, а движок,
+    который его читает, — из реестра.
+    """
     s = str(text or "")
     m = _GGML_BAD_TYPE_RE.search(s)
     if m:
         tid = int(m.group(1))
         name = GGML_TYPE_NAMES.get(tid) or ("ggml type %d" % tid)
-        return ("llama.cpp не поддерживает тип квантования %s (ggml type %d): такой файл читает "
-                "только сборка PrismML (форк llama.cpp). Установите её в «Компонентах» или возьмите "
-                "эту же модель в формате Q2_0." % (name, tid))
+        prop = engine_proposal_for_types({tid})
+        if prop:
+            tail = (", он уже установлен — переключите Slate на него"
+                    if prop.get("action") == "switch"
+                    else " — поставьте его в «Компонентах»")
+            return ("llama.cpp не поддерживает тип квантования %s (ggml type %d): "
+                    "его читает движок «%s»%s." % (name, tid, prop.get("title") or "", tail))
+        return ("llama.cpp не поддерживает тип квантования %s (ggml type %d): этой сборке он "
+                "незнаком. Возьмите эту же модель в формате, который она читает." % (name, tid))
     low = s.lower()
     if "out of memory" in low or "outofmemory" in low or "cudamalloc failed" in low:
         return ("llama.cpp не смог выделить память под модель (VRAM/RAM): уменьшите число слоёв "
@@ -2699,15 +2849,19 @@ def load_model(path, confirm=False):
     problem = _model_load_problem(target, check_exists=True)
     if problem:
         return {"ok": False, "error": problem, "path": target, "engine": plan.get("engine")}
-    # Несовместимое квантование: причина ДО старта движка (иначе 90 с ожидания и
-    # «движок не ответил»). Типы PrismML (PQ2_0 и т.п.) есть только в форке.
+    # Несовместимое квантование: причина и предложение движка ДО старта движка
+    # (иначе 90 с ожидания и «движок не ответил»). Типы тензоров берём из
+    # заголовка GGUF, движок — из таблицы реестра, а не из текста ошибки.
     if plan.get("engine") == "llama.cpp":
-        quant = unsupported_quant_problem(target)
+        proposal = model_engine_proposal(target)
+        quant = unsupported_quant_problem(target, proposal)
         if quant:
-            return {"ok": False, "code": 400, "error": quant, "path": target,
-                    "engine": "llama.cpp", "status": "failed", "quant_unsupported": True,
-                    "engine_offer": quant_engine_offer(target)}
-
+            res = {"ok": False, "code": 400, "error": quant, "path": target,
+                   "engine": "llama.cpp", "status": "failed", "quant_unsupported": True}
+            offer = quant_engine_offer(target)
+            if offer:
+                res["engine_offer"] = offer
+            return res
     eng = plan["engine"]
     result = {"ok": False, "engine": eng, "model": target, "path": target,
               "port": plan["port"], "status": "failed", "applied_settings": plan.get("applied_settings") or {}}
@@ -3967,6 +4121,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_key_issue(body)
         if path == "/api/models/load" and self.command == "POST":
             return self.api_models_load(body)
+        if path == "/api/models/preflight" and self.command == "POST":
+            return self.api_models_preflight(body)
         if path == "/api/models/unload" and self.command == "POST":
             return self.api_models_unload(body)
         if path == "/api/engine/control" and self.command == "POST":
@@ -4380,6 +4536,26 @@ class Handler(BaseHTTPRequestHandler):
             code = 400
         return self._json(res, code)
 
+    def api_models_preflight(self, body):
+        """POST /api/models/preflight {path}: что будет при загрузке, без запуска движка.
+
+        Читает заголовок GGUF (типы тензоров) и сверяет их с таблицей реестра
+        движков. UI показывает предложение движка ещё до нажатия «Загрузить»:
+        заголовок локального файла, без сети и без C:\\llama.
+        """
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        target = str(obj.get("path") or obj.get("id") or obj.get("model") or "").strip()
+        if not target:
+            return self._json({"error": {"message": "path required"}}, 400)
+        path = os.path.normpath(target)
+        out = {"ok": True, "path": path, "engine_offer": quant_engine_offer(path)}
+        problem = _model_load_problem(path, check_exists=False)
+        if problem:
+            out.update({"ok": False, "error": problem})
+        return self._json(out)
+
     def api_models_unload(self, body):
         obj = self._body_json(body)
         if obj is None:
@@ -4453,6 +4629,8 @@ class Handler(BaseHTTPRequestHandler):
                                "engine": res.get("engine"), "model": res.get("model"),
                                "port": res.get("port"), "status": res.get("status"),
                                "applied_settings": res.get("applied_settings"),
+                               "engine_offer": res.get("engine_offer"),
+                               "quant_unsupported": res.get("quant_unsupported"),
                                "engine_log_tail": res.get("engine_log_tail"),
                                "error": err}, code)
         if action == "start-router":
@@ -4482,6 +4660,8 @@ class Handler(BaseHTTPRequestHandler):
                                "path": res.get("path"), "port": res.get("port"),
                                "status": res.get("status"),
                                "applied_settings": res.get("applied_settings"),
+                               "engine_offer": res.get("engine_offer"),
+                               "quant_unsupported": res.get("quant_unsupported"),
                                "engine_log_tail": res.get("engine_log_tail"),
                                "error": err}, code)
         if action == "warm":

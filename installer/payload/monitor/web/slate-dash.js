@@ -47,6 +47,47 @@ const DASH = (() => {
           + "VRAM и RAM освободятся, Slate останется на месте."
   };
 
+  /* Предложение движка (pre-flight и отказ загрузки): сервер прочитал заголовок
+     GGUF, сравнил типы тензоров с таблицей реестра и просит переключить или
+     скачать сборку, которая этот квант читает. Текст даёт сервер (там и типы,
+     и имя движка): «переключить» — движок уже стоит, ведём в «Компоненты» к нему;
+     «скачать» — ставим пин-сборку прямо отсюда, как на странице компонентов. */
+  function offerHtml(offer, fallback) {
+    if (!offer || !offer.engine) return esc(fallback || "");
+    const text = esc(offer.message || fallback || "");
+    if (offer.action === "switch") {
+      const href = offer.href || "setup.html#components-card";
+      return `${text} <a href="${esc(href)}">Переключить движок</a>`;
+    }
+    if (offer.installable === false) {
+      return `${text} <span class="badge">движок ${esc(offer.title)}: нет сборки</span>`;
+    }
+    return `${text} <button type="button" class="btn small" id="dash-engine-offer">Скачать ${esc(offer.title)}</button>`;
+  }
+
+  // pre-flight: заголовок локального GGUF читается до запуска движка, поэтому
+  // подсказку о подходящем движке видно ещё до нажатия «Загрузить модель»
+  async function preflightNote(path) {
+    const noteEl = el("dash-model-note");
+    if (!noteEl || !path) return;
+    try {
+      const r = await fetch("api/models/preflight", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path })
+      });
+      const j = await r.json().catch(() => ({}));
+      if (dashPendingPath !== path) return;      // выбор уже сменился
+      const offer = j && (j.engine_offer || j.engine_proposal);
+      if (offer) {
+        noteEl.innerHTML = offerHtml(offer);
+        const btn = el("dash-engine-offer");
+        if (btn) btn.onclick = () => installOfferedEngine(offer);
+        return;
+      }
+      if (j && j.error) noteEl.textContent = j.error;
+    } catch (_) { /* preflight необязателен: причину покажет сама загрузка */ }
+  }
+
   function card(k, v, sub, opts) {
     const o = opts || {};
     const hot = o.hot ? ` data-hot="${o.hot}"` : "";
@@ -217,7 +258,8 @@ const DASH = (() => {
         body: JSON.stringify(unload ? { confirm: true } : { path: path || "", confirm: true })
       });
       const j = await r.json().catch(() => ({}));
-      offer = j.engine_offer || null;
+      // движок модели не подходит: сервер вернул предложение (переключить/скачать)
+      offer = j.engine_offer || j.engine_proposal || null;
       const errMsg = (j.error && (j.error.message || (typeof j.error === "string" ? j.error : JSON.stringify(j.error))))
         || (!r.ok ? `HTTP ${r.status}` : "")
         || (j.ok === false ? "сервер отказал в действии" : "");
@@ -236,11 +278,9 @@ const DASH = (() => {
       }
     } catch (e) {
       const msg = ((ACT[action] || {}).label || action) + ": " + (e && e.message ? e.message : String(e));
-      note = msg;
+      note = (offer && offer.message) || msg;
       if (noteEl && offer && offer.engine) {
-        noteEl.innerHTML = esc(msg) + (offer.installable
-          ? ` <button type="button" class="btn small" id="dash-engine-offer">Установить ${esc(offer.title)}</button>`
-          : ` <span class="badge">движок ${esc(offer.title)}: нет сборки</span>`);
+        noteEl.innerHTML = offerHtml(offer, msg);
         const btn = el("dash-engine-offer");
         if (btn) btn.onclick = () => installOfferedEngine(offer);
       } else if (noteEl) noteEl.textContent = msg;
@@ -363,6 +403,7 @@ const DASH = (() => {
     } else {
       noteEl.textContent = "Выбрана модель — нажмите «Загрузить модель».";
     }
+    preflightNote(path);
   }
 
   function loadBtnDashModel() {
