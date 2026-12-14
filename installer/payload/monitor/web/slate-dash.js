@@ -77,7 +77,7 @@ const DASH = (() => {
       });
       const j = await r.json().catch(() => ({}));
       if (dashPendingPath !== path) return;      // выбор уже сменился
-      const offer = j && (j.engine_offer || j.engine_proposal);
+      const offer = j && (j.engine_offer);
       if (offer) {
         noteEl.innerHTML = offerHtml(offer);
         const btn = el("dash-engine-offer");
@@ -259,7 +259,7 @@ const DASH = (() => {
       });
       const j = await r.json().catch(() => ({}));
       // движок модели не подходит: сервер вернул предложение (переключить/скачать)
-      offer = j.engine_offer || j.engine_proposal || null;
+      offer = j.engine_offer || null;
       const errMsg = (j.error && (j.error.message || (typeof j.error === "string" ? j.error : JSON.stringify(j.error))))
         || (!r.ok ? `HTTP ${r.status}` : "")
         || (j.ok === false ? "сервер отказал в действии" : "");
