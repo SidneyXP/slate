@@ -141,6 +141,12 @@ const isCommonKey = id => id === "alias" || COMMON_GROUPS.has(paramGroup[id] || 
 const profileFor = path => (modelMeta.profiles || {})[normPath(path)] || null;
 const batModelPath = () => (batInfo && batInfo.values && batInfo.values.model) || "";
 const selIsBatModel = () => !!selModelPath && normPath(selModelPath) === normPath(batModelPath());
+function modelInLocalCatalog(path) {
+  const key = normPath(path);
+  return !!key && modelList.some(m =>
+    normPath(m.first_path) === key ||
+    (m.files || []).some(f => normPath(f.path) === key));
+}
 
 function effectiveFor(path) {
   if (!path) return Object.assign({}, (batInfo && batInfo.values) || {});
@@ -188,7 +194,9 @@ async function loadModelOptions(prefer) {
   }
   const bp = batModelPath();
   const have = p => opts.some(o => normPath(o.path) === normPath(p));
-  if (bp && !have(bp)) add(bp, bp + " (прописана в start-engine.bat)");
+  if (bp && !have(bp)) add(bp, modelInLocalCatalog(bp)
+    ? bp + " (прописана в start-engine.bat)"
+    : bp + " (указана в start-engine.bat; в каталоге моделей не обнаружена)");
   if (prefer && !have(prefer)) add(prefer, prefer);
   sel.innerHTML = opts.length
     ? opts.map(o => `<option value="${esc(o.path)}">${esc(o.label)}</option>`).join("")
@@ -206,7 +214,9 @@ function updateModelNote() {
   if (!n) return;
   if (!selModelPath) { n.textContent = ""; return; }
   const prof = profileFor(selModelPath);
-  n.textContent = prof
+  n.textContent = selIsBatModel() && !modelInLocalCatalog(selModelPath)
+    ? "модель не обнаружена в каталоге; настройки взяты из start-engine.bat"
+    : prof
     ? "настройки модели сохранены (удалятся вместе с ней)"
     : (selIsBatModel()
         ? "профиль ещё не сохранён: значения из start-engine.bat"
