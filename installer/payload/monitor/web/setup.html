@@ -111,6 +111,15 @@
             </select>
           </label>
           <button type="button" class="btn ghost rdir" id="rdir" title="направление сортировки">↓</button>
+          <label class="rsort">Движок
+            <select id="rengine">
+              <option value="">любой</option>
+              <option value="llama">PrismML (PQ2_0/PTQ1_0)</option>
+              <option value="llama-upstream">llama.cpp upstream</option>
+              <option value="ik_llama">ik_llama.cpp</option>
+              <option value="strata">Strata (.strata)</option>
+            </select>
+          </label>
           <label class="rsort">На странице
             <select id="rpage">
               <option value="10" selected>10</option>
@@ -122,6 +131,7 @@
           <button type="button" class="btn ghost" id="rnext" title="следующая страница">›</button>
         </div>
         <div class="pick-list" id="remote-repos"></div>
+        <p class="note" id="rengine-note" hidden style="margin-top:8px">Движок определён по метаданным Hugging Face (теги и имена квантов): типы тензоров в GGUF HF не отдаёт. Точно — только Strata, по расширению .strata.</p>
 
       </div>
       <div class="wiz-nav" style="margin-top:14px">

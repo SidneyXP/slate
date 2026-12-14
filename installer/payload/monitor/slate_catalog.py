@@ -22,6 +22,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import slate_engines as engine_registry
+
 HF_API = "https://huggingface.co/api"
 HF_WEB = "https://huggingface.co"
 UA = {"User-Agent": "slate-catalog/0.1 (llama.cpp dashboard; python urllib)"}
@@ -110,7 +112,8 @@ def _row(m):
     return row
 
 
-def search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=True):
+def search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=True,
+           engine=""):
     params = {"limit": str(int(limit)), "sort": sort or "downloads", "direction": "-1", "full": "false"}
     if q:
         params["search"] = q
@@ -122,11 +125,51 @@ def search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=T
         params["cursor"] = cursor
     url = HF_API + "/models?" + urllib.parse.urlencode(params)
     data, hdrs = _get_json(url)
-    items = filter_downloadable_search_items([_row(m) for m in data])
-    return {"items": items, "next_cursor": _link_next(hdrs)}
+    rows = []
+    for raw in data:
+        item = _row(raw)
+        # движок считаем по сырому ответу HF: в нём есть siblings с именами квантов
+        item["engine_hint"], item["engine_basis"] = engine_hint(raw)
+        rows.append(item)
+    items = filter_downloadable_search_items(rows)
+    want = str(engine or "").strip()
+    if want:
+        if not engine_registry.is_engine(want):
+            raise ValueError("неизвестный движок: %s (есть: %s)"
+                             % (want, ", ".join(engine_registry.ids())))
+        items = [x for x in items if x.get("engine_hint") == want]
+    return {"items": items, "next_cursor": _link_next(hdrs), "engine": want}
+
+
+def engine_hint(meta):
+    """Движок репозитория и основание: ("llama", "metadata") или ("strata", "exact").
+
+    Точный признак есть только у Strata (.strata-файлы / Strata-архитектура);
+    для llama.cpp-семейства это эвристика по тегам HF и именам квантов, и UI
+    обязан пометить её как «по метаданным»: типы тензоров в GGUF HF не отдаёт.
+    """
+    meta = meta or {}
+    names = [str((s or {}).get("rfilename") or (s or {}).get("name") or "")
+             for s in (meta.get("siblings") or [])]
+    if not names:
+        names = [str(meta.get("id") or meta.get("name") or meta.get("series") or "")]
+    quants = [quant_of(n) for n in names if str(n).lower().endswith(".gguf")]
+    kind = str(meta.get("downloadable_kind") or meta.get("kind") or "")
+    if not kind and any(str(n).lower().endswith(".strata") for n in names):
+        kind = "strata"
+    return engine_registry.meta_engine(tags=meta.get("tags") or (), quants=quants,
+                                       names=names, kind=kind)
+
+
+# Кванты форка PrismML: PQ2_0 (ggml type 142) — своё имя, иначе общий QUANT_RE
+# ловит внутри него «Q2_0» и модель помечается как совместимая с upstream.
+PRISM_QUANT_RE = re.compile(r"(PQ2_0M|PQ2_0|PTQ1_0)", re.I)
 
 
 def quant_of(filename):
+    m = PRISM_QUANT_RE.search(filename or "")
+    if m:
+        return m.group(1).upper()
     m = QUANT_RE.search(filename or "")
     return m.group(1).upper() if m else ""
 
@@ -429,6 +472,24 @@ def detail(repo):
     row["downloadable_kind"] = "llama.cpp" if has_runnable_gguf else ("strata" if bool(packs) or has_strata else "")
     # keep deterministic: strata packs are downloadable as strata; gguf groups as llama.cpp
     row["downloadable"] = bool(downloadable_groups)
+    # движок репозитория: точный только у Strata, остальное — «по метаданным»
+    hint, basis = engine_hint(dict(m, downloadable_kind=row["downloadable_kind"]))
+    row["engine_hint"] = hint
+    row["engine_basis"] = basis
+    for g in downloadable_groups:
+        if g.get("kind") == "strata":
+            g["engine_hint"], g["engine_basis"] = "strata", "exact"
+        else:
+            # имя кванта сильнее тегов репозитория: Q2_0 читает и upstream,
+            # а PQ2_0/PTQ1_0 — только PrismML
+            q_engine = engine_registry.quant_engine(g.get("quant"))
+            if q_engine:
+                g["engine_hint"] = q_engine
+            elif g.get("quant"):
+                g["engine_hint"] = "llama-upstream"
+            else:
+                g["engine_hint"] = hint or "llama-upstream"
+            g["engine_basis"] = "metadata"
     return row
 
 

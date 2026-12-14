@@ -239,7 +239,10 @@
     "llama.cpp · PrismML": "llama.cpp · PrismML", "llama.cpp · upstream": "llama.cpp · upstream",
     "движок GGUF (форк PrismML, слот bin/): llama-server": "GGUF engine (PrismML fork, bin/ slot): llama-server",
     "официальная сборка ggml-org в engines/upstream": "official ggml-org build in engines/upstream",
-    "ikawrakow/ik_llama.cpp: официальных Windows-сборок нет": "ikawrakow/ik_llama.cpp: no official Windows builds"
+    "ikawrakow/ik_llama.cpp: официальных Windows-сборок нет": "ikawrakow/ik_llama.cpp: no official Windows builds",
+    "Движок": "Engine", "любой": "any", "PrismML (PQ2_0/PTQ1_0)": "PrismML (PQ2_0/PTQ1_0)",
+    "Strata (.strata)": "Strata (.strata)",
+    "Движок определён по метаданным Hugging Face (теги и имена квантов): типы тензоров в GGUF HF не отдаёт. Точно — только Strata, по расширению .strata.": "The engine is inferred from Hugging Face metadata (tags and quant names): HF does not expose GGUF tensor types. Only Strata is exact, by the .strata extension."
   };
 
   var FRAG = [

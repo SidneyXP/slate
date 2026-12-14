@@ -3693,6 +3693,9 @@ def _annotate_rows(repos, gi):
         row["gated"] = bool(d.get("gated"))
         # движки репозитория для бейджей на карточке: llama.cpp / strata, [] = компаньон
         row["engines"] = list(d.get("engines") or [])
+        # движок по метаданным (теги/кванты) и основание: exact только у Strata
+        row["engine_hint"] = str(d.get("engine_hint") or "")
+        row["engine_basis"] = str(d.get("engine_basis") or "")
         row["downloads"] = d.get("downloads") or 0
         row["created_at"] = d.get("created_at") or ""
         # краткое описание из того, что HF отдаёт вместе с файлами
@@ -4555,7 +4558,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             res = catalog.search(q=one("q", ""), pipeline=one("pipeline", ""),
                                  sort=one("sort", "downloads"), cursor=one("cursor", ""),
-                                 limit=limit, gguf_only=one("gguf", "1") not in ("0", "false", "off"))
+                                 limit=limit, gguf_only=one("gguf", "1") not in ("0", "false", "off"),
+                                 engine=one("engine", ""))
         except Exception as exc:
             return self._json({"error": {"message": "Hugging Face недоступен: %s: %s"
                                          % (exc.__class__.__name__, exc), "code": 502}}, 502)

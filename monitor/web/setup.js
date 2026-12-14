@@ -149,7 +149,7 @@ $("#local-picks").addEventListener("click", e => {
 /* ---- каталог Hugging Face: окно по популярности/новизне + догрузка квантов пачками ---- */
 const RW = { ids: [], meta: new Map(), annot: new Map(), page: 0, size: 10, hasNext: false,
              sort: "downloads", dir: -1, q: "", loading: false, done: 0, total: 0, run: 0, openRepo: "",
-             scanned: 0, matched: 0 };
+             scanned: 0, matched: 0, engine: "" };
 
 const FIT_TIER = { vram: 0, fit: 1, mmap: 2, big: 3 };
 const FIT_LABEL = { vram: ["ok", "влезает в VRAM"], fit: ["ok", "влезает (VRAM+RAM)"],
@@ -202,7 +202,10 @@ function renderRemote() {
   };
   const shown = RW.ids.filter(id => {
     const a = RW.annot.get(id);
-    return !a || a.verdict === "unknown" || on.has(a.verdict);   // не разобрано - показываем
+    const fitOk = !a || a.verdict === "unknown" || on.has(a.verdict);
+    if (!RW.engine) return fitOk;
+    // фильтр по движку: пока репозиторий не разобран, движок неизвестен
+    return fitOk && !!a && a.engine_hint === RW.engine;
   }).sort((x, y) => (val(x) - val(y)) * RW.dir);
   box.innerHTML = shown.map(id => {
     const row = rowHtml(id);
@@ -300,6 +303,12 @@ async function loadWindow() {
 // фильтр памяти теперь считает сервер (fit в /api/catalog/window): меняя тиры,
 // перезагружаем страницу, иначе на экране останется прежняя выборка
 $("#rfilters").addEventListener("change", () => { RW.page = 0; loadWindow(); });
+$("#rengine").addEventListener("change", e => {
+  RW.engine = e.target.value;
+  const note = $("#rengine-note");
+  if (note) note.hidden = !RW.engine;
+  renderRemote();
+});
 $("#rsort").value = RW.sort;
 $("#rsort").addEventListener("change", e => { RW.sort = e.target.value; RW.page = 0; loadWindow(); });
 $("#rdir").addEventListener("click", e => {
