@@ -1,6 +1,10 @@
 ﻿# install-core.ps1 - фактическая установка Slate/llama.cpp стека.
 #
 # Что делает:
+#   0) Останавливает свой работающий стек (трей/панель/движок/Strata из InstallDir),
+#      иначе llama-server держит ggml-*.dll и Copy-Item рантайма падает с
+#      «файл используется другим процессом». После успешной установки поднимает
+#      стек обратно; чужие процессы не трогает.
 #   1) Ставит рантайм (Python, llama.cpp, опц. Strata) через fetch-runtime.ps1
 #      с проверкой SHA256; источники — installer/pins.json.
 #   2) Выбирает Python: runtime\python\python.exe (предпочтительно) или системный 3.12+ x64,
@@ -37,7 +41,9 @@ $runtimeLog = Join-Path $logDir 'runtime.json'
 $env:SLATE_HOME = $InstallDir
 $result = [ordered]@{ ok = $false; errors = @(); warnings = @(); install_dir = $InstallDir;
                       python = ''; pythonw = ''; key_created = $false; autostart = $false;
-                      copied = @(); runtime = @(); start_bat = ''; ports = @{}; strata_entry = '' }
+                      copied = @(); runtime = @(); start_bat = ''; ports = @{}; strata_entry = '';
+                      stopped_stack = $false }
+$stoppedStack = $false
 
 function Add-Error([string]$Text) { $script:result.errors += $Text; Write-Host "ОШИБКА: $Text" -ForegroundColor Red }
 function Add-Warn([string]$Text) { $script:result.warnings += $Text; Write-Host "Внимание: $Text" -ForegroundColor Yellow }
@@ -291,6 +297,85 @@ function Write-StartBat([string]$Path, [string]$Template, [hashtable]$Vars) {
   [IO.File]::WriteAllText($Path, $t, (New-Object Text.UTF8Encoding($false)))
 }
 
+function Get-OwnStackProcesses([string]$Dir) {
+  # Свои процессы стека, держащие файлы InstallDir: движок (bin\llama-server),
+  # трей (llama-tray.py), панель (slate.py), бандл Strata (tools\). Чужие не
+  # трогаем - тот же принцип, что Test-OwnListener и uninstall.ps1.
+  $dirNorm = $Dir.TrimEnd('\')
+  $own = New-Object System.Collections.Generic.List[object]
+  foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='llama-server.exe'")) {
+    $cmd = [string]$p.CommandLine
+    $exe = [string]$p.ExecutablePath
+    if ($p.Name -like 'llama-server*') {
+      if ($exe -and $exe.StartsWith($dirNorm + '\bin\', [StringComparison]::OrdinalIgnoreCase)) { $own.Add($p) }
+      continue
+    }
+    if ($cmd -like '*llama-tray.py*' -and $cmd -like "*$dirNorm*") { $own.Add($p); continue }
+    # slate-run.bat запускает `python -u slate.py` с относительным путём.
+    # Если путь не виден в командной строке, считаем процесс своим только если
+    # он действительно владеет Slate-портом из этой же командной строки.
+    if ($cmd -like '*slate.py*') {
+      $isOwnSlate = $cmd -like "*$dirNorm*"
+      if (-not $isOwnSlate -and (Test-Path (Join-Path $Dir 'monitor\slate.py'))) {
+        $portMatch = [regex]::Match($cmd, '(?:--port\s+|--port=)(\d{1,5})')
+        if ($portMatch.Success) {
+          $portOwner = Get-PortOwner ([int]$portMatch.Groups[1].Value)
+          $isOwnSlate = $portOwner -and ($portOwner.Pid -eq $p.ProcessId)
+        }
+      }
+      if ($isOwnSlate) { $own.Add($p); continue }
+    }
+    if ($exe -and $exe.StartsWith($dirNorm + '\tools\', [StringComparison]::OrdinalIgnoreCase)) { $own.Add($p) }
+  }
+  return $own
+}
+
+function Stop-OwnStack([string]$Dir) {
+  # Перед перезаписью runtime/bin: работающий llama-server держит ggml-*.dll,
+  # python панели - runtime\python, и Copy-Item падает «файл используется
+  # другим процессом». Штатный путь - tray --stop-stack (гасит движок и панель
+  # с проверкой владельца и ждёт порты); затем добиваем свои процессы и ждём
+  # их выхода, чтобы освободились handles dll. True = стек был остановлен.
+  $own = @(Get-OwnStackProcesses $Dir)
+  if ($own.Count -eq 0) { return $false }
+  Write-Host "  останавливаю свой стек перед обновлением: $(@($own | ForEach-Object { "$($_.Name) pid $($_.ProcessId)" }) -join ', ')"
+  $tray = Join-Path $Dir 'llama-tray.py'
+  $pyw = ''
+  $pp = Join-Path $Dir 'python.path'
+  if (Test-Path $pp) { $c = (Get-Content -LiteralPath $pp -Raw).Trim(); if ($c -and (Test-Path $c)) { $pyw = $c } }
+  if (-not $pyw) { $c = Join-Path $Dir 'runtime\python\python.exe'; if (Test-Path $c) { $pyw = $c } }
+  if ($pyw -and (Test-Path $tray)) {
+    $code = Invoke-Native $pyw @($tray, '--stop-stack')
+    if ($code -ne 0) { Add-Warn "tray --stop-stack вернул код $code - останавливаю процессы напрямую" }
+  }
+  foreach ($p in @(Get-OwnStackProcesses $Dir)) {
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+  }
+  $deadline = (Get-Date).AddSeconds(15)
+  while ($true) {
+    $left = @(Get-OwnStackProcesses $Dir)
+    if ($left.Count -eq 0) { break }
+    if ((Get-Date) -ge $deadline) {
+      throw "не удалось остановить свои процессы стека: $(@($left | ForEach-Object { "$($_.Name) pid $($_.ProcessId)" }) -join ', '). Закройте их вручную и повторите установку."
+    }
+    Start-Sleep -Milliseconds 500
+  }
+  Write-Host "  стек остановлен, файлы свободны"
+  return $true
+}
+
+function Start-OwnStack([string]$Dir, [string]$PythonW) {
+  # Возврат стека после успешного обновления: трей без --no-autostart-stack
+  # поднимает Slate, Slate autoload'ом возвращает модель. Второй трей из
+  # задачи мастера «Запустить Slate» выйдет по mutex - дубля не будет.
+  $tray = Join-Path $Dir 'llama-tray.py'
+  if (-not $PythonW -or -not (Test-Path $tray)) { return }
+  $cmdline = '"{0}" "{1}"' -f $PythonW, $tray
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdline; CurrentDirectory = $Dir }
+  if ($r.ReturnValue -ne 0) { Add-Warn "трей не запустился после обновления (WMI ReturnValue=$($r.ReturnValue)) - запустите Slate ярлыком" }
+  else { Write-Host "  стек поднят обратно: трей pid $($r.ProcessId)" }
+}
+
 function Save-Result {
   $script:result.runtime = @()
   if (Test-Path $runtimeLog) {
@@ -317,6 +402,14 @@ try {
   try { Start-Transcript -Path $transcriptPath -Append -ErrorAction Stop | Out-Null } catch {}
 
   Write-Host "[1/7] Рантайм"
+  # свой работающий стек держит dll/exe рантайма - гасим до перезаписи
+  if ($WhatIf) {
+    $own = @(Get-OwnStackProcesses $InstallDir)
+    if ($own.Count -gt 0) { Write-Host "  будет остановлен свой стек: $(@($own | ForEach-Object { "$($_.Name) pid $($_.ProcessId)" }) -join ', ')" }
+  } else {
+    $stoppedStack = Stop-OwnStack $InstallDir
+    $result.stopped_stack = $stoppedStack
+  }
   $fetchArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$fetch,
     '-InstallDir',$InstallDir,'-PinsPath',$PinsPath,'-Components',$Components)
   if ($Cpu) { $fetchArgs += '-Cpu' }
@@ -514,6 +607,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $InstallDir 'python.path'), $pythonW + "`n", (New-Object Text.UTF8Encoding($false)))
   }
 
+  if ($stoppedStack) { Start-OwnStack $InstallDir $result.pythonw }
   $result.ok = $true
   Save-Result
   Write-Host ""
@@ -525,6 +619,7 @@ try {
 }
 catch {
   Add-Error $_.Exception.Message
+  if ($stoppedStack) { Add-Warn 'стек был остановлен для обновления и не поднят обратно - запустите Slate ярлыком после устранения ошибки' }
   # error-путь обязан оставить отчёт: без каталога логов Save-Result падал
   # вторичной ошибкой, и мастер терял настоящую причину сбоя
   if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }

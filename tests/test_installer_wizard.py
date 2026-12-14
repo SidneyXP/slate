@@ -219,6 +219,31 @@ def test_launch_scripts_portable():
         "slate-restart.ps1: корневая и monitor-копии должны быть идентичны (build-installer копирует monitor -> корень)"
 
 
+def test_stop_own_stack_before_runtime():
+    """Регрессия: мастер поверх работающего стека падал с кодом 1 -
+    Copy-Item ggml-base.dll «файл используется другим процессом»:
+    fetch-runtime перезаписывал bin, пока llama-server держал dll.
+    install-core обязан гасить СВОЙ стек до fetch-runtime и поднимать
+    его после успешной установки; чужие процессы не трогать."""
+    core = _text(CORE)
+    assert "function Stop-OwnStack" in core, "install-core: нет Stop-OwnStack"
+    assert "function Get-OwnStackProcesses" in core, "install-core: нет детекта своих процессов стека"
+    stop_call = core.find("$stoppedStack = Stop-OwnStack")
+    fetch_call = core.find("$fetchArgs = @(")
+    assert stop_call != -1, "install-core: Stop-OwnStack определён, но не вызван"
+    assert fetch_call != -1 and stop_call < fetch_call, \
+        "install-core: стек должен быть остановлен ДО fetch-runtime (перезапись bin/runtime)"
+    assert "if ($stoppedStack) { Start-OwnStack $InstallDir $result.pythonw }" in core, \
+        "install-core: нет подъёма стека после успешной установки (апгрейд оставил бы стек лежать)"
+    # детект привязан к InstallDir: чужой llama-server/python убивать нельзя
+    assert "StartsWith($dirNorm + '\\bin\\'" in core, \
+        "Get-OwnStackProcesses: детект движка не привязан к InstallDir\\bin"
+    assert "'*llama-tray.py*'" in core and "'*slate.py*'" in core, \
+        "Get-OwnStackProcesses: трей/панель не распознаются по cmdline"
+    assert "$portOwner.Pid -eq $p.ProcessId" in core, \
+        "Get-OwnStackProcesses: относительный slate.py должен подтверждаться владельцем Slate-порта"
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):
