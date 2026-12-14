@@ -150,7 +150,7 @@ function renderLocal() {
     if (job) matched.add(job.id);
     return `<div class="mrow">
       <div>
-        <div class="mid">${esc(m.series)} <span class="ebadges">${engineBadge(localEngineKind(m), m.reason || "")}${m.active ? `<span class="badge accent">активна сейчас</span>` : ""}${draft && !m.aux ? `<span class="badge warn">draft — не основная модель</span>` : ""}${job ? jobBadge(job) : ""}</span></div>
+        <div class="mid">${esc(m.series)} <span class="ebadges">${engineBadge(localEngineKind(m))}${m.active ? `<span class="badge accent">активна сейчас</span>` : ""}${draft && !m.aux ? `<span class="badge warn">draft — не основная модель</span>` : ""}${job ? jobBadge(job) : ""}</span></div>
         <div class="mmeta">
           <span>${esc(m.dir)}</span>
           ${m.quant ? `<span>квант ${esc(m.quant)}</span>` : ""}
@@ -316,7 +316,7 @@ function renderRemote() {
     }
     return `<div class="mrow">
       <div>
-        <div class="mid">${esc(m.id)} <span class="ebadges">${repoEngineKinds(m, d).map(k => engineBadge(k, k === "aux" ? ((d && d.reason) || "") : "")).join("")}${m.gated ? `<span class="badge warn">требует токен HF</span>` : ""}</span></div>
+        <div class="mid">${esc(m.id)} <span class="ebadges">${repoEngineKinds(m, d).map(k => engineBadge(k)).join("")}${m.gated ? `<span class="badge warn">требует токен HF</span>` : ""}</span></div>
         <div class="mmeta">
           <span>↓ ${fmtN(m.downloads)} · ♥ ${fmtN(m.likes)}</span>
           ${m.pipeline ? `<span>${esc(m.pipeline)}</span>` : ""}

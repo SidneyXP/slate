@@ -105,6 +105,9 @@ def test_css_engine_badge_styles():
         assert frag in css, frag
     block = css.split(".ebadges {", 1)[1].split("}", 1)[0]
     assert "flex-wrap: wrap" in block, "бейджи не переносятся на узких экранах"
+    narrow = css.split("@media (max-width: 620px)", 1)[1].split("}", 1)[0]
+    assert ".mrow, .qrow" in narrow and "minmax(0, 1fr)" in narrow, \
+        "на 320px имя модели и бейджи не получают всю ширину"
 
 
 def test_i18n_keys_for_engine_badges():

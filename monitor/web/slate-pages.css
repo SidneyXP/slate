@@ -137,6 +137,12 @@ label.chk { display: inline-flex; align-items: center; gap: 7px; font-size: 13px
 .qrow:first-of-type { border-top: 0; }
 .qrow .qname { font: 500 13px/1.4 var(--font-mono); overflow-wrap: anywhere; }
 .qrow .qsize { font: 400 12px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
+/* узкие экраны: действия уходят под строку, чтобы имя модели и бейджи движка
+   получали всю ширину и переносились, а не сжимались в колонку в один символ */
+@media (max-width: 620px) {
+  .mrow, .qrow { grid-template-columns: minmax(0, 1fr); }
+  .mrow .mactions { justify-content: flex-start; }
+}
 .dl-row { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 14px; padding: 10px 0; border-top: 1px solid var(--line-soft); }
 .dl-row:first-of-type { border-top: 0; }
 .dl-row .bar4 { grid-column: 1 / -1; }
