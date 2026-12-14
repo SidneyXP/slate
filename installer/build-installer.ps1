@@ -145,7 +145,7 @@ $devOnly = @(
   'final_bench.py', 'find_patches.py', 'fit_ab.py', 'fit_check.py', 'fit_note.py',
   'fit_probe_layers.py', 'fitinit.py', 'fitprobe.py', 'fix_mojibake.py', 'look.py',
   'occupancy_plan_test.py', 'occupancy_test.py', 'setup_bench.py', 'smoke.py',
-  'smoke_pages.py', 'streamcheck.py', 'trtools.py', 'wire_pages.py'
+  'smoke_pages.py', 'streamcheck.py', 'trtools.py', 'wire_pages.py', 'NEXT-PROMPT.md'
 )
 function Test-ExcludedName([string]$Name) {
   if ($excludedNames -contains $Name) { return $true }
