@@ -74,6 +74,40 @@ try {
   Write-Host "ok bad hash"
 } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 
+# --- case 3: online branch, NO -OfflineDir (regression: Test-Path "" in PS 5.1) ---
+# Get-Pinned до 52ac1ac делала `if (Test-Path $offline)` при $offline = "",
+# и PS 5.1 бросал ParameterBindingValidationException - онлайн-установка
+# падала на шаге 1/7. Сеть не нужна: artifact отдаётся file:/// URI.
+$tmp = New-Tmp "online"
+try {
+  $payload = Join-Path $tmp "payload"
+  New-Item -ItemType Directory -Force -Path $payload | Out-Null
+  Set-Content -Path (Join-Path $payload "llama-server.exe") -Value "BIN" -Encoding ascii
+  Set-Content -Path (Join-Path $payload "llama.dll") -Value "DLL" -Encoding ascii
+  $zip = Join-Path $tmp "pkg.zip"
+  Compress-Archive -Path (Join-Path $payload "*") -DestinationPath $zip -Force
+  $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+  $zipUri = "file:///" + $zip.Replace("\", "/")
+
+  $pins = @{
+    llama = @{
+      version = "test-online"
+      artifacts = @(@{
+        file = "pkg.zip"; url = $zipUri; sha256 = $sha; extract = "bin/"
+      })
+    }
+  } | ConvertTo-Json -Depth 6
+  $pinsPath = Join-Path $tmp "pins.json"
+  Set-Content -Path $pinsPath -Value $pins -Encoding utf8
+
+  $install = Join-Path $tmp "app"
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $fetch -InstallDir $install -PinsPath $pinsPath -Components llama
+  if ($LASTEXITCODE -ne 0) { throw "online fetch (no -OfflineDir) failed: $LASTEXITCODE" }
+  if (-not (Test-Path (Join-Path $install "bin\llama-server.exe"))) { throw "online: exe not extracted" }
+  if (-not (Test-Path (Join-Path $install "bin\llama.dll"))) { throw "online: dll not extracted" }
+  Write-Host "ok online no offline dir"
+} finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+
 Write-Host "fetch-runtime tests ok"
 
 # Явный успех: case 2 намеренно запускает powershell, который падает по bad hash,
