@@ -1,17 +1,36 @@
 name: tests
+
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+# Один активный прогон на ветку/PR: новый коммит отменяет устаревший прогон,
+# чтобы устаревшие запуски не копились в очереди. Ручной запуск
+# (workflow_dispatch) не отменяем — его инициировал человек.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: "${{ github.event_name != 'workflow_dispatch' }}"
+
 jobs:
   test:
     runs-on: windows-latest
+    # Windows-раннер: консольная кодовая страница (cp1252) из workflow не
+    # переключается. Python запускаем в UTF-8 режиме, иначе print() русских
+    # строк падает с UnicodeEncodeError ('charmap' codec) и тесты краснеют.
+    # env на уровне job — покрывает каждый шаг, который запускает python.
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - name: Install test dependencies
-        run: python -m pip install --disable-pip-version-check pyyaml
+        # psutil нужен test_psutil_guard (живой замер профиля); локально он есть,
+        # на чистом раннере его надо поставить.
+        run: python -m pip install --disable-pip-version-check pyyaml psutil
       - name: Python tests
         run: |
           $fail = 0

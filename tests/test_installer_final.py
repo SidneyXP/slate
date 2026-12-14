@@ -40,6 +40,21 @@ def _ps_exe() -> str:
     return shutil.which("powershell") or "powershell.exe"
 
 
+def _same_path(actual: str, expected: str) -> bool:
+    """Сравнить пути канонически, а не по строке.
+
+    На GitHub-раннере TEMP задан 8.3-коротким именем (C:\\Users\\RUNNER~1\\...),
+    а PowerShell при рекурсивном обходе возвращает длинное (runneradmin).
+    Оба пути указывают на один файл — сравниваем realpath.
+    """
+    if not actual:
+        return False
+    try:
+        return Path(actual).resolve() == Path(expected).resolve()
+    except OSError:
+        return actual == expected
+
+
 def _run_ps(script: str, timeout: int = 180) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory(prefix="slate-ps-") as tmp:
         path = Path(tmp) / "harness.ps1"
@@ -199,11 +214,15 @@ def _check_find_strata_entry(path: Path):
             m = re.match(r"CASE=([^;]+);(?:FOUND=(.*)|NONE)$", line.strip())
             if m:
                 out[m.group(1)] = m.group(2) or ""
-        assert out.get("cmd") == cmd, f"bin\\strata.cmd не принят: {out}"
-        assert out.get("nested") == nested, f"вложенный бандл не принят: {out}"
-        assert out.get("exe") == exe_root, f"strata.exe в корне не принят: {out}"
-        assert out.get("both") == both_bin, f"bin\\ должен быть главнее корня: {out}"
-        assert out.get("bare") == bare, f"bin\\strata без расширения не принят: {out}"
+        assert _same_path(out.get("cmd", ""), cmd), f"bin\\strata.cmd не принят: {out}"
+        assert _same_path(out.get("nested", ""), nested), \
+            f"вложенный бандл не принят: {out}"
+        assert _same_path(out.get("exe", ""), exe_root), \
+            f"strata.exe в корне не принят: {out}"
+        assert _same_path(out.get("both", ""), both_bin), \
+            f"bin\\ должен быть главнее корня: {out}"
+        assert _same_path(out.get("bare", ""), bare), \
+            f"bin\\strata без расширения не принят: {out}"
         assert out.get("pythononly") == "", f"точка входа найдена в python/: {out}"
         assert out.get("empty") == "", f"пустой каталог дал entry: {out}"
 

@@ -8,6 +8,20 @@ on:
     tags:
       - "v*"
 
+# Один активный прогон на ref: перезапуск/новый тег отменяет устаревший запуск.
+# Ручной запуск (workflow_dispatch) не отменяем — его инициировал человек.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: "${{ github.event_name != 'workflow_dispatch' }}"
+
+# Python (fetch-runtime.py и скрипты payload) на Windows-раннере должен писать
+# UTF-8: иначе русский вывод падает с UnicodeEncodeError при cp1252-консоли.
+# env уровня workflow: env job'а занят секретами подписи (тест требует ровно
+# два ключа WINDOWS_CERT_*).
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   windows-release:
     runs-on: windows-latest

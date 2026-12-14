@@ -1,13 +1,14 @@
 # tests/test_mac_ci.py
-"""Task 14c: сборка mac — build-dmg.sh и GitHub Actions macos-14 (структурно).
+"""Task 14c: сборка mac — build-dmg.sh и GitHub Actions macOS (структурно).
 
 Без запуска hdiutil/CI: читаем скрипт и workflow как данные.
 - build-dmg.sh: Slate-папка (payload monitor + install/uninstall/README),
   pins-mac.json + fetch-runtime.py, chmod +x, hdiutil create, SHA256 DMG,
   runtime-state не попадает, подпись/notarization только в комментариях;
-- .github/workflows/mac.yml: macos-14, python 3.13, portable-тесты по одному,
-  bash -n, сборка DMG, upload-artifact; подпись/notarization — опциональный
-  gated-блок (Task 22), проверяется в tests/test_release_signing.py.
+- .github/workflows/mac.yml: macos-latest (Apple Silicon arm64), python 3.13,
+  portable-тесты по одному, bash -n, сборка DMG, upload-artifact; подпись/
+  notarization — опциональный gated-блок (Task 22), проверяется в
+  tests/test_release_signing.py.
 """
 import re
 from pathlib import Path
@@ -53,7 +54,12 @@ def test_build_dmg_script_layout_and_checks():
 def test_mac_workflow_runs_portable_suite_and_builds_dmg():
     text = _read(WORKFLOW)
     assert re.search(r"(?m)^name: mac$", text), "workflow должен называться mac"
-    assert "runs-on: macos-14" in text, "macOS arm64 runner"
+    # Task 23: macos-14 больше не обслуживается (job отменялся через 2 с),
+    # macos-latest — тот же Apple Silicon arm64.
+    assert "runs-on: macos-latest" in text, "macOS arm64 runner (macos-latest)"
+    assert "runs-on: macos-14" not in text, "macos-14 label не поддерживается"
+    assert re.search(r"(?m)^concurrency:$", text), "нужна группа concurrency"
+    assert "PYTHONUTF8" in text and "PYTHONIOENCODING" in text, "UTF-8 режим python"
     assert "actions/checkout@v4" in text
     assert "actions/setup-python@v5" in text and 'python-version: "3.13"' in text
     for rel in PORTABLE:

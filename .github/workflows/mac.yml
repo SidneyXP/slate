@@ -4,10 +4,21 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Один активный прогон на ветку/PR: новый коммит отменяет устаревший прогон,
+# чтобы устаревшие запуски не копились в очереди. Ручной запуск
+# (workflow_dispatch) не отменяем.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: "${{ github.event_name != 'workflow_dispatch' }}"
+
 jobs:
   mac:
-    # macos-14 = Apple Silicon (arm64): Metal-сборка llama.cpp и hdiutil.
-    runs-on: macos-14
+    # macos-latest = Apple Silicon (arm64): Metal-сборка llama.cpp и hdiutil.
+    # Пинить macos-14 нельзя: этот label больше не обслуживается
+    # («configuration 'macos-14-arm64-us-default' is not supported»), job
+    # отменяется через 2 секунды. macos-latest идёт на arm64-образе
+    # (сейчас macOS 26 Arm64), альтернатива с тем же железом — macos-15.
+    runs-on: macos-latest
     # Секреты подписи живут в env уровня job: контекст `secrets` нельзя
     # использовать в `if:` шага (ограничение GitHub Actions), а `env` — можно.
     # Пустая строка = секрет не задан (форк, обычный PR, репозиторий без
@@ -16,6 +27,10 @@ jobs:
     # ветвей этого же репозитория, а сертификат не должен быть доступен коду
     # PR. Значения маскируются в логах.
     env:
+      # Python на macOS уже UTF-8, но фиксируем режим явно: тесты печатают
+      # русский текст, поведение не должно зависеть от локали раннера.
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
       APPLE_CERT_P12: ${{ github.event_name != 'pull_request' && secrets.APPLE_CERT_P12 || '' }}
       APPLE_CERT_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.APPLE_CERT_PASSWORD || '' }}
       APPLE_SIGN_IDENTITY: ${{ github.event_name != 'pull_request' && secrets.APPLE_SIGN_IDENTITY || '' }}
