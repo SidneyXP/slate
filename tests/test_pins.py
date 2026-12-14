@@ -5,7 +5,7 @@ PINS = Path(__file__).resolve().parents[1] / "installer" / "pins.json"
 PINS_MAC = Path(__file__).resolve().parents[1] / "installer" / "pins-mac.json"
 def test_pins():
     data = json.loads(PINS.read_text(encoding="utf-8"))
-    for comp in ("python", "llama", "strata"):
+    for comp in ("python", "llama", "upstream", "strata"):
         assert comp in data, comp
         for art in data[comp]["artifacts"]:
             assert art["url"].startswith("https://github.com/"), art

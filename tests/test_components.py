@@ -69,7 +69,7 @@ def _wait_job(job_id, timeout=5.0):
 # ---------------------------------------------------------------- версии/пины
 
 def test_fallback_pins_mirror_installer_pins():
-    for comp in ("llama", "python", "strata"):
+    for comp in ("llama", "upstream", "python", "strata"):
         fallback = components.FALLBACK_PINS[comp]
         real = PINS[comp]
         assert fallback["version"] == real["version"], comp

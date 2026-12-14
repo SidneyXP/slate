@@ -110,6 +110,23 @@ FALLBACK_PINS = {
              "extract": "bin/", "cpu_fallback": True},
         ],
     },
+    "upstream": {
+        # Второй движок: официальная сборка ggml-org в engines/upstream/.
+        # Общие CUDA DLL (cudart*/cublas*) — в bin/, у рабочего слота.
+        "version": "b13265",
+        "repo": "ggml-org/llama.cpp",
+        "cuda": "13.5",
+        "artifacts": [
+            {"file": "llama-b13265-bin-win-cuda-13.5-x64.zip",
+             "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-win-cuda-13.5-x64.zip",
+             "sha256": "40bc3d02aaeefdfea28813930a98a564dc51f85fad57c2a1e48f01f76b4e701e",
+             "extract": "engines/upstream/"},
+            {"file": "llama-b13265-bin-win-cpu-x64.zip",
+             "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-win-cpu-x64.zip",
+             "sha256": "58d46465abd3ba50f500fceeabefdee5f522251c2eb517ea2fb0c16a45bde392",
+             "extract": "engines/upstream/", "cpu_fallback": True},
+        ],
+    },
     "python": {
         "version": "3.13.18+20261211",
         "artifacts": [{
@@ -127,6 +144,7 @@ FALLBACK_PINS = {
         # bin\strata.cmd (см. slate_provider.find_bundle_entry).
         "version": "0.2.30",
         "engine": "0.1.79",
+        "repo": "Niko1221/Strata",
         "optional": True,
         "artifacts": [{
             "file": "strata-control-0.1.79-windows-x86_64.zip",
