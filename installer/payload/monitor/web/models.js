@@ -14,6 +14,9 @@ let machine = null, localModels = [], activePath = "";
 let remoteCursor = "", remoteItems = [], detailCache = new Map(), openRepo = "";
 let dlTimer = null;
 let dlJobs = [];
+/* id ошибок, которые пользователь уже подтвердил кнопкой «Скрыть»: живут до перезагрузки
+   страницы. Активные задачи сюда не попадают, done/cancelled в карточку не рендерятся. */
+const dismissedJobs = new Set();
 
 async function apiJson(url, opts) {
   const r = await fetch(url, Object.assign({ cache: "no-store" }, opts || {}));
@@ -394,33 +397,45 @@ if (document.getElementById("q")) {
   $("#more").onclick = () => searchRemote(true);
 }
 
-/* ---- загрузки: опрос и рендер ---- */
+/* ---- загрузки: опрос и рендер ----
+   Карточка показывает только то, что требует действия: активные задачи и ошибки,
+   которые пользователь ещё не скрыл. done/cancelled не рендерятся вообще:
+   завершённая модель появляется в локальном списке (loadLocal), а отменённая
+   просто исчезает - это и есть подтверждение отмены. */
+function renderDownloads() {
+  const jobs = dlJobs.filter(j => isActiveJob(j)
+    || (j.status === "error" && !dismissedJobs.has(j.id)));
+  $("#dl-card").hidden = !jobs.length;
+  $("#dl-list").innerHTML = jobs.map(j => {
+    const st = j.status === "error" ? `<span class="badge err">ошибка</span>`
+      : `<span class="badge accent">${j.status === "running" ? "скачивается" : "в очереди"}</span>`;
+    return `<div class="dl-row">
+      <span style="font-family:var(--font-mono);font-size:12.5px">${esc(j.repo)} · ${esc(j.files.join(", "))}</span>
+      <span style="display:flex;gap:8px;align-items:center">${st}
+        ${isActiveJob(j)
+          ? `<button type="button" class="btn small danger" data-cancel="${esc(j.id)}">Отменить</button>`
+          : `<button type="button" class="btn small ghost" data-dismiss="${esc(j.id)}">Скрыть</button>`}</span>
+      <span class="bar4"><i style="width:${j.percent == null ? 0 : Math.min(100, j.percent)}%"></i></span>
+      <span class="mmeta">${j.total ? `${gb(j.done)} из ${gb(j.total)} (${j.percent}%)` : gb(j.done)}${j.current ? " · " + esc(j.current) : ""}${j.error ? " · " + esc(j.error) : ""}</span>
+    </div>`;
+  }).join("");
+}
+
 async function pollDownloads() {
   try {
     const d = await apiJson("api/catalog/downloads");
     const jobs = d.jobs || [];
     dlJobs = jobs;
-    const active = jobs.some(j => j.status === "running" || j.status === "queued");
-    $("#dl-card").hidden = !jobs.length;
-    $("#dl-list").innerHTML = jobs.map(j => {
-      const st = j.status === "done" ? `<span class="badge ok">готово</span>`
-        : j.status === "error" ? `<span class="badge err">ошибка</span>`
-        : j.status === "cancelled" ? `<span class="badge">отменено</span>`
-        : `<span class="badge accent">${j.status === "running" ? "скачивается" : "в очереди"}</span>`;
-      return `<div class="dl-row">
-        <span style="font-family:var(--font-mono);font-size:12.5px">${esc(j.repo)} · ${esc(j.files.join(", "))}</span>
-        <span style="display:flex;gap:8px;align-items:center">${st}
-          ${(j.status === "running" || j.status === "queued") ? `<button type="button" class="btn small danger" data-cancel="${esc(j.id)}">Отменить</button>` : ""}</span>
-        <span class="bar4"><i style="width:${j.percent == null ? 0 : Math.min(100, j.percent)}%"></i></span>
-        <span class="mmeta">${j.total ? `${gb(j.done)} из ${gb(j.total)} (${j.percent}%)` : gb(j.done)}${j.current ? " · " + esc(j.current) : ""}${j.error ? " · " + esc(j.error) : ""}</span>
-      </div>`;
-    }).join("");
+    const active = jobs.some(isActiveJob);
+    renderDownloads();
     renderLocal();
     if (active) { dlTimer = setTimeout(pollDownloads, 1000); return; }
     if (dlTimer && jobs.some(j => j.status === "done")) loadLocal();
   } catch (_) { /* опрос повторится по таймеру ниже */ }
 }
 $("#dl-list").addEventListener("click", async e => {
+  const dis = e.target.closest("[data-dismiss]");
+  if (dis) { dismissedJobs.add(dis.dataset.dismiss); renderDownloads(); return; }
   const b = e.target.closest("[data-cancel]"); if (!b) return;
   try {
     await apiJson("api/catalog/download/cancel", {
