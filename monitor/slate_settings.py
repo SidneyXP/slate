@@ -851,6 +851,19 @@ def parse_bat(text):
     return {}, []
 
 
+def bat_exe(text):
+    """Путь исполняемого файла движка из start-engine.bat ('' — не нашли).
+
+    Нужен переключению движков: конфигурация сервера — это exe в строке запуска
+    батника, а не догадка по установленным каталогам.
+    """
+    for _s, _e, line in _logical_lines(text):
+        toks = _launch_toks(line)
+        if toks:
+            return str(toks[0] or "").strip().strip('"')
+    return ""
+
+
 # --------------------------------------------------------------- генерация
 
 def _quote(v):

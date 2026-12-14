@@ -678,6 +678,12 @@ function compInstallButton(it) {
   return `<button type="button" class="btn small solid" data-install="${esc(it.id)}" data-target="${target}"${dis}>${label}</button>`;
 }
 
+function compSwitchButton(it) {
+  if (!it.engine_dir || !it.installed || it.engine_active) return "";
+  const dis = COMP.busy ? " disabled" : "";
+  return `<button type="button" class="btn small ghost" data-switch="${esc(it.id)}"${dis}>Переключить движок</button>`;
+}
+
 function compDeleteButton(it) {
   if (!it.engine_dir) return "";
   if (it.engine_active) {
@@ -716,6 +722,7 @@ function renderComponents() {
       </div>
       <div style="display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;justify-content:flex-end">
         ${compInstallButton(it)}
+        ${compSwitchButton(it)}
         ${compDeleteButton(it)}
         <button type="button" class="btn small ghost" data-check="${esc(it.id)}"${dis}>Проверить обновление</button>
       </div>
@@ -737,7 +744,7 @@ function compJobLine(id, job) {
 function compSetBusy(on) {
   COMP.busy = !!on;
   document.querySelectorAll("#components-list [data-install], #components-list [data-check], "
-    + "#components-list [data-delete], "
+    + "#components-list [data-delete], #components-list [data-switch], "
     + "#components-list [data-slate-update], #components-list [data-slate-rollback], "
     + "#components-list [data-slate-restart]").forEach(b => {
     if (COMP.busy) b.disabled = true;
@@ -889,6 +896,16 @@ function compPythonConfirmHtml() {
     + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
 }
 
+function compSwitchConfirmHtml(it) {
+  const lines = [
+    "Движок сервера станет: " + (it.engine_exe || it.title) + ".",
+    "Модель и текущий сервер не перезапускаются: новый движок применится при следующей загрузке модели.",
+    "Активный движок удалить нельзя.",
+  ];
+  return `<div><span>Переключение движка</span>: <b>${esc(it.title)}</b></div>`
+    + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
+}
+
 function compDeleteConfirmHtml(it) {
   const dir = it.engine_dir || "";
   const lines = [
@@ -916,6 +933,10 @@ function compOpenDialog(id, target, action) {
     title.textContent = "Удаление движка";
     msg.innerHTML = compDeleteConfirmHtml(it);
     yes.textContent = "Удалить движок";
+  } else if (act === "switch") {
+    title.textContent = "Переключение движка";
+    msg.innerHTML = compSwitchConfirmHtml(it);
+    yes.textContent = "Переключить";
   } else if (act === "slate-update") {
     title.textContent = "Самообновление Slate";
     msg.innerHTML = compSlateConfirmHtml(it);
@@ -951,6 +972,12 @@ $("#components-list").addEventListener("click", e => {
   const del = e.target.closest("[data-delete]");
   if (!del || del.disabled) return;
   compOpenDialog(del.dataset.delete, "pinned", "delete");
+});
+
+$("#components-list").addEventListener("click", e => {
+  const sw = e.target.closest("[data-switch]");
+  if (!sw || sw.disabled) return;
+  compOpenDialog(sw.dataset.switch, "pinned", "switch");
 });
 
 $("#comp-dlg-yes").onclick = async () => {
@@ -992,6 +1019,15 @@ $("#comp-dlg-yes").onclick = async () => {
       const res = await apiJson("api/components/delete", postJson({ id, confirm: true }));
       $("#comp-dlg").close();
       foot(`Движок удалён: ${res.title || id} (${res.deleted || ""})`, true);
+      COMP.busy = false;
+      await loadComponents();
+      return;
+    }
+    if (act === "switch") {
+      $("#comp-dlg-status").textContent = "Переключаем движок…";
+      const res = await apiJson("api/components/switch", postJson({ id, confirm: true }));
+      $("#comp-dlg").close();
+      foot(res.message || "движок переключён", true);
       COMP.busy = false;
       await loadComponents();
       return;

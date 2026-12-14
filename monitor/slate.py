@@ -2467,7 +2467,7 @@ def engine_offer(engine_id, types=(), action=""):
     return {"engine": eng["id"], "title": eng["title"], "desc": eng.get("desc") or "",
             "installed": installed, "installable": installable, "dir": dest,
             "action": action, "types": wanted, "quants": quants,
-            "quant": quants[0] if quants else "", "current": engine_registry.serve_engine_id(),
+            "quant": quants[0] if quants else "", "current": current_engine_id(),
             "href": "setup.html?engine=%s#components-card" % eng["id"],
             "message": proposal_message(action, eng, wanted, names)}
 
@@ -2483,7 +2483,7 @@ def quant_engine_offer(path="", registry=None):
 
 
 def offer_from_engine_log(text=""):
-    """Предложение по строке лога llama-server («invalid ggml type 142»)."""
+    """Fallback: предложение по строке лога llama-server («invalid ggml type 142»)."""
     m = _GGML_BAD_TYPE_RE.search(str(text or ""))
     if not m:
         return {}
@@ -2515,7 +2515,13 @@ def engine_proposal_for_types(types, registry=None):
         return None                      # ни один движок не читает все типы разом
     eng = reg.get(target_id) or {}
     serve = reg.serve_engine() or {}
-    if target_id == str(serve.get("id") or ""):
+    # Рабочий движок — из конфигурации сервера; у подменного реестра в тестах
+    # конфигурации нет, поэтому там берём его слот.
+    current = (current_engine_id() if reg is engine_registry
+               else str(serve.get("id") or ""))
+    if target_id == current:
+        # Конфигурация сервера уже указывает на этот движок: таблица реестра
+        # говорит, что тип он читает; проба сборки ловит подмену бинарника.
         if serve_build_reads(wanted) is not False:
             return None                  # сборка слота тип читает (или её не проверить)
         installed, action = False, "download"   # в bin/ другая сборка: нужна пиновая
@@ -2532,7 +2538,7 @@ def engine_proposal_for_types(types, registry=None):
         "types": sorted(wanted),
         "quants": quants,
         "quant": quants[0] if quants else "",
-        "current": str(serve.get("id") or ""),
+        "current": current,
         "href": "setup.html?engine=%s#components-card" % target_id,
         "message": proposal_message(action, eng, sorted(wanted), names),
     }
@@ -2755,11 +2761,24 @@ def _stop_strata_runtime():
     return {"stopped": True, "running": True, "model": st.get("model") or ""}
 
 
-def current_engine_id():
-    """Движок, которым Slate запустит текущую модель.
+def bat_engine_exe():
+    """Путь исполняемого файла движка из start-engine.bat ('' — не нашли)."""
+    bat = (APP.get("conf") or {}).get("start_bat") or CONF["start_bat"]
+    try:
+        text, _codec = engine_settings.read_bat_text(bat)
+    except Exception:
+        return ""
+    try:
+        return engine_settings.bat_exe(text)
+    except Exception:
+        return ""
 
-    .strata-модель идёт через провайдер Strata, остальное — сборкой рабочего
-    слота bin/ (форк PrismML). Это же значение защищает движок от удаления.
+
+def current_engine_id():
+    """Движок из текущей конфигурации сервера — запущен он или нет.
+
+    .strata-модель идёт через провайдер Strata; иначе движок определяется путём
+    exe в start-engine.bat/конфиге (это же значение защищает движок от удаления).
     """
     try:
         model = str((bat_values() or {}).get("model") or "")
@@ -2767,7 +2786,37 @@ def current_engine_id():
         model = ""
     if model and catalog.engine_of(path=model) == "strata":
         return "strata"
-    return engine_registry.serve_engine_id()
+    conf = APP.get("conf") or CONF
+    exe = str(conf.get("engine_exe") or "") or bat_engine_exe()
+    matcher = getattr(engine_registry, "engine_for_exe", None)
+    return matcher(exe, HOME) if matcher else ""
+
+
+def switch_engine(engine_id):
+    """Переключить рабочий движок: exe из его каталога -> конфиг и start-engine.bat.
+
+    Движок должен быть установлен. Текущий сервер не трогаем: новый движок
+    применится при следующей загрузке модели. Переключение — состояние конфигурации,
+    поэтому оно и делает движок «активным» (его нельзя удалить).
+    """
+    eng = engine_registry.get(engine_id)
+    if not eng:
+        return {"ok": False, "error": "неизвестный движок: %s" % (engine_id or "(пусто)")}
+    exe = engine_registry.find_exe(eng, HOME)
+    if not exe:
+        return {"ok": False, "engine": eng["id"],
+                "error": "движок не установлен: %s" % eng["title"]}
+    conf = APP.get("conf") or CONF
+    bat = conf.get("start_bat") or CONF["start_bat"]
+    try:
+        values = bat_values() or {}
+        engine_settings.apply_bat(bat, values, confirm=True, exe=exe)
+    except Exception as exc:
+        return {"ok": False, "engine": eng["id"],
+                "error": "не удалось записать start-engine.bat: %s" % exc}
+    conf["engine_exe"] = exe
+    return {"ok": True, "engine": eng["id"], "title": eng["title"], "exe": exe,
+            "message": "выбран движок %s: применится при следующей загрузке модели" % eng["title"]}
 
 
 # Раздел компонентов стопает движок этим же кодом (без циклического импорта).
@@ -4147,6 +4196,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_components_install(body)
         if path == "/api/components/delete" and self.command == "POST":
             return self.api_components_delete(body)
+        if path == "/api/components/switch" and self.command == "POST":
+            return self.api_components_switch(body)
         if path == "/api/components/slate/rollback" and self.command == "POST":
             return self.api_components_slate_rollback(body)
         if path == "/api/components/slate/restart" and self.command == "POST":
@@ -4445,6 +4496,22 @@ class Handler(BaseHTTPRequestHandler):
             code = 409 if int(res.get("code") or 400) == 409 else 400
             return self._json({"ok": False, "error": {"message": res["error"],
                                                       "code": code}}, code)
+        return self._json(res)
+
+    def api_components_switch(self, body):
+        """POST /api/components/switch {id, confirm:true}: выбрать движок для сервера.
+
+        Пишет exe движка в start-engine.bat и конфиг панели; модель и текущий
+        сервер не перезапускаются (новый движок применится при загрузке модели).
+        """
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if obj.get("confirm") is not True:
+            return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+        res = switch_engine(obj.get("id"))
+        if not res.get("ok"):
+            return self._json({"ok": False, "error": {"message": res.get("error") or "не удалось"}}, 400)
         return self._json(res)
 
     def api_components_slate_update(self, obj):
@@ -5191,6 +5258,16 @@ def main(argv):
             return 0
         else:
             i += 1
+
+    # Движок мог быть переключён: рабочий exe берём из start-engine.bat, а не из
+    # умолчания bin/ — иначе после перезапуска панели выбор терялся бы.
+    try:
+        _bat_text, _bat_codec = engine_settings.read_bat_text(args["start_bat"])
+        _bat_exe = engine_settings.bat_exe(_bat_text)
+        if _bat_exe and os.path.isfile(_bat_exe):
+            args["engine_exe"] = _bat_exe
+    except Exception:
+        pass
 
     metrics = Metrics(args)
     hw = Hardware()

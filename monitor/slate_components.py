@@ -40,23 +40,13 @@ DOWNLOAD_TIMEOUT = 120
 HOME = os.environ.get("SLATE_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Реестр компонентов. engine=True: установка останавливает движок и блокирует load_model.
-# Движки (llama, llama-upstream, ik_llama, strata) идут первыми и совпадают с
-# реестром slate_engines: у каждого свой каталог, пин и признаки формата.
-# CUDA — компонент Windows-сборки llama.cpp; на macOS/Linux в реестре его нет:
-# Metal/CPU работает без отдельного runtime, а строка-примечание добавляется в
-# list_components (id "platform", без установки и без гейта движка).
-_COMPONENTS_ALL = [
-    {"id": "llama", "title": "llama.cpp · PrismML",
-     "desc": "движок GGUF (форк PrismML, слот bin/): llama-server",
-     "engine": True, "kind": "runtime"},
-    {"id": "llama-upstream", "title": "llama.cpp · upstream",
-     "desc": "официальная сборка ggml-org в engines/upstream",
-     "engine": True, "kind": "runtime"},
-    {"id": "ik_llama", "title": "ik_llama.cpp",
-     "desc": "ikawrakow/ik_llama.cpp: официальных Windows-сборок нет",
-     "engine": True, "kind": "runtime"},
-    {"id": "strata", "title": "Strata", "desc": "внешний движок (stock CLI)",
-     "engine": True, "kind": "runtime"},
+# Движки берутся из реестра slate_engines (id/название/описание — один источник
+# правды); остальные компоненты — Python, пакеты, само Slate и CUDA.
+# CUDA — компонент Windows-сборки: Metal/CPU работает без отдельного runtime, а
+# строка-примечание добавляется в list_components (id "platform", без установки).
+_COMPONENTS_ALL = ([{"id": e["id"], "title": e["title"], "desc": e["desc"],
+                     "engine": True, "kind": "runtime"} for e in engines.ENGINES]
+                   + [
     {"id": "python", "title": "Python", "desc": "рантайм Slate и движка",
      "engine": False, "kind": "runtime"},
     {"id": "packages", "title": "Пакеты Python",
@@ -67,7 +57,7 @@ _COMPONENTS_ALL = [
     {"id": "cuda", "title": "CUDA (runtime llama.cpp)",
      "desc": "cudart/cublas DLL для GPU-оффлоада; без них llama.cpp работает в CPU-режиме",
      "engine": True, "kind": "runtime"},
-]
+])
 
 
 def _build_registry():
@@ -101,7 +91,7 @@ PACKAGES = [
 # (dev-запуск, частичная установка). Обновлять вместе с installer/pins.json —
 # сверяет tests/test_components.py.
 FALLBACK_PINS = {
-    "llama": {
+    "prism": {
         "version": "prism-b12368-cefef7c",
         "repo": "PrismML-Eng/llama.cpp",
         "cuda": "13.3",
@@ -166,8 +156,11 @@ FALLBACK_PINS = {
 }
 
 _GH_LLAMA = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
-_GH_LLAMA_RELEASES = ("https://api.github.com/repos/ggml-org/llama.cpp/releases"
-                      "?per_page=30")
+
+
+# Миграция ключей пинов: старый компонент «llama» — это сборка PrismML в bin/.
+# Ключ переименован в «prism» без перекачивания: старый пин читается как новый.
+LEGACY_PINS = {"llama": "prism", "llama-upstream": "upstream"}
 
 
 def _pin_repo(pin_key, home=None, default="ggml-org/llama.cpp"):
@@ -188,7 +181,7 @@ def llama_repo(home=None):
     приходить из того же репозитория, что и пин: иначе обновление поставило бы
     upstream-сборку, которая такие модели не грузит.
     """
-    return _pin_repo("llama", home, "ggml-org/llama.cpp")
+    return _pin_repo("prism", home, "ggml-org/llama.cpp")
 
 
 def upstream_repo(home=None):
@@ -337,6 +330,9 @@ def pins(home=None):
         if isinstance(data, dict) and data:
             raw = data
             break
+    for old, new in LEGACY_PINS.items():
+        if old in raw and new not in raw:
+            raw[new] = raw[old]
     out = {}
     for comp, fallback in FALLBACK_PINS.items():
         merged = dict(fallback)
@@ -505,17 +501,18 @@ def probe_engine(engine_id, home=None):
 
 
 def active_engine_id(home=None):
-    """Движок, которым Slate запустит текущую модель (hook из slate.py)."""
+    """Движок из текущей конфигурации сервера (hook из slate.py).
+
+    Без hook (CLI/тесты без slate) активного движка нет: «активность» — это
+    ссылка конфигурации, а не догадка по установленным файлам.
+    """
     hook = _HOOKS.get("active_engine")
     if hook:
         try:
-            value = str(hook() or "").strip()
-            if value:
-                return value
+            return str(hook() or "").strip()
         except Exception:
-            pass
-    eng = engines.serve_engine()
-    return eng["id"] if eng else ""
+            return ""
+    return ""
 
 
 _CUDART_DLL_RE = re.compile(r"^cudart64_(\d+)\.dll$", re.I)
@@ -997,7 +994,7 @@ def check_latest(comp, home=None):
     """Проверить последнюю версию компонента (сеть). Ошибка — в поле error, не исключение."""
     home = home or HOME
     try:
-        if comp in ("llama", "upstream"):
+        if comp in ("prism", "upstream"):
             repo = upstream_repo(home) if comp == "upstream" else llama_repo(home)
             tag, assets = llama_release_entry(home, repo)
             if not assets:
@@ -1363,7 +1360,7 @@ def _cuda_key(version):
 def llama_artifacts(home, target="pinned", entry=None):
     """Артефакты llama.cpp: pinned (cuda/cpu по наличию NVIDIA) или latest-ассеты."""
     if target == "pinned":
-        arts = _github_pinned_artifacts("llama", home)
+        arts = _github_pinned_artifacts("prism", home)
         if _has_nvidia():
             chosen = [a for a in arts if "cuda" in a["name"].lower()]
         else:
@@ -1375,7 +1372,7 @@ def llama_artifacts(home, target="pinned", entry=None):
             art["extract"] = art.get("extract") or "bin/"
         return chosen
 
-    entry = entry or _latest_entry("llama", home, fresh=False)
+    entry = entry or _latest_entry("prism", home, fresh=False)
     assets = entry.get("assets") or []
     mains, cudarts = [], []
     for a in assets:
@@ -1394,7 +1391,7 @@ def llama_artifacts(home, target="pinned", entry=None):
         if not cuda:
             raise RuntimeError("в latest-релизе llama.cpp нет CUDA-сборки для Windows")
         # приоритет — та же CUDA, что в пине: не апгрейдим драйвер молча
-        want_cuda = cuda_variant_norm(pins_for("llama", home).get("cuda"))
+        want_cuda = cuda_variant_norm(pins_for("prism", home).get("cuda"))
         main, variant = cuda[0]
         if want_cuda:
             for art, ver in cuda:
@@ -1421,14 +1418,14 @@ def llama_artifacts(home, target="pinned", entry=None):
 
 def cuda_pinned_variant(home=None):
     """CUDA-вариант пина (pins llama.cuda) в едином виде, например 13.5."""
-    return cuda_variant_norm(pins_for("llama", home).get("cuda")
-                             or FALLBACK_PINS["llama"].get("cuda") or "")
+    return cuda_variant_norm(pins_for("prism", home).get("cuda")
+                             or FALLBACK_PINS["prism"].get("cuda") or "")
 
 
 def cuda_pinned_artifact(home=None):
     """cudart-артефакт пина llama.cpp; SHA256 обязателен (пин-сборка)."""
     home = home or HOME
-    cfg = pins_for("llama", home)
+    cfg = pins_for("prism", home)
     arts = [a for a in (cfg.get("artifacts") or [])
             if _CUDART_RE.match(str(a.get("file") or ""))]
     if not arts:
@@ -1565,7 +1562,7 @@ def _stop_engine(job, hook_name, message):
 
 
 def _install_llama(job, target, home):
-    entry = _latest_entry("llama", home, fresh=False) if target == "latest" else {}
+    entry = _latest_entry("prism", home, fresh=False) if target == "latest" else {}
     artifacts = llama_artifacts(home, target, entry)
     _warn_unverified(job, artifacts)
     cache = os.path.join(home, "tools", "llama-src")
@@ -1885,9 +1882,9 @@ def PACKAGES_NAMES():
 
 def _install_worker(job, comp, target, home):
     try:
-        if comp == "llama":
+        if comp == "prism":
             info = _install_llama(job, target, home)
-        elif comp == "llama-upstream":
+        elif comp == "upstream":
             info = _install_side_engine(job, comp, target, home)
         elif comp == "strata":
             info = _install_strata(job, target, home)
@@ -1922,17 +1919,22 @@ def start_install(comp, target="pinned", home=None):
     if comp == "slate":
         return {"error": "самообновление Slate перезапускает панель: используется "
                          "start_self_update (роут /api/components/install)"}
-    if comp == "ik_llama":
-        return {"error": "у ik_llama.cpp нет официальных сборок: ikawrakow не "
-                         "публикует Windows-релизы (единственный релиз t0002 без "
-                         "ассетов). Движок остаётся слотом без сборки."}
-    if comp == "llama-upstream" and not slate_platform.is_windows():
-        return {"error": "вторая сборка llama.cpp ставится только на Windows "
-                         "(engines/upstream); на этой платформе движок один"}
+    eng = engines.get(comp)
+    if eng and not engines.supported(eng):
+        if eng["id"] == "ik_llama":
+            return {"error": "у ik_llama.cpp нет официальных сборок: ikawrakow не "
+                             "публикует Windows-релизы (единственный релиз t0002 без "
+                             "ассетов). Движок остаётся слотом без сборки."}
+        return {"error": "%s не ставится на этой платформе (сборка только для %s)"
+                         % (eng["title"], ", ".join(eng.get("platforms") or ()) or "—")}
     if self_update_restarting():
         return {"busy": True, "error": "панель перезапускается: подождите несколько секунд"}
     if target not in ("pinned", "latest"):
         return {"error": "target должен быть pinned или latest"}
+    if eng and target == "latest":
+        # «Обновить» движка = запиненная сборка из installer/pins.json:
+        # свежий релиз GitHub ставится только через bump пина коммитом.
+        target = "pinned"
     if target == "latest" and comp not in ("packages",):
         entry = _latest_entry(comp, home, fresh=False)
         if not entry.get("version"):
@@ -1941,7 +1943,7 @@ def start_install(comp, target="pinned", home=None):
         try:
             if comp == "cuda":
                 cuda_pinned_artifact(home)
-            elif comp in ("llama", "llama-upstream", "strata", "python"):
+            elif comp in ("prism", "upstream", "strata", "python"):
                 _github_pinned_artifacts(comp, home)
         except Exception as exc:
             return {"error": str(exc)}
@@ -1958,10 +1960,11 @@ def start_install(comp, target="pinned", home=None):
 
 
 def delete_engine(comp, home=None, active=None):
-    """Удалить каталог движка: только движок, без моделей и общих CUDA DLL.
+    """Удалить каталог движка: только движок, модели и общие CUDA DLL не трогаются.
 
-    Активный движок (тот, которым Slate запустит текущую модель) и рабочий слот
-    bin/ удалить нельзя; остальные движки удаляются вместе со своим каталогом.
+    Активный движок — тот, на который ссылается текущая конфигурация сервера
+    (запущен он или нет); его удалить нельзя. Если файлы держит процесс, отказ
+    «остановите сервер» и ничего не удалено (переименование идёт первым).
     """
     home = home or HOME
     comp = str(comp or "").strip()
@@ -1981,7 +1984,8 @@ def delete_engine(comp, home=None, active=None):
     except engines.EngineError as exc:
         return {"error": str(exc), "code": exc.code}
     return {"ok": True, "deleted": info.get("dir") or "", "engine": comp,
-            "title": info.get("title") or eng["title"]}
+            "title": info.get("title") or eng["title"],
+            "removed": info.get("removed") or 0, "kept": info.get("kept") or []}
 
 
 # ---------------------------------------------------------------- самообновление Slate
@@ -2365,14 +2369,15 @@ def list_components(home=None):
         cid = comp["id"]
         entry = cached_latest(cid, home=home, fresh=True)
         latest_error = str((entry.get("error") or "")) if entry else ""
-        if cid in ("llama", "llama-upstream", "ik_llama"):
+        if cid in ("prism", "upstream", "ik_llama"):
             eng = engines.get(cid)
+            entry = {}                        # «Обновить» = пин, latest не предлагаем
+            latest_error = ""
             probe = probe_engine(cid, home)
             pin_key = engines.pin_key(eng)
             pinned = str((pins_all.get(pin_key) or {}).get("version") or "") if pin_key else ""
-            latest = str(entry.get("version") or "")
-            status = component_status(probe["version"], pinned, latest,
-                                      installed=probe["installed"])
+            latest = ""
+            status = component_status(probe["version"], pinned, "", installed=probe["installed"])
             installed_version = probe["version"]
             if not engines.supported(eng):
                 status = "no-build"
@@ -2450,10 +2455,10 @@ def list_components(home=None):
             "update_note": "",
             "notes": [],
         }
-        if cid == "llama":
+        if cid == "prism":
             item["notes"] = ["при обновлении движок останавливается",
                              "bin/ сохраняется в bin.backup-<ts>"]
-        elif cid == "llama-upstream":
+        elif cid == "upstream":
             item["notes"] = ["отдельный каталог engines/upstream: модель не прерывается",
                              "общие CUDA DLL (cudart/cublas) берутся из bin/",
                              "удаление движка не трогает модели и bin/"]
@@ -2511,9 +2516,7 @@ def list_components(home=None):
             item["engine_shared_cuda"] = bool(eng.get("shared_cuda"))
             item["engine_serve_slot"] = bool(eng.get("serve"))
             item["engine_active"] = cid == active_engine_id(home)
-            item["deletable"] = bool(engines.supported(eng)
-                                     and not item["engine_active"]
-                                     and not item["engine_serve_slot"])
+            item["deletable"] = bool(engines.supported(eng) and not item["engine_active"])
         items.append(item)
     if not slate_platform.is_windows():
         items.append(_platform_note_item())

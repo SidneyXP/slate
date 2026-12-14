@@ -1,5 +1,5 @@
 # tests/test_engine_offer.py
-"""Загрузка модели с чужим квантом: Slate предлагает движок, а не общий таймаут.
+"""Загрузка модели с чужим квантом: pre-flight предложение движка, а не таймаут.
 
 Запуск: python tests\\test_engine_offer.py
 """
@@ -34,13 +34,16 @@ def with_engine_support(value, fn):
     """
     saved_reads = slate.serve_build_reads
     saved_probe = slate.llama_engine_supports_prism_types
+    saved_current = slate.current_engine_id
     slate.serve_build_reads = lambda types, bin_dir="": value
     slate.llama_engine_supports_prism_types = lambda bin_dir="": value
+    slate.current_engine_id = lambda: "prism"      # рабочий слот bin/ по конфигурации
     try:
         return fn()
     finally:
         slate.serve_build_reads = saved_reads
         slate.llama_engine_supports_prism_types = saved_probe
+        slate.current_engine_id = saved_current
 
 
 class _NoJobs:
@@ -53,7 +56,7 @@ class _NoJobs:
         return False
 
 
-def _load(path, support, switch_result=None):
+def _load(path, current, switch_result=None):
     """load_model без реального движка: подменяем switch_model/components."""
     saved = (slate.components, slate.switch_model)
     calls = {"n": 0}
@@ -68,7 +71,7 @@ def _load(path, support, switch_result=None):
         conf["state_file"] = str(WORK / "slate.state.json")
         slate.APP["conf"] = conf
     try:
-        return with_engine_support(support, lambda: slate.load_model(path, confirm=True)), calls
+        return with_engine_support(current, lambda: slate.load_model(path, confirm=True)), calls
     finally:
         slate.components, slate.switch_model = saved
 
@@ -78,11 +81,26 @@ def test_prism_quant_refuses_and_offers_prismml():
     res, calls = _load(path, False)
     assert res["ok"] is False and res.get("quant_unsupported") is True, res
     offer = res.get("engine_offer") or {}
-    assert offer.get("engine") == "llama", offer
+    assert offer.get("engine") == "prism", offer
     assert "PrismML" in (offer.get("title") or ""), offer
     assert offer.get("installable") is True, offer
     assert offer.get("dir", "").endswith("bin"), offer
     assert calls["n"] == 0, "движок запускался для несовместимого файла"
+
+
+def test_installed_engine_is_offered_as_switch():
+    with tempfile.TemporaryDirectory(prefix="slate-offer-home-") as tmp:
+        home = Path(tmp)
+        (home / "bin").mkdir()
+        (home / "bin" / "llama-server.exe").write_bytes(b"MZ")
+        saved_home = slate.HOME
+        slate.HOME = str(home)
+        try:
+            offer = slate.engine_offer("prism")
+        finally:
+            slate.HOME = saved_home
+        assert offer.get("installed") is True, offer
+        assert offer.get("action") == "switch", offer
 
 
 def test_compatible_model_has_no_engine_offer():
@@ -96,16 +114,22 @@ def test_engine_offer_from_log_line():
     offer = slate.offer_from_engine_log(
         "0.00.632.121 E gguf_init_from_reader: tensor 'output.weight' has invalid "
         "ggml type 142. should be in [0, 44)")
-    assert offer.get("engine") == "llama", offer
+    assert offer.get("engine") == "prism", offer
     assert slate.offer_from_engine_log("all good, server is listening") == {}
 
 
 def test_offer_is_reachable_from_the_dashboard():
     js = (ROOT / "monitor" / "web" / "slate-dash.js").read_text(encoding="utf-8")
     assert "engine_offer" in js, "дашборд не показывает предложение движка"
-    assert "api/components/install" in js, "нет кнопки установки движка из ошибки"
+    for token in ("api/components/install", "api/components/switch", "api/models/preflight"):
+        assert token in js, token
+    setup = (ROOT / "monitor" / "web" / "setup.js").read_text(encoding="utf-8")
+    for token in ("api/components/switch", "data-switch", "Переключить движок"):
+        assert token in setup, token
     src = (ROOT / "monitor" / "slate.py").read_text(encoding="utf-8")
-    for token in ("def quant_engine_offer", "def engine_offer", "def offer_from_engine_log"):
+    for token in ("def engine_proposal_for_types", "def quant_engine_offer",
+                  "def engine_offer", "def offer_from_engine_log", "def switch_engine",
+                  "api/components/switch"):
         assert token in src, token
 
 

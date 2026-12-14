@@ -452,7 +452,7 @@ def test_whatif_fetch_runtime_strata_no_download():
             encoding="utf-8", errors="replace")
         assert cp.returncode == 0, (cp.returncode, cp.stdout[-2000:], cp.stderr[-2000:])
         assert "WHATIF strata" in cp.stdout, cp.stdout[-1000:]
-        assert "WHATIF llama" in cp.stdout, cp.stdout[-1000:]
+        assert "WHATIF prism" in cp.stdout, cp.stdout[-1000:]
         assert not (install / "tools").exists(), "-WhatIf распаковал strata"
         assert not (install / "bin").exists(), "-WhatIf распаковал llama"
 

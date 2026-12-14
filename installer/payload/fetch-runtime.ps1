@@ -20,7 +20,14 @@ try {
 
 if (-not (Test-Path $PinsPath)) { throw "pins.json not found: $PinsPath" }
 $pins = Get-Content $PinsPath -Raw | ConvertFrom-Json
-$want = @($Components.Split(",") | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+# Компонент «llama» в старых пинах — это сборка PrismML в bin/: новые пины зовут
+# её «prism» (id движка). Старое имя принимаем, если канонического ключа нет.
+$canonical = @{ 'llama' = 'prism'; 'llama-upstream' = 'upstream' }
+$pinNames = @($pins.PSObject.Properties.Name)
+$want = @($Components.Split(",") | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ } | ForEach-Object {
+    $c = $_
+    if ($canonical.ContainsKey($c) -and ($pinNames -contains $canonical[$c])) { $canonical[$c] } else { $c }
+  })
 if ($want.Count -eq 0) { throw "no components requested" }
 
 $logs = Join-Path $InstallDir "logs"
@@ -252,7 +259,8 @@ foreach ($comp in $want) {
   }
 
   $arts = @($spec.artifacts)
-  if ($comp -eq "llama") {
+  $isGgufEngine = ($comp -eq "llama" -or $comp -eq "prism" -or $comp -eq "upstream")
+  if ($isGgufEngine) {
     if ($Cpu) { $arts = @($arts | Where-Object { $_.cpu_fallback -eq $true }) }
     else { $arts = @($arts | Where-Object { -not $_.cpu_fallback }) }
     if ($arts.Count -eq 0) { throw "no llama artifacts selected" }
@@ -278,7 +286,7 @@ foreach ($comp in $want) {
       Expand-ArchiveFile -Archive $archive -OutDir $out
       Write-Progress -Id 1 -Activity 'Рантайм Slate: установка' -Status "$comp $version" -CurrentOperation 'копирование файлов ...'
 
-      if ($comp -eq "llama") {
+      if ($comp -eq "llama" -or $comp -eq "prism" -or $comp -eq "upstream") {
         Ensure-Dir $target
         # copy exes and dlls from archive
         Get-ChildItem -Path $out -Recurse -File | Where-Object { $_.Extension -in ".exe",".dll" } | ForEach-Object {

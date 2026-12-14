@@ -247,7 +247,15 @@
     "по метаданным": "from metadata",
     "Движок определён по метаданным Hugging Face (теги и имена квантов): типы тензоров в GGUF HF не отдаёт. Точно — только Strata, по расширению .strata.": "The engine is inferred from Hugging Face metadata (tags and quant names): HF does not expose GGUF tensor types. Only Strata is exact, by the .strata extension.",
     "Не удалось начать установку движка: ": "Could not start the engine installation: ",
-    "Установка движка ": "Engine installation "
+    "Установка движка ": "Engine installation ",
+    "Переключить движок": "Switch engine", "Переключение движка": "Engine switch",
+    "Переключить": "Switch", "Переключить на": "Switch to", "Установить движок": "Install engine",
+    "Переключаем движок…": "Switching the engine…",
+    "Движок сервера станет: ": "The server engine becomes: ",
+    "Модель и текущий сервер не перезапускаются: новый движок применится при следующей загрузке модели.": "The model and the running server are not restarted: the new engine applies the next time a model is loaded.",
+    "Активный движок удалить нельзя.": "The active engine cannot be deleted.",
+    "Движок удалён: ": "Engine deleted: ",
+    "Не удалось выполнить с движком: ": "Could not apply the engine action: "
   };
 
   var FRAG = [

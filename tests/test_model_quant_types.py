@@ -39,13 +39,16 @@ def with_engine_support(value, fn):
     """
     saved_reads = slate.serve_build_reads
     saved_probe = slate.llama_engine_supports_prism_types
+    saved_current = slate.current_engine_id
     slate.serve_build_reads = lambda types, bin_dir="": value
     slate.llama_engine_supports_prism_types = lambda bin_dir="": value
+    slate.current_engine_id = lambda: "prism"      # рабочий слот bin/ по конфигурации
     try:
         return fn()
     finally:
         slate.serve_build_reads = saved_reads
         slate.llama_engine_supports_prism_types = saved_probe
+        slate.current_engine_id = saved_current
 
 
 def test_weights_collect_tensor_types():

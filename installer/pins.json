@@ -8,7 +8,7 @@
       "extract": "runtime/python/"
     }]
   },
-  "llama": {
+  "prism": {
     "version": "prism-b12368-cefef7c",
     "repo": "PrismML-Eng/llama.cpp",
     "_flavor": "Форк PrismML, а не upstream ggml-org: только он читает PQ2_0/PTQ1_0/PQ2_0M (ggml type 142/143/145) — квантования моделей Ternary-Bonsai 2/2.5. Upstream llama.cpp знает типы 0..43 и такие файлы отвергает («invalid ggml type 142», см. ggml-org/llama.cpp#29058: PQ2_0 ещё не влит). Проверка обновлений берёт релизы из llama.repo, поэтому «latest» — тоже форк.",

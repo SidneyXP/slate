@@ -70,7 +70,7 @@ def test_llama_latest_skips_placeholder_release():
                 {"tag_name": "b13145", "assets": list(LLAMA_ASSETS)}]
 
     with _Attr("_get_json", fake):
-        got = components.check_latest("llama")
+        got = components.check_latest("prism")
     assert got["error"] == "", got
     assert got["version"] == "b13146", got
     names = [a["name"] for a in got["assets"]]
@@ -88,7 +88,7 @@ def test_llama_latest_with_assets_does_not_fetch_release_list():
         return {"tag_name": "b13200", "assets": list(LLAMA_ASSETS)}
 
     with _Attr("_get_json", fake):
-        got = components.check_latest("llama")
+        got = components.check_latest("prism")
     assert got["version"] == "b13200", got
     assert got["assets"] and got["error"] == "", got
     assert len(calls) == 1, calls
@@ -101,7 +101,7 @@ def test_llama_latest_all_placeholder_is_graceful():
         return [PLACEHOLDER, {"tag_name": "b13146", "assets": []}]
 
     with _Attr("_get_json", fake):
-        got = components.check_latest("llama")
+        got = components.check_latest("prism")
     assert got["version"] == "", got
     assert got["assets"] == [], got
     assert got["error"], got
@@ -115,7 +115,7 @@ def test_llama_latest_accepts_macos_bin_release():
         return [{"tag_name": "b13150", "assets": list(MAC_ASSETS)}]
 
     with _Attr("_get_json", fake):
-        got = components.check_latest("llama")
+        got = components.check_latest("prism")
     assert got["error"] == "", got
     assert got["version"] == "b13150", got
     assert [a["name"] for a in got["assets"]] == ["llama-b13150-bin-macos-arm64.tar.gz"], got
@@ -126,7 +126,7 @@ def test_llama_latest_network_error_stays_in_error_field():
         raise RuntimeError("HTTP 403: rate limit")
 
     with _Attr("_get_json", fake):
-        got = components.check_latest("llama")
+        got = components.check_latest("prism")
     assert got["version"] == "" and got["assets"] == [], got
     assert "rate limit" in got["error"].lower(), got
 
@@ -190,7 +190,7 @@ def test_llama_latest_comes_from_pinned_repo():
         return {"tag_name": "prism-b12400-abcdef1", "assets": list(LLAMA_ASSETS)}
 
     with _Attr("_get_json", fake):
-        got = components.check_latest("llama")
+        got = components.check_latest("prism")
     assert got["version"] == "prism-b12400-abcdef1", got
     assert urls and "PrismML-Eng/llama.cpp" in urls[0], urls
     assert components.llama_repo(str(ROOT)) == "PrismML-Eng/llama.cpp"

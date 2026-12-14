@@ -53,7 +53,7 @@ def _cuda_pins(tmp, data, name="cudart-llama-bin-win-cuda-13.5-x64.zip"):
     """Пин cudart-артефакта llama на локальные байты (без сети)."""
     sha = hashlib.sha256(data).hexdigest()
     pins = json.loads(json.dumps(PINS))
-    pins["llama"]["artifacts"] = [{
+    pins["prism"]["artifacts"] = [{
         "file": name, "url": "https://example.invalid/" + name,
         "sha256": sha, "extract": "bin/"}]
     _write_pins(tmp, pins)
@@ -139,8 +139,8 @@ _CUDA35_INFO = {"file_description": "NVIDIA CUDA Runtime, Version 13.5.37 ",
 
 def test_pins_cuda_variant_and_cudart_artifact():
     """Пин CUDA — variant llama.cuda + cudart-артефакт того же релиза; fallback = pins.json."""
-    fallback = components.FALLBACK_PINS["llama"]
-    real = PINS["llama"]
+    fallback = components.FALLBACK_PINS["prism"]
+    real = PINS["prism"]
     assert fallback["cuda"] == real["cuda"], (fallback.get("cuda"), real.get("cuda"))
     assert re.fullmatch(r"\d+\.\d+", real["cuda"]), real["cuda"]
     art = [a for a in real["artifacts"] if a["file"].startswith("cudart-")]
@@ -345,17 +345,17 @@ def test_cuda_artifact_pinned_follows_llama_cuda_pin():
     with tempfile.TemporaryDirectory(prefix=TEST_PREFIX + "art-") as tmp:
         _write_pins(tmp)
         art = components.cuda_artifact(tmp, "pinned")
-        want = [a for a in PINS["llama"]["artifacts"] if a["file"].startswith("cudart-")][0]
+        want = [a for a in PINS["prism"]["artifacts"] if a["file"].startswith("cudart-")][0]
         assert art["name"] == want["file"], art
         assert art["sha256"] == want["sha256"], art
         assert art["extract"] == "bin/", art
 
         # порядок артефактов не решает: вариант берётся по pins llama.cuda
         pins = json.loads(json.dumps(PINS))
-        cudart = [a for a in pins["llama"]["artifacts"] if a["file"].startswith("cudart-")][0]
+        cudart = [a for a in pins["prism"]["artifacts"] if a["file"].startswith("cudart-")][0]
         other = dict(cudart, file="cudart-llama-bin-win-cuda-12.4-x64.zip",
                      url="https://example.invalid/cudart-12.4.zip")
-        pins["llama"]["artifacts"] = [other, cudart]
+        pins["prism"]["artifacts"] = [other, cudart]
         _write_pins(tmp, pins)
         assert components.cuda_artifact(tmp, "pinned")["name"] == cudart["file"]
 
@@ -363,7 +363,7 @@ def test_cuda_artifact_pinned_follows_llama_cuda_pin():
 def test_cuda_artifact_pinned_requires_sha256():
     with tempfile.TemporaryDirectory(prefix=TEST_PREFIX + "nosha-") as tmp:
         bad = json.loads(json.dumps(PINS))
-        for art in bad["llama"]["artifacts"]:
+        for art in bad["prism"]["artifacts"]:
             if art["file"].startswith("cudart-"):
                 art["sha256"] = ""
         _write_pins(tmp, bad)
@@ -478,7 +478,7 @@ def test_install_cuda_latest_without_digest_warns():
 def test_start_install_cuda_pinned_rejects_pin_without_sha():
     with tempfile.TemporaryDirectory(prefix=TEST_PREFIX + "startnosha-") as tmp:
         bad = json.loads(json.dumps(PINS))
-        for art in bad["llama"]["artifacts"]:
+        for art in bad["prism"]["artifacts"]:
             if art["file"].startswith("cudart-"):
                 art["sha256"] = ""
         _write_pins(tmp, bad)
@@ -541,7 +541,7 @@ def test_list_components_cuda_row_status_and_notes():
         assert cuda["desc"] == ("cudart/cublas DLL для GPU-оффлоада; "
                                 "без них llama.cpp работает в CPU-режиме"), cuda
         assert cuda["installed"] is False and cuda["status"] == "missing", cuda
-        assert cuda["pinned_version"] == PINS["llama"]["cuda"], cuda
+        assert cuda["pinned_version"] == PINS["prism"]["cuda"], cuda
         notes = " ".join(cuda["notes"])
         assert "движок" in notes and "bin.backup" in notes, notes
 

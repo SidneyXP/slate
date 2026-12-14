@@ -1,8 +1,10 @@
 # tests/test_engine_filter.py
-"""Фильтр моделей по движку: эвристика по тегам/квантам, точный только у Strata.
+"""Фильтр моделей по движку: таблица квантов реестра, HF-теги — только fallback.
 
-Запуск: python tests\\test_engine_filter.py
+Ответ HF по Ternary-Bonsai зафиксирован фикстурой tests/fixtures/hf-ternary-bonsai.json:
+тест не ходит в сеть. Запуск: python tests\\test_engine_filter.py
 """
+import json
 import sys
 from pathlib import Path
 
@@ -10,28 +12,26 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "monitor"))
 import slate_catalog as catalog  # noqa: E402
 
+FIXTURE = ROOT / "tests" / "fixtures" / "hf_ternary_bonsai_detail.json"
+BONSAI = json.loads(FIXTURE.read_text(encoding="utf-8"))
 
-def _model(repo, tags, files, downloads=100):
-    return {"id": repo, "author": repo.split("/")[0], "downloads": downloads, "likes": 1,
-            "lastModified": "2026-12-01T00:00:00Z", "createdAt": "2026-11-01T00:00:00Z",
-            "pipeline_tag": "text-generation", "gated": False, "private": False,
-            "library_name": "gguf", "tags": tags,
-            "siblings": [{"rfilename": f} for f in files]}
+GPTOSS = {"id": "ggml-org/gpt-oss-20b-GGUF", "author": "ggml-org", "downloads": 900,
+          "likes": 1, "lastModified": "2026-12-01T00:00:00Z",
+          "createdAt": "2026-11-01T00:00:00Z", "pipeline_tag": "text-generation",
+          "gated": False, "private": False, "library_name": "gguf",
+          "tags": ["gguf", "llama.cpp", "text-generation"],
+          "siblings": [{"rfilename": "gpt-oss-20b-Q4_K_M.gguf"}]}
 
-
-BONSAI = _model("PrismML-Eng/Ternary-Bonsai-2.5-27B-GGUF",
-                ["gguf", "prismml", "llama.cpp", "text-generation"],
-                ["Ternary-Bonsai-2.5-27B-PQ2_0.gguf", "README.md"])
-GPTOSS = _model("ggml-org/gpt-oss-20b-GGUF", ["gguf", "llama.cpp", "text-generation"],
-                ["gpt-oss-20b-Q4_K_M.gguf"])
-STRATA_PACK = _model("Niko1221/Bonsai-Strata", ["strata", "text-generation"],
-                     ["Bonsai-27B.strata", "Bonsai-27B-vision.strata"])
+STRATA_PACK = {"id": "Niko1221/Bonsai-Strata", "author": "Niko1221", "downloads": 10,
+               "likes": 1, "lastModified": "2026-12-01T00:00:00Z",
+               "createdAt": "2026-11-01T00:00:00Z", "pipeline_tag": "text-generation",
+               "gated": False, "private": False, "library_name": "strata",
+               "tags": ["strata", "text-generation"],
+               "siblings": [{"rfilename": "Bonsai-27B.strata"}]}
 
 
 def _fake_get_json(items):
-    def got(url, timeout=20):
-        return list(items), {}
-    return got
+    return lambda url, timeout=20: (list(items), {})
 
 
 def _search(items, **kw):
@@ -43,17 +43,18 @@ def _search(items, **kw):
         catalog._get_json = saved
 
 
-def test_ternary_bonsai_is_prismml_not_upstream():
-    got = _search([BONSAI, GPTOSS], engine="llama")
+def test_ternary_bonsai_is_prism_not_upstream():
+    """PQ2_0 из фикстуры HF -> prism, хотя в тегах есть llama.cpp."""
+    got = _search([BONSAI, GPTOSS], engine="prism")
     ids = [x["id"] for x in got["items"]]
-    assert ids == ["PrismML-Eng/Ternary-Bonsai-2.5-27B-GGUF"], ids
+    assert ids == [BONSAI["id"]], ids
     item = got["items"][0]
-    assert item["engine_hint"] == "llama" and item["engine_basis"] == "metadata", item
+    assert item["engine_hint"] == "prism" and item["engine_basis"] == "metadata", item
 
 
-def test_q4_gguf_goes_to_upstream_llama():
-    got = _search([BONSAI, GPTOSS], engine="llama-upstream")
-    assert [x["id"] for x in got["items"]] == ["ggml-org/gpt-oss-20b-GGUF"], got["items"]
+def test_q4_gguf_goes_to_upstream():
+    got = _search([BONSAI, GPTOSS], engine="upstream")
+    assert [x["id"] for x in got["items"]] == [GPTOSS["id"]], got["items"]
 
 
 def test_strata_is_exact_by_extension():
@@ -67,9 +68,9 @@ def test_no_filter_keeps_everything_and_reports_engine():
     got = _search([BONSAI, GPTOSS, STRATA_PACK])
     assert len(got["items"]) == 3, got["items"]
     assert {x["id"]: x["engine_hint"] for x in got["items"]} == {
-        "PrismML-Eng/Ternary-Bonsai-2.5-27B-GGUF": "llama",
-        "ggml-org/gpt-oss-20b-GGUF": "llama-upstream",
-        "Niko1221/Bonsai-Strata": "strata",
+        BONSAI["id"]: "prism",
+        GPTOSS["id"]: "upstream",
+        STRATA_PACK["id"]: "strata",
     }, got["items"]
 
 
@@ -83,22 +84,16 @@ def test_unknown_engine_is_rejected():
 
 
 def test_detail_marks_group_engine_by_quant():
-    detail = {"id": "PrismML-Eng/Ternary-Bonsai-2.5-27B-GGUF",
-              "author": "PrismML-Eng", "tags": ["gguf", "prismml"],
-              "siblings": [{"rfilename": "Ternary-Bonsai-2.5-27B-PQ2_0.gguf"},
-                           {"rfilename": "Ternary-Bonsai-2.5-27B-Q2_0.gguf"}],
-              "gguf": {"architecture": "bonsai", "total": 1}, "downloads": 5}
     saved = catalog._get_json
-    catalog._get_json = lambda url, timeout=20: (detail, {})
+    catalog._get_json = lambda url, timeout=20: (dict(BONSAI), {})
     try:
-        row = catalog.detail("PrismML-Eng/Ternary-Bonsai-2.5-27B-GGUF")
+        row = catalog.detail(BONSAI["id"])
     finally:
         catalog._get_json = saved
-    hint = row["engine_hint"]
-    assert hint == "llama", hint
+    assert row["engine_hint"] == "prism", row["engine_hint"]
     by_series = {g["series"]: g for g in row["groups"]}
-    assert by_series["Ternary-Bonsai-2.5-27B-PQ2_0.gguf"]["engine_hint"] == "llama"
-    assert by_series["Ternary-Bonsai-2.5-27B-Q2_0.gguf"]["engine_hint"] == "llama-upstream"
+    assert by_series["Ternary-Bonsai-2.5-27B-PQ2_0.gguf"]["engine_hint"] == "prism"
+    assert by_series["Ternary-Bonsai-2.5-27B-Q2_0.gguf"]["engine_hint"] == "upstream"
 
 
 if __name__ == "__main__":

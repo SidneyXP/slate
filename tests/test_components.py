@@ -70,7 +70,7 @@ def _wait_job(job_id, timeout=5.0):
 # ---------------------------------------------------------------- версии/пины
 
 def test_fallback_pins_mirror_installer_pins():
-    for comp in ("llama", "upstream", "python", "strata"):
+    for comp in ("prism", "upstream", "python", "strata"):
         fallback = components.FALLBACK_PINS[comp]
         real = PINS[comp]
         assert fallback["version"] == real["version"], comp
@@ -104,7 +104,7 @@ def test_pins_merge_and_home_pins():
         got = components.pins(home=tmp)
         assert got["python"]["version"] == "3.13.20", got["python"]
         assert got["python"]["artifacts"], "артефакты python должны остаться из fallback"
-        assert got["llama"]["version"] == PINS["llama"]["version"]
+        assert got["prism"]["version"] == PINS["prism"]["version"]
     with tempfile.TemporaryDirectory(prefix="slate-comp-pins2-") as tmp:
         # HOME/pins.json — второй допустимый путь
         (Path(tmp) / "pins.json").write_text(json.dumps({"strata": {"version": "9.9.9"}}),
@@ -343,13 +343,13 @@ def test_latest_github_and_digest():
     orig = components._get_json
     components._get_json = fake
     try:
-        llama = components.check_latest("llama")
+        eng = components.check_latest("prism")
         py = components.check_latest("python")
     finally:
         components._get_json = orig
-    assert llama["version"] == "b13200", llama
-    assert llama["assets"][0]["url"].endswith("llama.zip")
-    assert components._digest_sha(llama["assets"][0]["digest"]) == "a" * 64
+    assert eng["version"] == "b13200", eng
+    assert eng["assets"][0]["url"].endswith("llama.zip")
+    assert components._digest_sha(eng["assets"][0]["digest"]) == "a" * 64
     # тот же minor 3.13 и самая новая сборка; 3.14 не тащим
     assert py["version"] == "3.13.19+20261212", py
     assert py["assets"][0]["name"].startswith("cpython-3.13.19")
@@ -364,7 +364,7 @@ def test_latest_rate_limit_is_graceful():
     orig = components._get_json
     components._get_json = fake
     try:
-        got = components.check_latest("llama")
+        got = components.check_latest("prism")
     finally:
         components._get_json = orig
     assert got["version"] == "" and got["error"], got
@@ -375,38 +375,38 @@ def test_cache_ttl():
     with tempfile.TemporaryDirectory(prefix="slate-comp-cachettl-") as tmp:
         path = Path(tmp) / "monitor" / "components-state.json"
         path.parent.mkdir(parents=True)
-        state = {"latest": {"llama": {"version": "b99999", "checked_at": time.time(),
-                                      "assets": [], "error": ""}}}
+        state = {"latest": {"strata": {"version": "9.9.9", "checked_at": time.time(),
+                                       "assets": [], "error": ""}}}
         path.write_text(json.dumps(state), encoding="utf-8")
-        assert components.cached_latest("llama", home=tmp)["version"] == "b99999"
+        assert components.cached_latest("strata", home=tmp)["version"] == "9.9.9"
         got = components.list_components(home=tmp)
-        llama = [x for x in got["components"] if x["id"] == "llama"][0]
-        assert llama["latest_version"] == "b99999", llama
+        strata = [x for x in got["components"] if x["id"] == "strata"][0]
+        assert strata["latest_version"] == "9.9.9", strata
         # протухло — latest больше не показываем, но старые данные доступны для install
-        state["latest"]["llama"]["checked_at"] = time.time() - components.CACHE_TTL - 60
+        state["latest"]["strata"]["checked_at"] = time.time() - components.CACHE_TTL - 60
         path.write_text(json.dumps(state), encoding="utf-8")
-        assert components.cached_latest("llama", home=tmp) == {}
-        assert components.cached_latest("llama", home=tmp, fresh=False)["version"] == "b99999"
+        assert components.cached_latest("strata", home=tmp) == {}
+        assert components.cached_latest("strata", home=tmp, fresh=False)["version"] == "9.9.9"
         got = components.list_components(home=tmp)
-        llama = [x for x in got["components"] if x["id"] == "llama"][0]
-        assert llama["latest_version"] == "", llama
+        strata = [x for x in got["components"] if x["id"] == "strata"][0]
+        assert strata["latest_version"] == "", strata
 
 
 def test_check_job_writes_cache():
     with tempfile.TemporaryDirectory(prefix="slate-comp-check-") as tmp:
         orig = components.check_latest
         components.check_latest = lambda comp, home=None: {
-            "version": "b13200" if comp == "llama" else "1.0.0",
+            "version": "b13200" if comp == "strata" else "1.0.0",
             "assets": [], "error": ""}
         try:
-            started = components.start_check(["llama"], home=tmp)
+            started = components.start_check(["strata"], home=tmp)
             assert started.get("ok"), started
             job = _wait_job(started["job"])
         finally:
             components.check_latest = orig
         assert job and job["status"] == "done", job
         cache = components.load_cache(home=tmp)
-        assert cache["latest"]["llama"]["version"] == "b13200", cache
+        assert cache["latest"]["strata"]["version"] == "b13200", cache
 
 
 # ---------------------------------------------------------------- установка/лок
@@ -431,7 +431,7 @@ def test_install_lock_and_load_model_409():
 
         components._install_worker = blocker
         try:
-            first = components.start_install("llama", "pinned", home=tmp)
+            first = components.start_install("prism", "pinned", home=tmp)
             assert first.get("ok"), first
             assert started.wait(3), "job не стартовал"
             second = components.start_install("strata", "pinned", home=tmp)
@@ -454,11 +454,11 @@ def test_install_lock_and_load_model_409():
 def test_pinned_install_requires_sha256():
     with tempfile.TemporaryDirectory(prefix="slate-comp-nosha-") as tmp:
         bad = json.loads(json.dumps(PINS))
-        bad["llama"]["artifacts"] = [dict(bad["llama"]["artifacts"][0], sha256="")]
+        bad["prism"]["artifacts"] = [dict(bad["prism"]["artifacts"][0], sha256="")]
         _write_pins(tmp, bad)
         components.JOBS.clear()
         components._ACTIVE["install"] = ""
-        got = components.start_install("llama", "pinned", home=tmp)
+        got = components.start_install("prism", "pinned", home=tmp)
         assert got.get("error") and "sha256" in got["error"], got
 
 
@@ -466,7 +466,7 @@ def test_latest_install_requires_check_and_warns_without_digest():
     components.JOBS.clear()
     with tempfile.TemporaryDirectory(prefix="slate-comp-latest-") as tmp:
         _write_pins(tmp)
-        got = components.start_install("llama", "latest", home=tmp)
+        got = components.start_install("python", "latest", home=tmp)
         assert got.get("error") and "проверьте обновление" in got["error"], got
         job = {"id": "j", "log": []}
         components._warn_unverified(job, [{"name": "llama-x.zip", "sha256": ""}])
@@ -607,7 +607,7 @@ def test_routes_and_load_guard_registered():
 def test_api_components_shape():
     got = slate.api_components()
     ids = [x["id"] for x in got["components"]]
-    assert ids == ["llama", "llama-upstream", "ik_llama", "strata",
+    assert ids == ["prism", "upstream", "ik_llama", "strata",
                    "python", "packages", "slate", "cuda"], ids
     for item in got["components"]:
         for key in ("id", "title", "desc", "installed", "installed_version",
@@ -665,7 +665,7 @@ def test_i18n_keys_for_components():
 
 
 def test_engine_components_page_and_delete():
-    """Четыре движка на странице: delete только движков, активный и слот защищены."""
+    """Четыре движка на странице: delete только движков, активный защищён."""
     with tempfile.TemporaryDirectory(prefix="slate-engines-page-") as tmp:
         home = Path(tmp)
         (home / "bin").mkdir()
@@ -676,30 +676,84 @@ def test_engine_components_page_and_delete():
         side = home / "engines" / "upstream"
         side.mkdir(parents=True)
         (side / "llama-server.exe").write_bytes(b"MZ")
-        by = {x["id"]: x for x in components.list_components(home=str(home))["components"]}
-        assert by["llama"]["engine_active"] is True
-        assert by["llama"]["deletable"] is False
-        assert by["llama"]["engine_dir"].endswith("bin")
-        assert by["llama-upstream"]["installed"] is True
-        assert by["llama-upstream"]["deletable"] is True
-        assert by["llama-upstream"]["engine_dir"].endswith(os.path.join("engines", "upstream"))
-        assert by["ik_llama"]["status"] == "no-build"
-        assert by["ik_llama"]["update_disabled"] is True
-        no_build = components.start_install("ik_llama", "pinned", home=str(home))
-        assert "нет официальных сборок" in no_build["error"], no_build
-        active = components.delete_engine("llama", home=str(home), active="llama")
-        assert "активный" in active["error"] and active["code"] == 409, active
-        gone = components.delete_engine("llama-upstream", home=str(home), active="llama")
-        assert gone["ok"] is True, gone
-        assert not side.exists()
-        assert (home / "models" / "m.gguf").is_file()
-        assert (home / "bin" / "cudart64_13.dll").is_file()
-        assert (home / "bin" / "llama-server.exe").is_file()
-        not_engine = components.delete_engine("python", home=str(home))
-        assert "не движок" in not_engine["error"], not_engine
-        # .strata-модель делает активной Strata: рабочий слот bin/ всё равно защищён
-        slot = components.delete_engine("llama", home=str(home), active="strata")
-        assert "bin" in slot["error"], slot
+        saved = components.get_hooks().get("active_engine")
+        components.set_hooks(active_engine=lambda: "prism")
+        try:
+            by = {x["id"]: x for x in components.list_components(home=str(home))["components"]}
+            assert by["prism"]["engine_active"] is True
+            assert by["prism"]["deletable"] is False
+            assert by["prism"]["engine_dir"].endswith("bin")
+            assert by["upstream"]["installed"] is True
+            assert by["upstream"]["deletable"] is True
+            assert by["upstream"]["engine_dir"].endswith(os.path.join("engines", "upstream"))
+            assert by["ik_llama"]["status"] == "no-build"
+            assert by["ik_llama"]["update_disabled"] is True
+            no_build = components.start_install("ik_llama", "pinned", home=str(home))
+            assert "нет официальных сборок" in no_build["error"], no_build
+            active = components.delete_engine("prism", home=str(home), active="prism")
+            assert "активный" in active["error"] and active["code"] == 409, active
+            gone = components.delete_engine("upstream", home=str(home), active="prism")
+            assert gone["ok"] is True, gone
+            assert not side.exists()
+            assert (home / "models" / "m.gguf").is_file()
+            assert (home / "bin" / "cudart64_13.dll").is_file()
+            assert (home / "bin" / "llama-server.exe").is_file()
+            not_engine = components.delete_engine("python", home=str(home))
+            assert "не движок" in not_engine["error"], not_engine
+            # «активный» — это конфигурация: с переключением на upstream слот bin/
+            # удаляется, но общие cudart/cublas остаются на месте
+            slot = components.delete_engine("prism", home=str(home), active="upstream")
+            assert slot["ok"] is True, slot
+            assert "cudart64_13.dll" in slot["kept"], slot
+            assert not (home / "bin" / "llama-server.exe").exists()
+            assert (home / "bin" / "cudart64_13.dll").is_file()
+        finally:
+            components.set_hooks(active_engine=saved)
+
+
+def test_legacy_llama_pin_migrates_to_prism():
+    """Старый pins.json с ключом llama: PrismML считается установленным, upstream — нет."""
+    legacy = {"llama": dict(PINS["prism"]), "python": dict(PINS["python"]),
+              "strata": dict(PINS["strata"])}
+    with tempfile.TemporaryDirectory(prefix="slate-legacy-pins-") as tmp:
+        _write_pins(tmp, legacy)
+        got = components.pins(home=tmp)
+        assert got["prism"]["version"] == PINS["prism"]["version"]
+        assert got["prism"]["artifacts"] == PINS["prism"]["artifacts"]
+        assert got["prism"]["repo"] == "PrismML-Eng/llama.cpp"
+        (Path(tmp) / "bin").mkdir()
+        (Path(tmp) / "bin" / "llama-server.exe").write_bytes(b"MZ")
+        saved = components.get_hooks().get("active_engine")
+        components.set_hooks(active_engine=lambda: "")
+        try:
+            by = {x["id"]: x for x in components.list_components(home=tmp)["components"]}
+        finally:
+            components.set_hooks(active_engine=saved)
+        assert by["prism"]["installed"] is True
+        assert by["prism"]["installed_version"] == ""
+        assert by["upstream"]["installed"] is False
+        assert by["upstream"]["status"] == "missing"
+
+
+def test_engine_update_installs_pinned_not_latest():
+    """«Обновить» движка = пин из pins.json; fresh latest с GitHub не ставим."""
+    with tempfile.TemporaryDirectory(prefix="slate-pinned-update-") as tmp:
+        _write_pins(tmp, PINS)
+        seen = {}
+        saved = components._install_side_engine
+
+        def fake(job, comp, target, home):
+            seen["target"] = target
+            return {"ok": True}
+
+        components._install_side_engine = fake
+        try:
+            res = components.start_install("upstream", "latest", home=tmp)
+            job = _wait_job(res["job"])
+        finally:
+            components._install_side_engine = saved
+        assert seen.get("target") == "pinned", seen
+        assert job and job.get("target") == "pinned", job and job.get("target")
 
 
 def test_upstream_artifacts_pick_cuda_or_cpu_into_own_dir():

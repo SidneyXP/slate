@@ -190,14 +190,14 @@ def test_hf_fixture_sends_ternary_bonsai_to_prismml():
     """Фикстура ответа HF (Ternary-Bonsai): PQ2_0 -> PrismML, а не upstream."""
     card = _fixture("hf_ternary_bonsai_search.json")[0]
     hint = catalog.engine_hint(card)
-    assert hint == ("llama", "metadata"), (hint, card.get("id"))
+    assert hint == ("prism", "metadata"), (hint, card.get("id"))
     assert card["id"] == BONSAI, card["id"]
 
     saved = catalog._get_json
     catalog._get_json = lambda url, timeout=20: ([card], {})
     try:
-        got = catalog.search(q="bonsai", engine="llama")
-        other = catalog.search(q="bonsai", engine="llama-upstream")
+        got = catalog.search(q="bonsai", engine="prism")
+        other = catalog.search(q="bonsai", engine="upstream")
     finally:
         catalog._get_json = saved
     assert [x["id"] for x in got["items"]] == [BONSAI], got["items"]
@@ -214,10 +214,10 @@ def test_hf_fixture_detail_marks_each_quant_engine():
     finally:
         catalog._get_json = saved
     by_quant = {g.get("quant"): g.get("engine_hint") for g in row["groups"]}
-    assert by_quant.get("PQ2_0") == "llama", by_quant
-    assert by_quant.get("PTQ1_0") == "llama", by_quant
-    assert by_quant.get("Q2_0") == "llama-upstream", by_quant
-    assert row["engine_hint"] == "llama", row
+    assert by_quant.get("PQ2_0") == "prism", by_quant
+    assert by_quant.get("PTQ1_0") == "prism", by_quant
+    assert by_quant.get("Q2_0") == "upstream", by_quant
+    assert row["engine_hint"] == "prism", row
 
 
 def test_ui_marks_metadata_engine_hint():

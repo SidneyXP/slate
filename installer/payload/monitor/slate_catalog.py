@@ -486,9 +486,9 @@ def detail(repo):
             if q_engine:
                 g["engine_hint"] = q_engine
             elif g.get("quant"):
-                g["engine_hint"] = "llama-upstream"
+                g["engine_hint"] = "upstream"
             else:
-                g["engine_hint"] = hint or "llama-upstream"
+                g["engine_hint"] = hint or "upstream"
             g["engine_basis"] = "metadata"
     return row
 

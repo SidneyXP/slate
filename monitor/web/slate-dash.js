@@ -231,18 +231,23 @@ const DASH = (() => {
   }
 
   // unload -> api/models/unload {confirm:true}; load/warm/switch -> api/models/load {path, confirm:true}
-  async function installOfferedEngine(offer) {
+  async function applyEngineOffer(offer) {
     if (!offer || !offer.engine) return;
     const noteEl = el("dash-model-note");
+    const switching = offer.action === "switch";
     try {
-      const r = await fetch("api/components/install", {
+      const r = await fetch(switching ? "api/components/switch" : "api/components/install", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: offer.engine, target: "pinned", confirm: true }) });
+        body: JSON.stringify(switching
+          ? { id: offer.engine, confirm: true }
+          : { id: offer.engine, target: "pinned", confirm: true }) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok || j.ok === false) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
-      if (noteEl) noteEl.textContent = `Установка движка ${offer.title} запущена: ход в «Компонентах», после неё загрузите модель снова.`;
+      if (noteEl) noteEl.textContent = switching
+        ? `Движок ${offer.title} выбран: нажмите «Загрузить», чтобы применить.`
+        : `Установка движка ${offer.title} запущена: ход в «Компонентах»; затем переключите его и загрузите модель снова.`;
     } catch (e) {
-      if (noteEl) noteEl.textContent = "Не удалось начать установку движка: " + (e && e.message ? e.message : String(e));
+      if (noteEl) noteEl.textContent = "Не удалось выполнить с движком: " + (e && e.message ? e.message : String(e));
     }
   }
 
@@ -282,7 +287,7 @@ const DASH = (() => {
       if (noteEl && offer && offer.engine) {
         noteEl.innerHTML = offerHtml(offer, msg);
         const btn = el("dash-engine-offer");
-        if (btn) btn.onclick = () => installOfferedEngine(offer);
+        if (btn) btn.onclick = () => applyEngineOffer(offer);
       } else if (noteEl) noteEl.textContent = msg;
     } finally {
       busy = null;

@@ -186,10 +186,10 @@ def test_engine_job_running_ignores_cuda_on_posix():
             finally:
                 components._set_job(job, status="done", message="done")
                 components.JOBS.clear()
-            job = components._new_job("install", component="llama", target="pinned")
+            job = components._new_job("install", component="prism", target="pinned")
             try:
                 assert components.engine_job_running() is job, \
-                    "установка llama по-прежнему блокирует load_model"
+                    "установка prism по-прежнему блокирует load_model"
             finally:
                 components._set_job(job, status="done", message="done")
                 components.JOBS.clear()
