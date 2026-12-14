@@ -242,7 +242,9 @@
     "ikawrakow/ik_llama.cpp: официальных Windows-сборок нет": "ikawrakow/ik_llama.cpp: no official Windows builds",
     "Движок": "Engine", "любой": "any", "PrismML (PQ2_0/PTQ1_0)": "PrismML (PQ2_0/PTQ1_0)",
     "Strata (.strata)": "Strata (.strata)",
-    "Движок определён по метаданным Hugging Face (теги и имена квантов): типы тензоров в GGUF HF не отдаёт. Точно — только Strata, по расширению .strata.": "The engine is inferred from Hugging Face metadata (tags and quant names): HF does not expose GGUF tensor types. Only Strata is exact, by the .strata extension."
+    "Движок определён по метаданным Hugging Face (теги и имена квантов): типы тензоров в GGUF HF не отдаёт. Точно — только Strata, по расширению .strata.": "The engine is inferred from Hugging Face metadata (tags and quant names): HF does not expose GGUF tensor types. Only Strata is exact, by the .strata extension.",
+    "Не удалось начать установку движка: ": "Could not start the engine installation: ",
+    "Установка движка ": "Engine installation "
   };
 
   var FRAG = [

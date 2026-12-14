@@ -190,10 +190,26 @@ const DASH = (() => {
   }
 
   // unload -> api/models/unload {confirm:true}; load/warm/switch -> api/models/load {path, confirm:true}
+  async function installOfferedEngine(offer) {
+    if (!offer || !offer.engine) return;
+    const noteEl = el("dash-model-note");
+    try {
+      const r = await fetch("api/components/install", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: offer.engine, target: "pinned", confirm: true }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || j.ok === false) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+      if (noteEl) noteEl.textContent = `Установка движка ${offer.title} запущена: ход в «Компонентах», после неё загрузите модель снова.`;
+    } catch (e) {
+      if (noteEl) noteEl.textContent = "Не удалось начать установку движка: " + (e && e.message ? e.message : String(e));
+    }
+  }
+
   async function post(action, path) {
     if (busy) return;
     const noteEl = el("dash-model-note");
     const unload = action === "unload";
+    let offer = null;
     busy = action; note = null; render();
     try {
       const r = await fetch(unload ? "api/models/unload" : "api/models/load", {
@@ -201,6 +217,7 @@ const DASH = (() => {
         body: JSON.stringify(unload ? { confirm: true } : { path: path || "", confirm: true })
       });
       const j = await r.json().catch(() => ({}));
+      offer = j.engine_offer || null;
       const errMsg = (j.error && (j.error.message || (typeof j.error === "string" ? j.error : JSON.stringify(j.error))))
         || (!r.ok ? `HTTP ${r.status}` : "")
         || (j.ok === false ? "сервер отказал в действии" : "");
@@ -220,7 +237,13 @@ const DASH = (() => {
     } catch (e) {
       const msg = ((ACT[action] || {}).label || action) + ": " + (e && e.message ? e.message : String(e));
       note = msg;
-      if (noteEl) noteEl.textContent = msg;
+      if (noteEl && offer && offer.engine) {
+        noteEl.innerHTML = esc(msg) + (offer.installable
+          ? ` <button type="button" class="btn small" id="dash-engine-offer">Установить ${esc(offer.title)}</button>`
+          : ` <span class="badge">движок ${esc(offer.title)}: нет сборки</span>`);
+        const btn = el("dash-engine-offer");
+        if (btn) btn.onclick = () => installOfferedEngine(offer);
+      } else if (noteEl) noteEl.textContent = msg;
     } finally {
       busy = null;
       dashPendingPath = "";

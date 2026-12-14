@@ -2382,6 +2382,39 @@ def _sibling_q2_0(path):
     return ""
 
 
+def engine_offer(engine_id):
+    """Что Slate предложит для файла, которому нужен другой движок ({} — нечего)."""
+    eng = engine_registry.get(engine_id)
+    if not eng:
+        return {}
+    try:
+        probe = components.probe_engine(eng["id"], HOME)
+    except Exception:
+        probe = {}
+    return {"engine": eng["id"], "title": eng["title"], "desc": eng.get("desc") or "",
+            "installed": bool(probe.get("installed")),
+            "installable": bool(engine_registry.supported(eng)),
+            "dir": engine_registry.dir_path(eng, HOME)}
+
+
+def quant_engine_offer(path=""):
+    """Движок, который прочитает типы тензоров файла ({} — предлагать нечего)."""
+    try:
+        dtypes = {int(t) for t in (getattr(Weights(path), "dtypes", ()) or ())}
+    except Exception:
+        return {}
+    prism = {t for t in dtypes if t in PRISM_ONLY_TYPES}
+    return engine_offer(engine_registry.engine_for_ggml_types(sorted(prism))) if prism else {}
+
+
+def offer_from_engine_log(text=""):
+    """Предложение по строке лога llama-server («invalid ggml type 142»)."""
+    m = _GGML_BAD_TYPE_RE.search(str(text or ""))
+    if not m:
+        return {}
+    return engine_offer(engine_registry.engine_for_ggml_types([int(m.group(1))]))
+
+
 def unsupported_quant_problem(path=""):
     """Причина отказа ДО запуска движка: тип квантования, которого нет в сборке. '' — можно грузить."""
     try:
@@ -2672,7 +2705,8 @@ def load_model(path, confirm=False):
         quant = unsupported_quant_problem(target)
         if quant:
             return {"ok": False, "code": 400, "error": quant, "path": target,
-                    "engine": "llama.cpp", "status": "failed", "quant_unsupported": True}
+                    "engine": "llama.cpp", "status": "failed", "quant_unsupported": True,
+                    "engine_offer": quant_engine_offer(target)}
 
     eng = plan["engine"]
     result = {"ok": False, "engine": eng, "model": target, "path": target,
@@ -2697,6 +2731,10 @@ def load_model(path, confirm=False):
                            "error": res.get("error") or ""})
             if res.get("engine_log_tail"):
                 result["engine_log_tail"] = res.get("engine_log_tail")
+                if not result["ok"]:
+                    offer = offer_from_engine_log(result["engine_log_tail"])
+                    if offer:
+                        result["engine_offer"] = offer
         if result["ok"]:
             result["status"] = "loaded"
         return result
