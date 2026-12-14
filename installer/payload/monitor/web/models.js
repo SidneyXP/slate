@@ -90,6 +90,53 @@ function seriesLabel(file) {
     .replace(/-\d{5}-of-\d{5}\.gguf$/i, ".gguf").replace(/\.gguf$/i, "");
 }
 
+/* ---- движки моделей: бейджи на карточках, квантах и в локальном списке ----
+   llama.cpp - нейтральный, Strata - свой оттенок, компаньон (mmproj/PLE/vocab)
+   - приглушённый пунктирный: это не самостоятельная модель. */
+const ENGINE_TITLE = {
+  "llama.cpp": "Запускается движком llama.cpp",
+  strata: "Запускается движком Strata",
+  aux: "Вспомогательный файл или репозиторий без самостоятельной модели",
+};
+function engineBadge(kind, title) {
+  if (!kind) return "";
+  const cls = kind === "llama.cpp" ? "engine-llama" : kind === "strata" ? "engine-strata" : "engine-aux";
+  const label = kind === "aux" ? "компаньон" : kind === "strata" ? "Strata" : "llama.cpp";
+  return `<span class="badge ${cls}" title="${esc(title || ENGINE_TITLE[kind] || "")}">${label}</span>`;
+}
+function groupEngineKind(g) {
+  if (!g) return "";
+  if (g.aux) return "aux";
+  const series = String(g.series || "").toLowerCase();
+  if (g.engine === "strata" || g.kind === "strata" || series.endsWith(".strata")) return "strata";
+  if (g.engine === "llama.cpp" || g.kind === "llama.cpp" || series.endsWith(".gguf")) return "llama.cpp";
+  return "llama.cpp";                  // группы каталога — только GGUF-кванты и Strata-паки
+}
+function localEngineKind(m) {
+  const names = [m.series, m.first_path].concat((m.files || []).map(f => f.name || f.path || ""));
+  if (names.some(n => /\.strata$/i.test(String(n || "")))) return "strata";
+  if (m.aux) return "aux";
+  if (m.engine === "strata") return "strata";
+  if (m.engine === "llama.cpp") return "llama.cpp";
+  return m.runnable === false ? "aux" : "llama.cpp";
+}
+function repoEngineKinds(m, d) {
+  let kinds = [];
+  if (d) {
+    kinds = (d.engines || []).slice();
+    if (!kinds.length) (d.groups || []).forEach(g => { const k = groupEngineKind(g); if (k) kinds.push(k); });
+  } else {
+    kinds = (m.engines || []).slice();
+    if (!kinds.length) {
+      if (m.gguf_packs || m.downloadable_kind === "llama.cpp") kinds.push("llama.cpp");
+      if (m.strata_packs || m.downloadable_kind === "strata") kinds.push("strata");
+    }
+  }
+  const order = ["llama.cpp", "strata", "aux"];
+  kinds = kinds.filter((k, i) => k && kinds.indexOf(k) === i).sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  return kinds.length ? kinds : ["aux"];
+}
+
 function renderLocal() {
   const q = ($("#local-q").value || "").toLowerCase();
   const rows = localModels.filter(m =>
@@ -103,7 +150,7 @@ function renderLocal() {
     if (job) matched.add(job.id);
     return `<div class="mrow">
       <div>
-        <div class="mid">${esc(m.series)} ${m.active ? `<span class="badge accent">активна сейчас</span>` : ""} ${m.runnable === false ? `<span class="badge warn" title="${esc(m.reason || "")}">${m.engine === "strata" ? "Strata — не llama.cpp" : "не llama.cpp"}</span>` : ""} ${draft ? `<span class="badge warn">${m.aux && !m.draft ? "вспомогательный — не модель" : "draft — не основная модель"}</span>` : ""} ${job ? jobBadge(job) : ""}</div>
+        <div class="mid">${esc(m.series)} <span class="ebadges">${engineBadge(localEngineKind(m), m.reason || "")}${m.active ? `<span class="badge accent">активна сейчас</span>` : ""}${draft && !m.aux ? `<span class="badge warn">draft — не основная модель</span>` : ""}${job ? jobBadge(job) : ""}</span></div>
         <div class="mmeta">
           <span>${esc(m.dir)}</span>
           ${m.quant ? `<span>квант ${esc(m.quant)}</span>` : ""}
@@ -233,22 +280,24 @@ function renderRemote() {
           : (isDraft
             ? `--hf-file ${g.files[0] ? g.files[0].name : ""}`
             : `--hf-repo ${g.quant ? `${m.id}:${g.quant}` : m.id}`);
-        const kindBadge = isStrata
-          ? `<span class="badge">Strata</span>`
-          : (isDraft ? `<span class="badge warn" title="Черновая модель для спекулятивного декодирования (--spec-type draft-mtp/eagle3), не самостоятельная модель">драфт, не модель</span>` : `<span class="badge ok">llama.cpp</span>`);
+        const kindBadge = engineBadge(groupEngineKind(g));
         return `<div class="qrow">
           <span class="qname">${esc(g.series)} <span class="dim">· ${g.files.length > 1 ? g.files.length + " шард" : "1 файл"}</span>
-            ${kindBadge}</span>
+            <span class="ebadges">${kindBadge}</span></span>
           <span class="qsize">${gb(g.total_size)}</span>
           ${fitBadge(g.fit)}
           <span style="display:flex;gap:6px">
             <button type="button" class="btn small" data-dl="${esc(m.id)}" data-series="${esc(g.series)}">Скачать</button>
             ${isStrata
-              ? `<span class="badge warn" title="Strata-пакет скачивается, но в llama.cpp не запускается">только Strata</span>`
+              ? ""
               : `<button type="button" class="btn small ghost" data-hf="${esc(hfCmd)}" title="Команда в батник: ${esc(hfCmd)}">${isDraft ? "--hf-file" : "--hf-repo"}</button>`}
           </span>
         </div>`;
       }).join("");
+      const companions = (d.companions || []).map(f => `<div class="qrow qrow-aux">
+          <span class="qname">${esc(f.name)} <span class="ebadges">${engineBadge("aux")}</span></span>
+          <span class="qsize">${gb(f.size)}</span>
+        </div>`).join("");
       detailHtml = `<div class="mdetail">
         <div class="mmeta" style="margin-bottom:8px">
           ${d.arch ? `<span>архитектура ${esc(d.arch)}</span>` : ""}
@@ -258,6 +307,7 @@ function renderRemote() {
           <a href="${esc(d.url)}" target="_blank" rel="noopener">страница на Hugging Face</a>
         </div>
         ${groups || `<p class="note">GGUF-файлов не найдено в репозитории.</p>`}
+        ${companions}
         ${d.runnable === false ? `<p class="note" style="margin-top:8px;color:var(--warn)">${esc(d.reason || "Этот репозиторий нельзя запустить в llama.cpp.")}</p>` : ""}
         ${(d.mmproj_files || []).length ? `<p class="note" style="margin-top:8px">mmproj: ${d.mmproj_files.map(f => `${esc(f.name)} (${gb(f.size)})`).join(", ")} — скачивается сам при --hf-repo или вместе с моделью при загрузке первого шарда vision-модели (здесь отдельно не качается).</p>` : ""}
       </div>`;
@@ -266,7 +316,7 @@ function renderRemote() {
     }
     return `<div class="mrow">
       <div>
-        <div class="mid">${esc(m.id)} ${m.downloadable_kind === "strata" ? `<span class="badge">Strata</span>` : m.downloadable_kind === "llama.cpp" ? `<span class="badge ok">llama.cpp</span>` : ""} ${m.gated ? `<span class="badge warn">требует токен HF</span>` : ""}</div>
+        <div class="mid">${esc(m.id)} <span class="ebadges">${repoEngineKinds(m, d).map(k => engineBadge(k, k === "aux" ? ((d && d.reason) || "") : "")).join("")}${m.gated ? `<span class="badge warn">требует токен HF</span>` : ""}</span></div>
         <div class="mmeta">
           <span>↓ ${fmtN(m.downloads)} · ♥ ${fmtN(m.likes)}</span>
           ${m.pipeline ? `<span>${esc(m.pipeline)}</span>` : ""}

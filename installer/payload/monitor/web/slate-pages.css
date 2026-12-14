@@ -43,6 +43,14 @@ label.chk { display: inline-flex; align-items: center; gap: 7px; font-size: 13px
 .badge.warn { color: var(--warn); border-color: var(--warn); }
 .badge.err { color: var(--err); border-color: var(--err); }
 .badge.accent { color: var(--accent); border-color: var(--accent-line); }
+/* движки моделей: llama.cpp нейтральный, Strata - свой оттенок (--engine-strata
+   по умолчанию берёт --warn и потому работает во всех палитрах), компаньон -
+   тихий пунктирный: это вспомогательный файл, а не самостоятельная модель */
+:root { --engine-strata: var(--warn); }
+.badge.engine-llama { color: var(--fg-2); border-color: var(--line); }
+.badge.engine-strata { color: var(--engine-strata); border-color: var(--engine-strata); }
+.badge.engine-aux { color: var(--fg-3); border-color: var(--line); border-style: dashed; }
+.ebadges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; vertical-align: middle; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .chip { padding: 6px 11px; border: 1px solid var(--line); border-radius: 999px; font: 500 12px/1 var(--font-mono); color: var(--fg-2); }
 .chip:hover { color: var(--fg); }

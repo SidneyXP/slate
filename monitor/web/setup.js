@@ -162,10 +162,12 @@ function rowHtml(id) {
   const pop = metric("downloads", fmtN(m.downloads));
   const cre = metric("new", day(m.created_at));
   let badges = `<span class="badge" style="opacity:.6">кванты…</span>`;
+  // движок репозитория приходит из annotate (engines); [] = только компаньоны
+  const eng = a && Array.isArray(a.engines) ? engineBadges(a.engines.length ? a.engines : ["aux"]) : "";
   if (a && a.best) {
     const v = FIT_LABEL[a.verdict] || ["", "нет данных"];
     const size = `${esc(a.best.quant || a.best.series)} · ${gb(a.best.size)}`;
-    badges = `<span class="badge" title="${esc((a.best.fit && a.best.fit[1]) || "")}">${metric("size", size)}</span>`
+    badges = eng + `<span class="badge" title="${esc((a.best.fit && a.best.fit[1]) || "")}">${metric("size", size)}</span>`
       + `<span class="badge ${v[0]}">${v[1]}</span>`;
   } else if (a && a.error) {
     badges = `<span class="badge err" title="${esc(a.error)}">нет данных</span>`;
@@ -321,6 +323,32 @@ function fitBadge(fit) {
   return `<span class="badge ${cls}">${esc(fit[1])}</span>`;
 }
 
+/* ---- движки моделей: бейджи на карточке репозитория и на квантах ----
+   llama.cpp - нейтральный, Strata - свой оттенок, компаньон (mmproj/PLE/vocab)
+   - приглушённый пунктирный: это не самостоятельная модель. */
+const ENGINE_TITLE = {
+  "llama.cpp": "Запускается движком llama.cpp",
+  strata: "Запускается движком Strata",
+  aux: "Вспомогательный файл или репозиторий без самостоятельной модели",
+};
+function engineBadge(kind, title) {
+  if (!kind) return "";
+  const cls = kind === "llama.cpp" ? "engine-llama" : kind === "strata" ? "engine-strata" : "engine-aux";
+  const label = kind === "aux" ? "компаньон" : kind === "strata" ? "Strata" : "llama.cpp";
+  return `<span class="badge ${cls}" title="${esc(title || ENGINE_TITLE[kind] || "")}">${label}</span>`;
+}
+function engineBadges(kinds) {
+  return (kinds || []).map(k => engineBadge(k)).join("");
+}
+function groupEngineKind(g) {
+  if (!g) return "";
+  if (g.aux) return "aux";
+  const series = String(g.series || "").toLowerCase();
+  if (g.engine === "strata" || g.kind === "strata" || series.endsWith(".strata")) return "strata";
+  if (g.engine === "llama.cpp" || g.kind === "llama.cpp" || series.endsWith(".gguf")) return "llama.cpp";
+  return "llama.cpp";                  // группы каталога — только GGUF-кванты и Strata-паки
+}
+
 /* кванты разворачиваются прямо под выбранной моделью (аккордеон), а не отдельным
    блоком внизу: так сразу видно, к какой модели относится квант */
 const QUANT_CACHE = new Map();
@@ -342,6 +370,7 @@ function quantBlockHtml(d) {
       <span style="font-family:var(--font-mono);font-size:12px">${esc(g.series)}
         <span class="dim" style="color:var(--fg-3);font-size:11.5px">· ${gb(g.total_size)}${g.files.length > 1 ? " · " + g.files.length + " шарда" : ""}${g.quant ? " · " + esc(g.quant) : ""}</span></span>
       <span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+        ${engineBadge(groupEngineKind(g))}
         ${isRec ? `<span class="badge ok" title="Самый крупный квант, влезающий в бюджет режима на вашей VRAM">рекомендуемый</span>` : ""}
         ${draft ? `<span class="badge warn">драфт, не модель</span>` : ""}
         ${fitBadge(g.fit)}

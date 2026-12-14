@@ -4211,6 +4211,8 @@ class Handler(BaseHTTPRequestHandler):
             row["pipeline"] = d.get("pipeline") or ""
             row["license"] = d.get("license") or ""
             row["gated"] = bool(d.get("gated"))
+            # движки репозитория для бейджей на карточке: llama.cpp / strata, [] = компаньон
+            row["engines"] = list(d.get("engines") or [])
             row["downloads"] = d.get("downloads") or 0
             row["created_at"] = d.get("created_at") or ""
             # краткое описание из того, что HF отдаёт вместе с файлами

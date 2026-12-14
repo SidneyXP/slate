@@ -103,6 +103,10 @@ def _row(m):
     # Классифицируем по ПОЛНОМУ списку тегов до обрезки для UI: иначе gguf/strata
     # на 13-й позиции теряются и репозиторий исчезает из поиска (filter=gguf).
     row["downloadable_kind"] = downloadable_kind(dict(row, tags=tags))
+    # Бейджи движка на карточке: сколько в репозитории GGUF-квантов и .strata-паков.
+    # Только экспозиция сигналов — downloadable_kind выше считается как раньше.
+    row["gguf_packs"], row["strata_packs"] = pack_counts(m)
+    row["engines"] = engine_labels(row["gguf_packs"], row["strata_packs"], row["downloadable_kind"])
     return row
 
 
@@ -243,6 +247,35 @@ def downloadable_kind(meta):
 
 
 
+def pack_counts(meta):
+    """Сколько в репозитории .strata-паков и GGUF-файлов без компаньонов.
+
+    Нужно только для бейджей движка на карточке каталога: это те же
+    положительные сигналы, что у downloadable_kind (siblings + тег strata),
+    классификацию они не меняют. HF отдаёт siblings и в поиске, поэтому
+    смешанный репозиторий (GGUF-кванты + Strata-паки) виден до раскрытия.
+    """
+    meta = meta or {}
+    names = [str((s or {}).get("rfilename") or (s or {}).get("name") or "")
+             for s in (meta.get("siblings") or [])]
+    low = [n.lower() for n in names]
+    gguf = sum(1 for n in low if n.endswith(".gguf") and not is_aux(n))
+    strata = sum(1 for n in low if n.endswith(".strata"))
+    if not strata and "strata" in [str(t).lower() for t in (meta.get("tags") or [])]:
+        strata = 1                      # тег — тот же сигнал, что у downloadable_kind
+    return gguf, strata
+
+
+def engine_labels(gguf_packs=0, strata_packs=0, kind=""):
+    """Движки для бейджей: ["llama.cpp"], ["strata"], оба или [] (компаньон)."""
+    out = []
+    if gguf_packs or kind == "llama.cpp":
+        out.append("llama.cpp")
+    if strata_packs or kind == "strata":
+        out.append("strata")
+    return out
+
+
 def is_downloadable_file(name):
     """True for a file selectable as model target (llama.cpp GGUF non-aux or Strata pack)."""
     base = os.path.basename(str(name or "")).lower()
@@ -351,7 +384,17 @@ def detail(repo):
                 "strata_packs": packs,
                 "mmproj_files": [{"name": f["name"], "size": f["size"]} for f in files if f["mmproj"]],
                 "draft_files": [{"name": f["name"], "size": f["size"]} for f in files if f["draft"]],
+                "companions": [{"name": f["name"], "size": f["size"]} for f in files
+                               if f["aux"] and not f["mmproj"] and not f["draft"]],
                 "url": HF_WEB + "/" + repo})
+    # какие движки реально есть в репозитории: список для бейджей на карточке
+    engines = []
+    for g in downloadable_groups:
+        e = g.get("engine") or ("strata" if str(g.get("series") or "").lower().endswith(".strata")
+                                else "llama.cpp")
+        if e not in engines:
+            engines.append(e)
+    row["engines"] = engines
     row["downloadable_kind"] = "llama.cpp" if has_runnable_gguf else ("strata" if bool(packs) or has_strata else "")
     # keep deterministic: strata packs are downloadable as strata; gguf groups as llama.cpp
     row["downloadable"] = bool(downloadable_groups)
