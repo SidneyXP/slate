@@ -13,6 +13,8 @@
 """
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,10 +22,25 @@ INST = ROOT / "installer"
 PAY = INST / "payload"
 ISS = INST / "llama-stack.iss"
 CORE = INST / "install-core.ps1"
+GIT = shutil.which("git")
 
 
 def _text(p: Path) -> str:
     return p.read_text(encoding="utf-8-sig", errors="replace")
+
+
+def _tracked_installer_files():
+    """Только tracked-файлы installer/: stage/dist/backup-мусор не сканируем."""
+    if not GIT:
+        print("SKIP installer scan: git not found")
+        return None
+    cp = subprocess.run([GIT, "-C", str(ROOT), "ls-files", "-z", "--", "installer"],
+                        capture_output=True)
+    if cp.returncode != 0:
+        print("SKIP installer scan: not a git repository")
+        return None
+    return [raw.decode("utf-8", "surrogateescape")
+            for raw in cp.stdout.split(b"\0") if raw]
 
 
 def test_iss_monitor_payload():
@@ -118,13 +135,17 @@ def test_start_bat_tpl_placeholders():
 
 
 def test_no_elision_markers():
-    """7d: ни один файл installer/ не содержит маркер AI-обрезки [slim: ...]."""
+    """7d: ни один tracked-файл installer/ не содержит маркер AI-обрезки [slim: ...]."""
+    names = _tracked_installer_files()
+    if names is None:
+        return
+    assert str(CORE.relative_to(ROOT)).replace("\\", "/") in names, \
+        "tracked-скан installer потерял install-core.ps1"
     bad = []
-    for f in sorted(INST.rglob("*")):
-        if not f.is_file() or "dist" in f.relative_to(INST).parts:
-            continue  # dist - артефакт сборки, не tracked
-        if b"[slim:" in f.read_bytes():
-            bad.append(str(f.relative_to(ROOT)))
+    for rel in names:
+        f = ROOT / rel
+        if f.is_file() and b"[slim:" in f.read_bytes():
+            bad.append(rel)
     assert not bad, "обрезанные файлы с маркером [slim: " + ", ".join(bad)
 
 

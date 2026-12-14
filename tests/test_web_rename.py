@@ -16,23 +16,50 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+GIT = shutil.which("git")
 SKIP_DIRS = {".git", ".superpowers", ".worktrees", "__pycache__",
              "stage", "logs", ".pytest_cache"}
 TEXT_SUFFIXES = {".py", ".js", ".css", ".html", ".md", ".json", ".ps1", ".bat",
                  ".tpl", ".txt", ".iss", ".yml", ".svg", ".ini"}
 
 
-def _text_files():
-    for p in ROOT.rglob("*"):
-        if not p.is_file() or p.suffix.lower() not in TEXT_SUFFIXES:
+def _tracked_names():
+    """Только git-tracked файлы: untracked runtime/внутренние доки не сканируем."""
+    if not GIT:
+        print("SKIP basalt scan: git not found")
+        return None
+    cp = subprocess.run([GIT, "-C", str(ROOT), "ls-files", "-z"],
+                        capture_output=True)
+    if cp.returncode != 0:
+        print("SKIP basalt scan: not a git repository")
+        return None
+    names = []
+    for raw in cp.stdout.split(b"\0"):
+        if not raw:
             continue
-        rel = p.relative_to(ROOT)
-        if any(part in SKIP_DIRS for part in rel.parts):
+        rel = raw.decode("utf-8", "surrogateescape")
+        if any(part in SKIP_DIRS for part in rel.split("/")):
+            continue
+        names.append(rel)
+    return names
+
+
+def _text_files():
+    names = _tracked_names()
+    if names is None:
+        return None
+    files = []
+    for rel in names:
+        p = ROOT / rel
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in TEXT_SUFFIXES and rel not in ("NOTICE", "LICENSE"):
             continue
         try:
-            yield p, rel.as_posix(), p.read_text(encoding="utf-8-sig")
+            files.append((p, rel, p.read_text(encoding="utf-8-sig")))
         except UnicodeDecodeError:
             continue
+    return files
 
 
 def _allowed(rel, line):
@@ -51,8 +78,15 @@ def _allowed(rel, line):
 
 
 def test_only_legal_basalt_left():
+    files = _text_files()
+    if files is None:
+        return
+    scanned = {rel for _p, rel, _text in files}
+    # сканирование не должно схлопнуться: эти tracked-файлы обязаны попасть в скан
+    for must in ("monitor/web/app.js", "monitor/web/app.css", "README.md", "NOTICE"):
+        assert must in scanned, "tracked-скан потерял " + must
     bad = []
-    for p, rel, text in _text_files():
+    for p, rel, text in files:
         for no, line in enumerate(text.splitlines(), 1):
             if "basalt" in line.lower() and not _allowed(rel, line):
                 bad.append(f"{rel}:{no}: {line.strip()[:120]}")
@@ -60,8 +94,11 @@ def test_only_legal_basalt_left():
 
 
 def test_css_vars_renamed():
+    files = _text_files()
+    if files is None:
+        return
     bad = []
-    for p, rel, text in _text_files():
+    for p, rel, text in files:
         if "/web/" in "/" + rel and "--basalt-" in text.lower():
             bad.append(rel)
     assert not bad, "старые CSS-переменные: " + ", ".join(bad)

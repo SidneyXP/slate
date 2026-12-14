@@ -10,25 +10,24 @@ import slate_provider as provider  # noqa: E402
 
 
 def test_fake_exe_status_and_key():
-    p = pathlib.Path("fake-strata.py")
-    p.write_text(
-        "import json,sys\n"
-        "a=sys.argv[1:]\n"
-        "if '--status' in a: print(json.dumps({'running':True,'model':'Qwen4-35B-A3B-Compact','port':8081}))\n"
-        "elif '--stop' in a: print('{}')\n"
-        "elif '--show-key' in a: print('sk-test')\n",
-        encoding="utf-8")
-    try:
+    with tempfile.TemporaryDirectory(prefix="strata-fake-") as d:
+        p = pathlib.Path(d) / "fake-strata.py"
+        p.write_text(
+            "import json,sys\n"
+            "a=sys.argv[1:]\n"
+            "if '--status' in a: print(json.dumps({'running':True,'model':'Qwen4-35B-A3B-Compact','port':8081}))\n"
+            "elif '--stop' in a: print('{}')\n"
+            "elif '--show-key' in a: print('sk-test')\n",
+            encoding="utf-8")
         prov = provider.Provider(exe=sys.executable, args_prefix=[str(p)])
         st = prov.status()
         assert st["running"] is True and st["model"].startswith("Qwen4"), st
         assert prov.show_key() == "sk-test", prov.show_key()
-    finally:
-        p.unlink()
 
 
 def test_status_without_exe_raises():
-    prov = provider.Provider(cfg={})
+    # Явный exe="" не зависит от того, установлена ли Strata в этом HOME.
+    prov = provider.Provider(cfg={}, exe="")
     try:
         prov.status()
         raise AssertionError("ожидалась RuntimeError")
