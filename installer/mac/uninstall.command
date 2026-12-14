@@ -3,8 +3,10 @@
 #
 # По умолчанию удаляется только КОД и автозапуск:
 #   - LaunchAgent org.slate.panel (launchctl bootout/unload);
-#   - monitor/*.py, monitor/web/, slate-run.sh, python.path, installer/;
-#   - ~/Library/LaunchAgents/org.slate.panel.plist.
+#   - LaunchAgent org.slate.tray, если ставился с --with-tray;
+#   - monitor/*.py, monitor/web/, slate-run.sh, python.path, installer/,
+#     llama-tray.py и tray-icon.png (код трея);
+#   - ~/Library/LaunchAgents/org.slate.panel.plist и org.slate.tray.plist.
 # СОХРАНЯЮТСЯ (runtime-state и данные):
 #   - модели (models/), логи (logs/), скачанный рантайм (runtime/, bin/, tools/);
 #   - настройки и состояние панели: monitor/slate.settings.json,
@@ -19,13 +21,15 @@ set -eu
 SLATE_HOME="${SLATE_HOME:-$HOME/Applications/Slate}"
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/org.slate.panel.plist"
 LABEL="org.slate.panel"
+TRAY_AGENT="$HOME/Library/LaunchAgents/org.slate.tray.plist"
+TRAY_LABEL="org.slate.tray"
 REMOVE_DATA=0
 ASSUME_YES=0
 for arg in "$@"; do
   case "$arg" in
     --remove-data) REMOVE_DATA=1 ;;
     -y|--yes) ASSUME_YES=1 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "Неизвестный аргумент: $arg" >&2; exit 2 ;;
   esac
 done
@@ -53,6 +57,11 @@ say "останавливаю LaunchAgent $LABEL"
 launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
 launchctl unload "$LAUNCH_AGENT" >/dev/null 2>&1 || true
 rm -f "$LAUNCH_AGENT"
+# опциональный трей (--with-tray): отдельный LaunchAgent org.slate.tray
+say "останавливаю LaunchAgent $TRAY_LABEL (если ставился)"
+launchctl bootout "gui/$(id -u)/$TRAY_LABEL" >/dev/null 2>&1 || true
+launchctl unload "$TRAY_AGENT" >/dev/null 2>&1 || true
+rm -f "$TRAY_AGENT"
 
 # --- 2. полное удаление или только код --------------------------------------
 if [ "$REMOVE_DATA" -eq 1 ]; then
@@ -69,8 +78,9 @@ for pattern in "$SLATE_HOME"/monitor/*.py "$SLATE_HOME"/monitor/*.pyw; do
 done
 rm -rf "$SLATE_HOME/monitor/web" "$SLATE_HOME/monitor/__pycache__"
 rm -f "$SLATE_HOME/monitor/README.md"
-# корень: лаунчер, python.path, скопированные пины (код установщика)
+# корень: лаунчер, python.path, скопированные пины, код трея (код установщика)
 rm -f "$SLATE_HOME/slate-run.sh" "$SLATE_HOME/python.path"
+rm -f "$SLATE_HOME/llama-tray.py" "$SLATE_HOME/tray-icon.png"
 rm -rf "$SLATE_HOME/installer"
 
 say "сохранено: models/, logs/, runtime/, bin/, tools/ и runtime-state панели"

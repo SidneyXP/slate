@@ -10,8 +10,11 @@
 #   4) ставит LaunchAgent ~/Library/LaunchAgents/org.slate.panel.plist
 #      (RunAtLoad=true, KeepAlive=false) и загружает его.
 #
-# Запуск из терминала:  ./install.command [--no-load]
-#   --no-load  поставить/обновить, но не запускать панель сейчас.
+# Запуск из терминала:  ./install.command [--no-load] [--with-tray]
+#   --no-load    поставить/обновить, но не запускать панель сейчас.
+#   --with-tray  дополнительно поставить menu-bar трей (org.slate.tray):
+#                требует pystray+pyobjc+Pillow+psutil в pinned Python; кладёт
+#                llama-tray.py и tray-icon.png в каталог установки.
 #
 # Обновление: запустить этот же файл ещё раз. Удаление: uninstall.command.
 set -eu
@@ -21,11 +24,15 @@ SLATE_HOME="${SLATE_HOME:-$HOME/Applications/Slate}"
 PYTHON_ENTRY="$SLATE_HOME/python.path"
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/org.slate.panel.plist"
 LABEL="org.slate.panel"
+TRAY_AGENT="$HOME/Library/LaunchAgents/org.slate.tray.plist"
+TRAY_LABEL="org.slate.tray"
 DO_LOAD=1
+WITH_TRAY=0
 for arg in "$@"; do
   case "$arg" in
     --no-load) DO_LOAD=0 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    --with-tray) WITH_TRAY=1 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "Неизвестный аргумент: $arg" >&2; exit 2 ;;
   esac
 done
@@ -132,5 +139,71 @@ if [ "$DO_LOAD" -eq 1 ]; then
   say "LaunchAgent загружен: $LABEL (Slate: http://127.0.0.1:8090/)"
 else
   say "LaunchAgent записан, но не загружен (--no-load)"
+fi
+
+# --- 6. опциональный menu-bar трей (--with-tray) -----------------------------
+# Зависимости ставятся в pinned Python (не в системный python3):
+#   pystray + pyobjc-framework-Cocoa + pyobjc-framework-Quartz + Pillow + psutil.
+# psutil нужен трею для проверки владельца процесса (кого можно останавливать).
+# Без них CLI трея (--start-stack и т.п.) работает, иконка в menu bar - нет.
+if [ "$WITH_TRAY" -eq 1 ]; then
+  say "проверяю зависимости трея (pystray, pyobjc, Pillow, psutil)…"
+  if ! "$PY" -c "import pystray, PIL, psutil, objc, Cocoa, Quartz" >/dev/null 2>&1; then
+    say "в pinned Python нет зависимостей трея. Установите:"
+    say "  \"$PY\" -m pip install pystray pyobjc-framework-Cocoa pyobjc-framework-Quartz Pillow psutil"
+    die "--with-tray: трей не установлен (подробности: installer/mac/README.md)"
+  fi
+  [ -f "$SRC/llama-tray.py" ] || die "в DMG нет llama-tray.py — пересоберите образ"
+  cp "$SRC/llama-tray.py" "$SLATE_HOME/llama-tray.py"
+  ICON_PY=""
+  for cand in "$SRC/installer/mac/make-icon.py" "$SRC/installer/make-icon.py"; do
+    if [ -f "$cand" ]; then ICON_PY="$cand"; break; fi
+  done
+  if [ -n "$ICON_PY" ]; then
+    "$PY" "$ICON_PY" --out "$SLATE_HOME/tray-icon.png" \
+      || say "иконка не сгенерирована — трей нарисует её сам через Pillow"
+  fi
+  ESC_PY="$(printf '%s' "$PY" | sed -e 's/[&|]/\\&/g')"
+  launchctl bootout "gui/$(id -u)/$TRAY_LABEL" >/dev/null 2>&1 || true
+  launchctl unload "$TRAY_AGENT" >/dev/null 2>&1 || true
+  cat > "$TRAY_AGENT" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$TRAY_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$ESC_PY</string>
+    <string>$ESC_HOME/llama-tray.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>$ESC_HOME</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>SLATE_HOME</key>
+    <string>$ESC_HOME</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>$ESC_HOME/logs/tray-launchd.out</string>
+  <key>StandardErrorPath</key>
+  <string>$ESC_HOME/logs/tray-launchd.err</string>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+EOF
+  plutil -lint "$TRAY_AGENT" >/dev/null || die "plist трея не прошёл plutil -lint: $TRAY_AGENT"
+  if [ "$DO_LOAD" -eq 1 ]; then
+    launchctl load -w "$TRAY_AGENT" || die "launchctl load трея не удался: $TRAY_AGENT"
+    say "трей загружен: $TRAY_LABEL (menu bar, автозапуск при логине)"
+  else
+    say "LaunchAgent трея записан, но не загружен (--no-load)"
+  fi
 fi
 say "готово. Обновление — этот же файл, удаление — uninstall.command"

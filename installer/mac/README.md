@@ -38,7 +38,8 @@ mac-архивы.
 3. Панель: <http://127.0.0.1:8090/> (движок по умолчанию — 8082).
 
 Из терминала: `./install.command` (или `./install.command --no-load` — поставить
-и обновить, но не запускать панель сейчас).
+и обновить, но не запускать панель сейчас). Опциональный menu-bar трей:
+`./install.command --with-tray` (см. «Трей в menu bar» ниже).
 
 ## Gatekeeper: подпись и notarization не сделаны
 
@@ -86,25 +87,79 @@ signed feed (`strata-feed.json` + `.sig`, подписанный feed) при п
    `logs/slate.out` с ротацией после 512 КБ).
 4. Ставит `~/Library/LaunchAgents/org.slate.panel.plist` (`RunAtLoad=true`,
    `KeepAlive=false`) и загружает его. Логи launchd — `logs/launchd.out`/`.err`.
+5. С `--with-tray` (после проверки зависимостей) — `org.slate.tray.plist`
+   (`RunAtLoad=true`) и код трея: `llama-tray.py`, `tray-icon.png`.
 
 Повторный запуск install.command — это обновление: код перезаписывается,
 `bin/`, `tools/`, `runtime/`, `models/`, `logs/` и настройки сохраняются.
 
 ## Удаление
 
-`uninstall.command` — убирает LaunchAgent, код, `slate-run.sh`, `python.path`,
-`installer/`; **сохраняет** runtime-state: `models/`, `logs/`, `runtime/`,
-`bin/`, `tools/`, `api.key`, `monitor/*.json`, `monitor/*.bat`, `monitor/*.ini`.
+`uninstall.command` — убирает оба LaunchAgent (`org.slate.panel`,
+`org.slate.tray`), код, `slate-run.sh`, `python.path`, `installer/`,
+`llama-tray.py`, `tray-icon.png`; **сохраняет** runtime-state: `models/`,
+`logs/`, `runtime/`, `bin/`, `tools/`, `api.key`, `monitor/*.json`,
+`monitor/*.bat`, `monitor/*.ini`.
 
 Полное удаление: `uninstall.command --remove-data` (спросит подтверждение,
 `--yes` — без вопросов). Запущенный движок (llama-server/Strata) удаление кода
 не останавливает — остановите его в панели.
 
-## Трей на macOS — опционально, позже
+## Трей в menu bar (14d, опционально)
 
-Текущая mac-сборка — LaunchAgent + веб-панель, без иконки в menu bar.
-mac-трей (pystray + pyobjc, меню старт/стоп Slate и статус портов) — отдельный
-опциональный этап (14d в плане), в эту поставку не входит.
+Трей повторяет Windows-меню (открыть панель, старт/рестарт/стоп Slate, логи,
+автозапуск), но управляет панелью через LaunchAgent `org.slate.panel`:
+`launchctl bootstrap/bootout` (запасной путь `load -w`/`unload`), а если агент
+не поднял порт — запускает `slate-run.sh` напрямую. Владелец порта
+проверяется через psutil (cmdline `slate.py` / `llama-server` / `strata` под
+каталогом установки): чужой процесс трей не подхватывает и не убивает.
+Автозапуск трея — отдельный LaunchAgent `org.slate.tray`; тумблер в меню
+правит `RunAtLoad` в его plist (VBS на macOS нет).
+
+Зависимости ставятся в pinned Python Slate (не в системный `python3`):
+
+```bash
+~/Applications/Slate/runtime/python/bin/python3 -m pip install \
+  pystray pyobjc-framework-Cocoa pyobjc-framework-Quartz Pillow psutil
+```
+
+`psutil` нужен для проверки владельца процесса: трей останавливает только свои
+`slate.py`/`llama-server`/`strata` под каталогом установки.
+
+Включение при установке:
+
+```bash
+./install.command --with-tray
+```
+
+`install.command` проверяет эти импорты, кладёт `llama-tray.py`, генерирует
+`tray-icon.png` (`installer/mac/make-icon.py`, Pillow) и ставит
+`~/Library/LaunchAgents/org.slate.tray.plist` с `RunAtLoad=true`. Повторный
+`install.command` без `--with-tray` трей не удаляет: автозапуск выключается
+тумблером в меню, полностью трей убирает `uninstall.command` (он удаляет оба
+LaunchAgent и код трея). Запуск вручную:
+
+```bash
+~/Applications/Slate/runtime/python/bin/python3 \
+  ~/Applications/Slate/llama-tray.py --no-autostart-stack
+```
+
+CLI-режимы (`--start-stack`, `--stop-stack`, `--restart-slate` и т.п.)
+работают headless, без pystray/pyobjc.
+
+Ограничения:
+
+- иконка монохромная template (цветные состояния Windows-иконки не
+  переносятся); без Pillow/pyobjc иконки нет — трей не стартует, причина
+  пишется в `logs/tray.log`, CLI-режимы продолжают работать;
+- pystray на macOS требует pyobjc-framework-Cocoa/Quartz — это те же
+  зависимости, что и у menu bar; без них только CLI;
+- без psutil трей не определяет владельца порта и ничего не останавливает
+  (fail-safe: чужие процессы не трогаются);
+- остановка движка best-effort: SIGTERM только своим `llama-server`/`strata`
+  (проверка владения до сигнала), чужие процессы не трогаются;
+- трей не запускает движок напрямую — модель грузится из панели;
+- Gatekeeper/quarantine для трея тот же, что для `install.command`.
 
 ## Диагностика
 

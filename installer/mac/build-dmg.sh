@@ -4,8 +4,10 @@
 # Раскладка DMG-папки Slate:
 #   install.command, uninstall.command, README.md, LICENSE, NOTICE
 #   monitor/                 payload (тот же код, что Windows-установщик)
+#   llama-tray.py            опциональный menu-bar трей (install --with-tray)
 #   scripts/fetch-runtime.py pinned-загрузчик рантайма
 #   installer/pins-mac.json  mac-пины (SHA256)
+#   installer/make-icon.py   генератор tray-icon.png (Pillow)
 #
 # Подпись и notarization НЕ выполняются: это опциональный следующий этап
 # (нужен Apple Developer ID). Gatekeeper-предупреждение описано в README.md.
@@ -51,6 +53,8 @@ cp "$REPO/installer/mac/uninstall.command" "$APP/uninstall.command"
 cp "$REPO/installer/mac/README.md" "$APP/README.md"
 cp "$REPO/scripts/fetch-runtime.py" "$APP/scripts/fetch-runtime.py"
 cp "$REPO/installer/pins-mac.json" "$APP/installer/pins-mac.json"
+cp "$REPO/installer/mac/make-icon.py" "$APP/installer/make-icon.py"
+cp "$REPO/installer/payload/llama-tray.py" "$APP/llama-tray.py"
 for extra in LICENSE NOTICE; do
   [ -f "$REPO/$extra" ] && cp "$REPO/$extra" "$APP/$extra"
 done
@@ -58,7 +62,8 @@ chmod +x "$APP/install.command" "$APP/uninstall.command"
 
 # sanity: без этих файлов установка на mac не поднимется
 for rel in monitor/slate.py monitor/slate_platform.py monitor/web/index.html \
-           scripts/fetch-runtime.py installer/pins-mac.json README.md; do
+           scripts/fetch-runtime.py installer/pins-mac.json README.md \
+           llama-tray.py installer/make-icon.py; do
   [ -e "$APP/$rel" ] || die "в DMG нет $rel"
 done
 # runtime-state не должен утечь в DMG из рабочего дерева
