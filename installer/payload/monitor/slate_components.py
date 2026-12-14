@@ -115,7 +115,7 @@ FALLBACK_PINS = {
 
 _GH_LLAMA = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
 _GH_LLAMA_RELEASES = ("https://api.github.com/repos/ggml-org/llama.cpp/releases"
-                      "?per_page=10")
+                      "?per_page=30")
 _GH_STRATA = "https://api.github.com/repos/Niko1221/Strata/releases/latest"
 _GH_PYTHON = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
 _GH_SLATE = "https://api.github.com/repos/SidneyXP/slate/releases/latest"
@@ -845,14 +845,47 @@ def _check_python_asset(rel, home=None):
     return best
 
 
+def _release_with_assets(pattern):
+    """(tag, assets) свежего релиза llama.cpp, где ассеты матчатся pattern.
+
+    `releases/latest` у ggml-org/llama.cpp бывает ночным плейсхолдером без
+    бинарников (v1.1.1 -> один nightly-tag.txt). В этом случае смотрим список
+    релизов и берём первый, где реально лежат нужные ассеты. Если latest уже
+    подходит — второй запрос не делаем. Сетевые ошибки не глотаем: их
+    обрабатывает check_latest (поле error).
+    """
+    rel = _get_json(_GH_LLAMA)
+    tag = str((rel or {}).get("tag_name") or "").strip() if isinstance(rel, dict) else ""
+    assets = _release_assets(rel)
+    if any(pattern.match(a.get("name") or "") for a in assets):
+        return tag, assets
+    releases = _get_json(_GH_LLAMA_RELEASES)
+    if isinstance(releases, list):
+        for item in releases:
+            if not isinstance(item, dict):
+                continue
+            assets = _release_assets(item)
+            if any(pattern.match(a.get("name") or "") for a in assets):
+                return str(item.get("tag_name") or "").strip(), assets
+    return tag, []
+
+
+def llama_release_entry():
+    """(tag, assets) свежего релиза llama.cpp с реальными сборками."""
+    return _release_with_assets(_LLAMA_BIN_RE)
+
+
 def check_latest(comp, home=None):
     """Проверить последнюю версию компонента (сеть). Ошибка — в поле error, не исключение."""
     home = home or HOME
     try:
         if comp == "llama":
-            rel = _get_json(_GH_LLAMA)
-            return {"version": str(rel.get("tag_name") or "").strip(),
-                    "assets": _release_assets(rel), "error": ""}
+            tag, assets = llama_release_entry()
+            if not assets:
+                return {"version": "", "assets": [],
+                        "error": "в релизах llama.cpp нет сборок для Windows/macOS: "
+                                 "проверьте релизы на GitHub"}
+            return {"version": tag, "assets": assets, "error": ""}
         if comp == "strata":
             rel = _get_json(_GH_STRATA)
             return {"version": str(rel.get("tag_name") or "").strip().lstrip("vV"),
@@ -1161,6 +1194,9 @@ def _github_pinned_artifacts(comp, home):
 
 
 _LLAMA_ASSET_RE = re.compile(r"^llama-.*?-bin-win-(cuda-[\d.]+|cpu)-x64\.zip$", re.I)
+# Любая реальная сборка llama.cpp: win-cuda/cpu zip или macos tar.gz.
+_LLAMA_BIN_RE = re.compile(
+    r"^llama-.*?-bin-(?:win-(?:cuda-[\d.]+|cpu)-x64\.zip|macos-[^/]+\.tar\.gz)$", re.I)
 _CUDART_RE = re.compile(r"^cudart-llama-bin-win-(cuda-[\d.]+)-x64\.zip$", re.I)
 
 
@@ -1301,16 +1337,8 @@ def cuda_release_entry():
     один nightly-tag.txt): тогда берём самый свежий релиз списка, в котором
     cudart-ассеты действительно есть. Pinned-путь это не затрагивает.
     """
-    entry = {"assets": _release_assets(_get_json(_GH_LLAMA))}
-    if cuda_variants(entry):
-        return entry
-    releases = _get_json(_GH_LLAMA_RELEASES)
-    if isinstance(releases, list):
-        for rel in releases:
-            entry = {"assets": _release_assets(rel)}
-            if cuda_variants(entry):
-                return entry
-    return {"assets": []}
+    _tag, assets = _release_with_assets(_CUDART_RE)
+    return {"assets": assets}
 
 
 def cuda_artifact(home, target="pinned", entry=None):
