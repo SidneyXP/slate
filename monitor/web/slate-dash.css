@@ -22,13 +22,17 @@
   border-bottom: 1px solid var(--line-soft); }
 .dash-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 30px; }
 .dash-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-/* селектор - прямо под кнопкой «Загрузить модель» (якорь .dash-loadcol), примечание - слева от селектора
-   (абсолютно, правым краем к подписи «Модель»): справа от селектора ему не хватило бы места (блок кнопок у правого края окна) */
-.dash-model { position: absolute; left: 0; top: calc(100% + 6px); display: flex; align-items: center; gap: 6px; z-index: 3; }
+/* строка выбора модели - обычный поток, всегда своей строкой под кнопками.
+   Раньше селектор был абсолютно позиционирован под .dash-loadcol, а место под него
+   резервировал padding-bottom у .dash-actions; при переносе «Выгрузить модель» на
+   вторую строку (900-1400 px) этот якорь накрывал кнопку. */
+.dash-model { position: static; flex: 1 1 100%; min-width: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .dash-model select { flex: 0 1 200px; width: 200px; min-width: 140px; font-size: 12.5px; padding: 4px 6px; }
 .dash-model .mmeta { font-size: 12px; max-width: 240px; min-width: 44px; flex: none; }
-.dash-model #dash-model-note { position: absolute; right: calc(100% + 6px); top: 50%; transform: translateY(-50%); width: 300px; max-width: none; text-align: right; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.dash-loadcol { position: relative; display: inline-flex; flex: none; }
+.dash-model #dash-model-note { flex: 1 1 240px; min-width: 0; max-width: none; text-align: left; white-space: normal;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.dash-model #dash-model-note:empty { display: none; }
+.dash-loadcol { display: inline-flex; flex: none; }
 .dash-eng, #dash-unload-slot { display: flex; align-items: center; gap: 6px; flex: none; }
 .dash-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--fg-3);
   box-shadow: 0 0 0 3px rgba(255, 255, 255, .04); transition: background .2s, box-shadow .2s; }
@@ -44,7 +48,7 @@
 .dash-detail b { font-weight: 500; color: var(--fg-2); }
 
 /* ---------- кнопки ---------- */
-.dash-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-bottom: 44px; }
+.dash-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .dash-actions .sep { width: 1px; height: 18px; background: var(--line); margin: 0 3px; flex: none; }
 .dash-actions button { flex: none; min-width: 134px; text-align: center; padding: 7px 12px; border: 1px solid var(--line); border-radius: 7px;
   background: var(--surface); font: 500 12px/1 var(--font-sans); color: var(--fg-2);
@@ -89,10 +93,8 @@
   .v.big { font-size: 52px; }
   .ch.big { min-height: 64px; }
   .dash-cards { grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); }
-  .dash-actions { padding-bottom: 0; }
-  .dash-loadcol { flex-direction: column; align-items: flex-start; gap: 6px; }
-  .dash-model { position: static; flex-wrap: wrap; }
-  .dash-model #dash-model-note { position: static; transform: none; order: -1; flex: 1 1 100%; width: auto; max-width: none; text-align: left; white-space: normal; }
+  /* на узком экране примечание уходит на свою строку под селектором */
+  .dash-model #dash-model-note { flex: 1 1 100%; }
 }
 
 

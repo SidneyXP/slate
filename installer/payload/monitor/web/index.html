@@ -60,15 +60,17 @@
         <span class="sep" aria-hidden="true"></span>
         <span class="dash-loadcol">
           <span id="dash-warm-slot"></span>
-          <div class="dash-model">
-            <label class="mmeta" for="dash-model-sel">Модель</label>
-            <select id="dash-model-sel" class="inp" aria-label="Загруженные модели">
-              <option value="">— нет загруженных моделей —</option>
-            </select>
-            <span class="mmeta" id="dash-model-note"></span>
-          </div>
         </span>
         <span id="dash-unload-slot"></span>
+        <!-- строка выбора модели: обычный поток, всегда своей строкой под кнопками
+             (абсолютный якорь накрывал «Выгрузить модель», когда та переносилась) -->
+        <div class="dash-model">
+          <label class="mmeta" for="dash-model-sel">Модель:</label>
+          <select id="dash-model-sel" class="inp" aria-label="Загруженные модели">
+            <option value="">— нет загруженных моделей —</option>
+          </select>
+          <span class="mmeta" id="dash-model-note"></span>
+        </div>
       </div>
     </div>
     </div>
