@@ -61,6 +61,7 @@ jobs:
           for t in \
             tests/test_platform.py \
             tests/test_fetch_runtime.py \
+            tests/test_mac_engines.py \
             tests/test_mac_installer.py \
             tests/test_mac_ci.py \
             tests/test_release_signing.py \

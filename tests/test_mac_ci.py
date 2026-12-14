@@ -18,6 +18,7 @@ SCRIPT = ROOT / "installer" / "mac" / "build-dmg.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "mac.yml"
 PORTABLE = ("tests/test_platform.py", "tests/test_fetch_runtime.py",
             "tests/test_mac_installer.py", "tests/test_mac_ci.py",
+            "tests/test_mac_engines.py",
             "tests/test_release_signing.py", "tests/test_pins.py",
             "tests/test_license_notice.py", "tests/test_public_hygiene.py")
 
