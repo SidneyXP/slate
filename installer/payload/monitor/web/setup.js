@@ -727,6 +727,11 @@ function compConfirmHtml(it, target) {
   else if (it.id === "strata") lines = ["Strata будет остановлена, tools/strata сохранится в backup.", latestNote];
   else if (it.id === "python") lines = ["Python будет заменён; если он используется Slate, обновление применится при перезапуске панели.", latestNote];
   else if (it.id === "packages") lines = ["Пакеты будут установлены через pip. Трей перезапустится."];
+  else if (it.id === "cuda") lines = [
+    "Движок будет остановлен: DLL CUDA заняты работающим llama-server.",
+    "Прежние cudart/cublas DLL сохранятся в bin.backup-<ts>.",
+    "После установки движок не запустится сам: загрузите модель, чтобы поднять llama.cpp.",
+    latestNote];
   return head + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
 }
 

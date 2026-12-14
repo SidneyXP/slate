@@ -602,7 +602,7 @@ def test_routes_and_load_guard_registered():
 def test_api_components_shape():
     got = slate.api_components()
     ids = [x["id"] for x in got["components"]]
-    assert ids == ["llama", "strata", "python", "packages", "slate"], ids
+    assert ids == ["llama", "strata", "python", "packages", "slate", "cuda"], ids
     for item in got["components"]:
         for key in ("id", "title", "desc", "installed", "installed_version",
                     "pinned_version", "latest_version", "status", "notes"):
@@ -651,7 +651,7 @@ def test_i18n_keys_for_components():
         "Strata будет остановлена, tools/strata сохранится в backup.",
         "Python будет заменён; если он используется Slate, обновление применится при перезапуске панели.",
         "Пакеты будут установлены через pip. Трей перезапустится.",
-        "Официальные релизы: пин-сборки сверяются по SHA256. Движок останавливается только при обновлении llama.cpp; Slate обновляется без остановки движка.",
+        "Официальные релизы: пин-сборки сверяются по SHA256. Движок останавливается только при обновлении llama.cpp и CUDA; Slate обновляется без остановки движка.",
     ]
     for key in keys:
         assert ('"%s"' % key) in i18n, "нет i18n-ключа: " + key
