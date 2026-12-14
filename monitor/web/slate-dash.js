@@ -274,12 +274,10 @@ const DASH = (() => {
         if (noteEl) noteEl.textContent = j.status === "already-stopped"
           ? "Движок уже остановлен." : "Модель выгружена: движок остановлен, VRAM свободна.";
       } else {
-        const loaded = j.id || j.engine_model || j.model || "выбранная модель";
+        // успешная загрузка видна в шапке и статусе; строку с путём модели
+        // справа от селектора не выводим (владелец просил убрать её совсем)
         note = (ACT[action] || ACT.load).ok;
-        if (noteEl) noteEl.textContent = (Array.isArray(j.unloaded) && j.unloaded.length)
-          ? `Выгружено: ${j.unloaded.join(", ")}. Загружено: ${loaded}.`
-          : j.already ? `Модель уже загружена (${loaded}).`
-          : `Выбранная модель загружена (${loaded}).`;
+        if (noteEl) noteEl.textContent = "";
       }
     } catch (e) {
       const msg = ((ACT[action] || {}).label || action) + ": " + (e && e.message ? e.message : String(e));
@@ -374,7 +372,7 @@ const DASH = (() => {
       return;
     }
     if (up0 && normP(path) === normP(cur)) {
-      if (dashLoadedPath) { if (noteEl) noteEl.textContent = "Модель уже загружена."; return; }
+      if (dashLoadedPath) return;
       if (!dashRouter) { post("warm", path); return; }
       // пустой роутер: грузим через load ниже
     }
@@ -403,7 +401,7 @@ const DASH = (() => {
     const upP = stP.live && stP.live.state !== "offline";
     if (normP(path) === normP(cur)) {
       noteEl.textContent = upP
-        ? (dashLoadedPath ? "Эта модель уже загружена." : "Эта модель уже работает.")
+        ? ""
         : "Нажмите «Загрузить модель» — движок запустится и загрузит её.";
     } else {
       noteEl.textContent = "Выбрана модель — нажмите «Загрузить модель».";
@@ -422,7 +420,7 @@ const DASH = (() => {
     const st = state() || {};
     const up = st.live && st.live.state !== "offline";
     if (up && normP(path) === normP(cur)) {
-      if (dashLoadedPath) { if (noteEl) noteEl.textContent = "Модель уже загружена."; return; }
+      if (dashLoadedPath) return;
       if (!dashRouter) { post("warm", path); return; }
       // роутер поднят, но модель не загружена: грузим через load
     }

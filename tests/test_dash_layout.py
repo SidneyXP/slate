@@ -165,10 +165,26 @@ def test_actions_children_order():
         assert need in p.ids, f"нет #{need}"
 
 
+def test_no_long_already_loaded_note():
+    """Строка «Модель уже загружена (C:\\...gguf)» справа от селектора убрана."""
+    js = (WEB / "slate-dash.js").read_text(encoding="utf-8")
+    for bad in ("Модель уже загружена", "Выбранная модель загружена",
+                "Загружено: ${loaded}", "loaded = j.id"):
+        assert bad not in js, f"в slate-dash.js осталась строка с моделью: {bad}"
+    # успешная загрузка очищает примечание, ошибки/предложения движка остаются
+    assert 'if (noteEl) noteEl.textContent = "";' in js, "успешная загрузка должна очищать строку модели"
+    assert 'noteEl.innerHTML = offerHtml(offer, msg);' in js, "предложение движка должно остаться"
+    i18n = (WEB / "i18n.js").read_text(encoding="utf-8")
+    assert '"Модель уже загружена."' not in i18n, "мёртвый i18n-ключ остался"
+    # элемент примечания нужен для ошибок и предложений движка
+    assert 'id="dash-model-note"' in _html()
+
+
 if __name__ == "__main__":
     test_dash_model_static_rule()
     test_no_absolute_anchor_or_padding_reserve()
     test_note_static_after_select()
     test_dash_model_direct_child_of_actions()
     test_actions_children_order()
+    test_no_long_already_loaded_note()
     print("dash layout ok")

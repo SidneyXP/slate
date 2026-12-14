@@ -136,7 +136,7 @@
     "30 с": "30 s", "60 с": "60 s",
     "(макс за минуту)": "(max per minute)",
     "Выбрана модель — нажмите «Загрузить модель».": "A model is selected — click “Load model”.",
-    "Модель уже загружена.": "Model already loaded.", "Сначала выберите модель.": "Select a model first.",
+    "Сначала выберите модель.": "Select a model first.",
     "Сверить статус": "Refresh status", "Обновить": "Refresh",
     "Запустить": "Start", "Запустить роутер": "Start router",
     "двигатель запущен": "engine running", "движок запущен": "engine running",
