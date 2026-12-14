@@ -33,7 +33,18 @@ Ensure-Dir $tempRoot
 
 $marker = @{ components = @{} }
 if (Test-Path $markerPath) {
-  try { $marker = Get-Content $markerPath -Raw | ConvertFrom-Json -AsHashtable } catch { $marker = @{ components = @{} } }
+  # PS 5.1: у ConvertFrom-Json нет -AsHashtable (это PS 7+). Молча падавший catch
+  # сбрасывал маркер, и каждый запуск качал все компоненты заново. Конвертируем вручную.
+  try {
+    $m = Get-Content $markerPath -Raw | ConvertFrom-Json
+    if ($m.components) {
+      foreach ($p in $m.components.PSObject.Properties) {
+        $entry = @{ version = [string]$p.Value.version }
+        if ($p.Value.PSObject.Properties.Name -contains 'entry') { $entry.entry = [string]$p.Value.entry }
+        $marker.components[$p.Name] = $entry
+      }
+    }
+  } catch { $marker = @{ components = @{} } }
 }
 if (-not $marker.components) { $marker = @{ components = @{} } }
 
@@ -124,6 +135,51 @@ if (Test-NeedsTar $pins $want) {
   }
 }
 
+# Потоковая загрузка с прогресс-баром (Write-Progress: %, МБ, скорость, ETA).
+# Invoke-WebRequest в PS 5.1 рисует свой прогресс-бар и замедляет большие файлы
+# в разы, поэтому читаем поток сами и обновляем бар не чаще 4 раз в секунду.
+# Поддерживает и file:/// URI (offline-тесты), и https с редиректами GitHub.
+function Invoke-DownloadWithProgress([string]$Url, [string]$Dest, [string]$Label) {
+  $req = [Net.WebRequest]::Create($Url)
+  if ($req -is [Net.HttpWebRequest]) {
+    $req.AllowAutoRedirect = $true
+    $req.UserAgent = 'slate-installer'
+    $req.Timeout = 60000
+    $req.ReadWriteTimeout = 120000
+  }
+  $resp = $req.GetResponse()
+  $total = $resp.ContentLength
+  $inStream = $resp.GetResponseStream()
+  $fs = [IO.File]::Create($Dest)
+  $buf = New-Object byte[] 262144
+  $done = [long]0
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $lastUi = [long]0
+  try {
+    while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+      $fs.Write($buf, 0, $n)
+      $done += $n
+      $ms = $sw.ElapsedMilliseconds
+      if ($ms - $lastUi -lt 250) { continue }
+      $lastUi = $ms
+      $speed = $done / [Math]::Max($ms / 1000.0, 0.001)
+      $mb = '{0:N1}' -f ($done / 1MB)
+      if ($total -gt 0) {
+        $pct = [Math]::Min(99, [int](100 * $done / $total))
+        $eta = if ($speed -gt 0) { [int](($total - $done) / $speed) } else { 0 }
+        $op = '{0} / {1:N1} МБ, {2:N0} КБ/с, осталось ~{3} с' -f $mb, ($total / 1MB), ($speed / 1KB), $eta
+        Write-Progress -Id 1 -Activity 'Рантайм Slate: скачивание' -Status $Label -CurrentOperation $op -PercentComplete $pct
+      } else {
+        $op = '{0} МБ, {1:N0} КБ/с' -f $mb, ($speed / 1KB)
+        Write-Progress -Id 1 -Activity 'Рантайм Slate: скачивание' -Status $Label -CurrentOperation $op
+      }
+    }
+  } finally {
+    $fs.Dispose(); $inStream.Dispose(); $resp.Dispose()
+    Write-Progress -Id 1 -Activity 'Рантайм Slate: скачивание' -Completed
+  }
+}
+
 function Get-Pinned([string]$Url, [string]$File, [string]$Sha, [string]$WorkDir) {
   $dest = Join-Path $WorkDir $File
   $part = Join-Path $WorkDir ($Sha + ".part")
@@ -136,7 +192,7 @@ function Get-Pinned([string]$Url, [string]$File, [string]$Sha, [string]$WorkDir)
   } else {
     Info "downloading: $Url"
     if (Test-Path $part) { Remove-Item $part -Force }
-    Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing
+    Invoke-DownloadWithProgress -Url $Url -Dest $part -Label $File
     Move-Item $part $dest -Force
   }
   $got = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
@@ -178,7 +234,8 @@ function Copy-Tree([string]$Src, [string]$Dst) {
 $runtimeLog = @{ installed = @(); ts = (Get-Date).ToString("o") }
 $existingLog = Join-Path $logs "runtime.json"
 if (Test-Path $existingLog) {
-  try { $runtimeLog = Get-Content $existingLog -Raw | ConvertFrom-Json -AsHashtable } catch { }
+  # без -AsHashtable: PS 5.1 его не поддерживает (см. чтение маркера выше)
+  try { $runtimeLog = Get-Content $existingLog -Raw | ConvertFrom-Json } catch { }
   if (-not $runtimeLog.installed) { $runtimeLog = @{ installed = @(); ts = (Get-Date).ToString("o") } }
 }
 
@@ -217,7 +274,9 @@ foreach ($comp in $want) {
     try {
       $archive = Get-Pinned -Url $url -File $file -Sha $sha -WorkDir $work
       $out = Join-Path $work "out"
+      Write-Progress -Id 1 -Activity 'Рантайм Slate: установка' -Status "$comp $version" -CurrentOperation "распаковка $file ..."
       Expand-ArchiveFile -Archive $archive -OutDir $out
+      Write-Progress -Id 1 -Activity 'Рантайм Slate: установка' -Status "$comp $version" -CurrentOperation 'копирование файлов ...'
 
       if ($comp -eq "llama") {
         Ensure-Dir $target
@@ -265,6 +324,8 @@ foreach ($comp in $want) {
   if ($entryRel) { $mark.entry = $entryRel }
   $marker.components[$markKey] = $mark
 }
+
+Write-Progress -Id 1 -Activity 'Рантайм Slate: установка' -Completed
 
 if (-not $WhatIf) {
   $runtimeLog.ts = (Get-Date).ToString("o")

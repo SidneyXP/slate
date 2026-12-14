@@ -108,6 +108,39 @@ try {
   Write-Host "ok online no offline dir"
 } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 
+# --- case 4: rerun with same versions -> skip WITHOUT network (regression:
+# ConvertFrom-Json -AsHashtable не существует в PS 5.1, catch сбрасывал маркер,
+# и повторная установка качала все компоненты заново) ---
+$tmp = New-Tmp "skip"
+try {
+  $payload = Join-Path $tmp "payload"
+  New-Item -ItemType Directory -Force -Path $payload | Out-Null
+  Set-Content -Path (Join-Path $payload "llama-server.exe") -Value "BIN" -Encoding ascii
+  $zip = Join-Path $tmp "pkg.zip"
+  Compress-Archive -Path (Join-Path $payload "*") -DestinationPath $zip -Force
+  $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+  $pins = @{
+    llama = @{
+      version = "test-skip"
+      artifacts = @(@{
+        file = "pkg.zip"; url = "https://example.invalid/pkg.zip"; sha256 = $sha; extract = "bin/"
+      })
+    }
+  } | ConvertTo-Json -Depth 6
+  $pinsPath = Join-Path $tmp "pins.json"
+  Set-Content -Path $pinsPath -Value $pins -Encoding utf8
+
+  $install = Join-Path $tmp "app"
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $fetch -InstallDir $install -PinsPath $pinsPath -Components llama -OfflineDir $tmp
+  if ($LASTEXITCODE -ne 0) { throw "skip-case: first install failed: $LASTEXITCODE" }
+
+  # второй запуск без -OfflineDir и с недоступным URL: обязан пропустить по маркеру
+  $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $fetch -InstallDir $install -PinsPath $pinsPath -Components llama 2>&1
+  if ($LASTEXITCODE -ne 0) { throw "skip-case: rerun must skip without network, got $LASTEXITCODE" }
+  if (-not (($out -join "`n") -match 'already installed')) { throw "skip-case: no skip message in output" }
+  Write-Host "ok rerun skips installed"
+} finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+
 Write-Host "fetch-runtime tests ok"
 
 # Явный успех: case 2 намеренно запускает powershell, который падает по bad hash,

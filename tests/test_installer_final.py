@@ -307,15 +307,31 @@ def test_fetch_runtime_bom():
 
 
 def test_fetch_runtime_tls12_and_sha256():
-    """13c: TLS 1.2 до Invoke-WebRequest, SHA256-проверка на месте."""
+    """13c: TLS 1.2 до скачивания, SHA256-проверка на месте.
+
+    Загрузчик потоковый (Invoke-DownloadWithProgress): Invoke-WebRequest в PS 5.1
+    со своим прогресс-баром замедляет большие файлы в разы."""
     t = _text(FETCH)
     tls = t.find("Tls12")
-    download = t.find("Invoke-WebRequest -Uri")
+    download = t.find("Invoke-DownloadWithProgress -Url")
     assert tls > 0 and 0 < download, "fetch-runtime: нет TLS/download"
     assert tls < download, "fetch-runtime: TLS 1.2 не включается до скачивания"
     assert "SecurityProtocol" in t
     assert "Get-FileHash $dest -Algorithm SHA256" in t, "fetch-runtime: пропала SHA256-проверка"
     assert "sha256 не совпал" in t
+    # прогресс-бар скачивания: %, скорость, ETA
+    assert "Write-Progress" in t and "PercentComplete" in t, \
+        "fetch-runtime: у скачивания нет прогресс-бара"
+
+
+def test_fetch_runtime_ps51_marker_and_skip():
+    """Регрессия: ConvertFrom-Json -AsHashtable существует только в PS 7+.
+    В PS 5.1 он бросал исключение, catch сбрасывал маркер .installed.json,
+    и каждый запуск установщика заново качал все компоненты (~138 МБ)."""
+    t = _text(FETCH)
+    assert not re.search(r"ConvertFrom-Json\s+-AsHashtable", t), \
+        "fetch-runtime: -AsHashtable не поддерживается PS 5.1 (маркер молча сбрасывается)"
+    assert "already installed (skip" in t, "fetch-runtime: пропал пропуск установленных компонентов"
 
 
 def test_fetch_runtime_tar_prerequisite():
