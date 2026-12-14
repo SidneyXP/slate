@@ -92,20 +92,21 @@ PACKAGES = [
 # сверяет tests/test_components.py.
 FALLBACK_PINS = {
     "llama": {
-        "version": "b13146",
-        "cuda": "13.5",
+        "version": "prism-b12368-cefef7c",
+        "repo": "PrismML-Eng/llama.cpp",
+        "cuda": "13.3",
         "artifacts": [
-            {"file": "llama-b13146-bin-win-cuda-13.5-x64.zip",
-             "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-win-cuda-13.5-x64.zip",
-             "sha256": "131525629ffb25a675002e8a106d2e7f5225c74eae80a2e696d8fde6991e8b3b",
+            {"file": "llama-prism-b12368-cefef7c-bin-win-cuda-13.3-x64.zip",
+             "url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12368-cefef7c/llama-prism-b12368-cefef7c-bin-win-cuda-13.3-x64.zip",
+             "sha256": "af5faf2aa4aa70be05882c9dd90d915730688ca4f4268c7d3374284eebe3068b",
              "extract": "bin/"},
-            {"file": "cudart-llama-bin-win-cuda-13.5-x64.zip",
-             "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/cudart-llama-bin-win-cuda-13.5-x64.zip",
-             "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+            {"file": "cudart-llama-bin-win-cuda-13.3-x64.zip",
+             "url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12368-cefef7c/cudart-llama-bin-win-cuda-13.3-x64.zip",
+             "sha256": "1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b854808d03e",
              "extract": "bin/"},
-            {"file": "llama-b13146-bin-win-cpu-x64.zip",
-             "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-win-cpu-x64.zip",
-             "sha256": "8664888616ebdfbccf2c0bc0f41506631c36eaff766e220deaf40a5d8a28cdc8",
+            {"file": "llama-prism-b12368-cefef7c-bin-win-cpu-x64.zip",
+             "url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12368-cefef7c/llama-prism-b12368-cefef7c-bin-win-cpu-x64.zip",
+             "sha256": "5d2ce39f4c14c3f14a4a30450e268e1e72c199631c5fbc1dc5456c1bc270a363",
              "extract": "bin/", "cpu_fallback": True},
         ],
     },
@@ -139,6 +140,29 @@ FALLBACK_PINS = {
 _GH_LLAMA = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
 _GH_LLAMA_RELEASES = ("https://api.github.com/repos/ggml-org/llama.cpp/releases"
                       "?per_page=30")
+
+
+def llama_repo(home=None):
+    """GitHub-репозиторий сборок llama.cpp из пина: форк PrismML, иначе upstream.
+
+    Только форк читает PQ2_0/PTQ1_0 (Ternary-Bonsai), поэтому «latest» обязан
+    приходить из того же репозитория, что и пин: иначе обновление поставило бы
+    upstream-сборку, которая такие модели не грузит.
+    """
+    repo = ""
+    try:
+        repo = str((pins_for("llama", home) or {}).get("repo") or "")
+    except Exception:
+        repo = ""
+    repo = repo or str(FALLBACK_PINS["llama"].get("repo") or "") or "ggml-org/llama.cpp"
+    return repo.strip().strip("/") or "ggml-org/llama.cpp"
+
+
+def _llama_release_urls(home=None):
+    """(releases/latest, releases?per_page=30) для репозитория из пина."""
+    base = "https://api.github.com/repos/%s/releases" % llama_repo(home)
+    return base + "/latest", base + "?per_page=30"
+
 _GH_STRATA = "https://api.github.com/repos/Niko1221/Strata/releases/latest"
 _GH_PYTHON = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
 _GH_SLATE = "https://api.github.com/repos/SidneyXP/slate/releases/latest"
@@ -294,16 +318,22 @@ def pins_for(comp, home=None):
 # ---------------------------------------------------------------- версии
 
 _B_RE = re.compile(r"^b(\d{3,})$", re.I)
+# Тег форка PrismML: «prism-b12368-cefef7c» — номер сборки upsteam + commit.
+_PRISM_TAG_RE = re.compile(r"^prism-(b\d{3,})(?:-[0-9a-f]{6,})?$", re.I)
 _SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(?:\+([0-9A-Za-z.\-]+))?$")
 _PY_VER_RE = re.compile(r"Python\s+(\d+\.\d+\.\d+)", re.I)
 
 
 def parse_version(value):
-    """'b13146' -> ('llama', 13146); '3.13.18+20261211' -> ('semver', (...), build)."""
+    """'b13146' -> ('llama', 13146); 'prism-b12368-cefef7c' -> ('llama', 12368);
+    '3.13.18+20261211' -> ('semver', (...), build)."""
     s = str(value or "").strip()
     m = _B_RE.match(s)
     if m:
         return ("llama", int(m.group(1)), "")
+    m = _PRISM_TAG_RE.match(s)
+    if m:
+        return ("llama", int(m.group(1)[1:]), "")
     m = _SEMVER_RE.match(s)
     if m:
         nums = tuple(int(part or 0) for part in m.groups()[:4])
@@ -868,7 +898,7 @@ def _check_python_asset(rel, home=None):
     return best
 
 
-def _release_with_assets(pattern):
+def _release_with_assets(pattern, home=None):
     """(tag, assets) свежего релиза llama.cpp, где ассеты матчатся pattern.
 
     `releases/latest` у ggml-org/llama.cpp бывает ночным плейсхолдером без
@@ -877,12 +907,13 @@ def _release_with_assets(pattern):
     подходит — второй запрос не делаем. Сетевые ошибки не глотаем: их
     обрабатывает check_latest (поле error).
     """
-    rel = _get_json(_GH_LLAMA)
+    latest_url, list_url = _llama_release_urls(home)
+    rel = _get_json(latest_url)
     tag = str((rel or {}).get("tag_name") or "").strip() if isinstance(rel, dict) else ""
     assets = _release_assets(rel)
     if any(pattern.match(a.get("name") or "") for a in assets):
         return tag, assets
-    releases = _get_json(_GH_LLAMA_RELEASES)
+    releases = _get_json(list_url)
     if isinstance(releases, list):
         for item in releases:
             if not isinstance(item, dict):
@@ -893,9 +924,9 @@ def _release_with_assets(pattern):
     return tag, []
 
 
-def llama_release_entry():
-    """(tag, assets) свежего релиза llama.cpp с реальными сборками."""
-    return _release_with_assets(_LLAMA_BIN_RE)
+def llama_release_entry(home=None):
+    """(tag, assets) свежего релиза llama.cpp с реальными сборками (репозиторий пина)."""
+    return _release_with_assets(_LLAMA_BIN_RE, home)
 
 
 def check_latest(comp, home=None):
@@ -903,7 +934,7 @@ def check_latest(comp, home=None):
     home = home or HOME
     try:
         if comp == "llama":
-            tag, assets = llama_release_entry()
+            tag, assets = llama_release_entry(home)
             if not assets:
                 return {"version": "", "assets": [],
                         "error": "в релизах llama.cpp нет сборок для Windows/macOS: "
@@ -918,7 +949,7 @@ def check_latest(comp, home=None):
             got = _check_python_asset(rel, home)
             return {"version": got["version"], "assets": got["assets"], "error": ""}
         if comp == "cuda":
-            release = cuda_release_entry()
+            release = cuda_release_entry(home)
             pick = cuda_latest_choice(release, cuda_major(home))
             return {"version": cuda_variant_norm(pick["variant"]),
                     "assets": [pick["asset"]],
@@ -1386,14 +1417,15 @@ def cuda_major(home=None):
     return max(majors) if majors else 0
 
 
-def cuda_release_entry():
+def cuda_release_entry(home=None):
     """Ассеты свежего релиза llama.cpp, где есть Windows cudart.
 
     У ggml-org/llama.cpp «latest» бывает nightly-тегом без сборок (v1.1.1 ->
     один nightly-tag.txt): тогда берём самый свежий релиз списка, в котором
     cudart-ассеты действительно есть. Pinned-путь это не затрагивает.
+    Репозиторий — из пина llama.repo (форк PrismML), cudart живёт там же.
     """
-    _tag, assets = _release_with_assets(_CUDART_RE)
+    _tag, assets = _release_with_assets(_CUDART_RE, home)
     return {"assets": assets}
 
 

@@ -149,8 +149,9 @@ def test_pins_cuda_variant_and_cudart_artifact():
     assert art[0] == flat[0], (art[0], flat[0])
     assert art[0]["file"] == "cudart-llama-bin-win-cuda-%s-x64.zip" % real["cuda"], art[0]
     assert art[0]["url"].endswith("/" + art[0]["file"]), art[0]
+    repo = real.get("repo") or "ggml-org/llama.cpp"
     assert art[0]["url"].startswith(
-        "https://github.com/ggml-org/llama.cpp/releases/download/" + real["version"] + "/"), art[0]
+        "https://github.com/%s/releases/download/%s/" % (repo, real["version"])), art[0]
     assert re.fullmatch(r"[0-9a-f]{64}", art[0]["sha256"]), art[0]
     assert art[0]["extract"] == "bin/", art[0]
 

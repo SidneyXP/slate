@@ -481,6 +481,7 @@ class Weights:
         self.experts_per_layer = 0
         self.file_bytes = 0
         self.data_start = 0
+        self.dtypes = set()                           # ggml-типы тензоров: 142 = PQ2_0 (форк PrismML)
         try:
             self._read()
         except Exception as exc:                      # файл мог уехать/не читаться
@@ -520,7 +521,7 @@ class Weights:
                 names.append(self._str(fh))
                 nd = struct.unpack("<I", fh.read(4))[0]
                 fh.read(8 * nd)
-                fh.read(4)                            # dtype
+                self.dtypes.add(struct.unpack("<I", fh.read(4))[0])
                 offs.append(struct.unpack("<Q", fh.read(8))[0])
             hdr_end = fh.tell()
         self.align = int(kv.get("general.alignment", 32) or 32)
@@ -1452,7 +1453,10 @@ class State:
         """Короткое имя модели для шапки: general.name из GGUF, иначе alias, иначе имя файла.
 
         Пока движок ещё не отвечает /props (первый запрос после старта или при
-        --lazy-mode), берём имя из slate.state.json - там то, что Slate запомнил.
+        --lazy-mode), берём модель из сохранённых настроек запуска — то есть ту,
+        что выбрана в поле «Модель». Имя из slate.state.json (прошлый запуск) —
+        только если файл той модели ещё на диске: иначе шапка показывала бы
+        удалённую Qwen4 вместо выбранной Bonsai.
         """
         if self.weights and self.weights.name:
             return self.weights.name
@@ -1473,10 +1477,24 @@ class State:
         alias = self.props.get("model_alias") or ""
         if alias and not alias.lower().endswith(".gguf"):
             return alias
-        path = alias or self.props.get("model_path") or self.known.get("path") or ""
+        known = str(self.known.get("path") or "")
+        if known and not os.path.isfile(known):
+            known = ""                                # файл убран с диска: имя уже неправда
+        path = alias or self.props.get("model_path") or self._configured_model() or known or ""
         if not path:
-            return self.known.get("name") or ""
+            return (self.known.get("name") or "") if known else ""
         return re.sub(r"(-\d+-of-\d+)?\.gguf$", "", os.path.basename(path), flags=re.I)
+
+    def _configured_model(self):
+        """Путь модели из настроек запуска (её видно в поле «Модель» интерфейса)."""
+        now = time.time()
+        if now - getattr(self, "_cfg_t", 0.0) > 5:
+            self._cfg_t = now
+            try:
+                self._cfg = str(bat_values().get("model") or "")
+            except Exception:
+                self._cfg = ""
+        return getattr(self, "_cfg", "")
 
     def active_path(self):
         """Путь, который движок держит прямо сейчас. После stop/unload —
@@ -1625,8 +1643,8 @@ class State:
         totals = {"requests": t["requests"], "prompt": t["prompt"], "reused": t["reused"], "written": t["written"],
                   "prompt_ms": t["prompt_ms"], "decode_ms": t["decode_ms"], "since": self.server_start}
         totals.update(cost)
-        # у llama.cpp b12977 нет /load и /unload, поэтому models = []: страница не рисует
-        # кнопки Unload/Load, которых сервер всё равно не выполняет
+        # у llama.cpp нет /load и /unload (есть только /models/load роутера), поэтому
+        # models = []: страница не рисует кнопки Unload/Load, которых сервер не выполняет
         models = []
         return {
             "live": {"state": state, "tok_s": dec, "prefill_tok_s_mean": pre,
@@ -2270,6 +2288,166 @@ def engine_for_model(path="", arch=""):
     return catalog.engine_of(name=os.path.basename(str(path or "")), arch=arch, path=str(path or ""))
 
 
+# ------------------------------------------------- несовместимое квантование
+
+# Upstream llama.cpp знает типы 0..43 (GGML_TYPE_COUNT = 44). PQ2_0/PTQ1_0/PQ2_0M
+# (142/143/145) — приватные типы PrismML: их читает только форк PrismML-Eng/llama.cpp.
+# Файл модели с таким типом upstream-сборка отвергает в gguf_init_from_reader
+# («tensor ... has invalid ggml type 142»), ещё до загрузки весов.
+PRISM_ONLY_TYPES = {142: "PQ2_0", 143: "PTQ1_0", 145: "PQ2_0M"}
+GGML_TYPE_NAMES = {41: "Q1_0", 42: "Q2_0", 43: "Q3_0"}
+GGML_TYPE_NAMES.update(PRISM_ONLY_TYPES)
+_PRISM_PROBE = {}                     # normcase(bin_dir) -> (время, True/False/None)
+
+
+def _file_has_bytes(path, marker, chunk=4 << 20):
+    """Есть ли байтовая метка в файле (читаем кусками, не тянем DLL в память целиком)."""
+    keep = len(marker)
+    try:
+        with open(path, "rb") as fh:
+            tail = b""
+            while True:
+                part = fh.read(chunk)
+                if not part:
+                    return False
+                if marker in tail + part:
+                    return True
+                tail = part[-keep:]
+    except OSError:
+        return False
+
+
+def llama_engine_supports_prism_types(bin_dir=""):
+    """Умеет ли установленная сборка llama.cpp типы PrismML (PQ2_0, ggml type 142)?
+
+    Проба по имени типа в библиотеке движка: ggml_type_name отдаёт литерал "PQ2_0"
+    из llm/ggml-библиотеки, поэтому он есть ровно в той сборке, которая тип знает
+    (в upstream b13146 его нет, в форке PrismML — есть). True/False, None — если
+    библиотек не нашли (тогда не блокируем: честно сказать нечего).
+    """
+    if not bin_dir:
+        candidates = []
+        try:
+            candidates.append(os.path.dirname(slate_platform.llama_server_path(HOME)))
+        except Exception:
+            pass
+        exe = str((APP.get("conf") or {}).get("engine_exe") or "")
+        if exe:
+            candidates.append(os.path.dirname(exe))
+        candidates.append(os.path.join(HOME, "bin"))
+        for cand in candidates:
+            if any(os.path.isfile(os.path.join(cand, n)) for n in
+                   ("llama.dll", "libllama.dylib", "libllama.so")):
+                bin_dir = cand
+                break
+        else:
+            bin_dir = candidates[0]
+    key = os.path.normcase(os.path.abspath(bin_dir))
+    hit = _PRISM_PROBE.get(key)
+    if hit and time.time() - hit[0] < 10:
+        return hit[1]
+    names = ("llama.dll", "ggml.dll", "ggml-base.dll", "libllama.dylib", "libllama.so",
+             "libggml-base.dylib", "libggml-base.so", "libggml.so")
+    found, verdict = False, False
+    for name in names:
+        p = os.path.join(bin_dir, name)
+        if not os.path.isfile(p):
+            continue
+        found = True
+        if _file_has_bytes(p, b"PQ2_0"):
+            verdict = True
+            break
+    value = verdict if found else None
+    _PRISM_PROBE[key] = (time.time(), value)
+    return value
+
+
+def _sibling_q2_0(path):
+    """Соседний файл той же модели в Q2_0 (его upstream-сборка читает)."""
+    folder, name = os.path.dirname(path), os.path.basename(path)
+    series = catalog.series_of(name)
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return ""
+    for other in names:
+        if other == name or not other.lower().endswith(".gguf"):
+            continue
+        if "Q2_0" not in other or "PQ2_0" in other or "PTQ1_0" in other:
+            continue
+        if series and catalog.series_of(other) != series:
+            continue
+        return other
+    return ""
+
+
+def unsupported_quant_problem(path=""):
+    """Причина отказа ДО запуска движка: тип квантования, которого нет в сборке. '' — можно грузить."""
+    try:
+        dtypes = set(getattr(Weights(path), "dtypes", ()) or ())
+    except Exception:
+        return ""
+    bad = sorted(t for t in dtypes if t in PRISM_ONLY_TYPES)
+    if not bad or llama_engine_supports_prism_types() is not False:
+        return ""
+    names = ", ".join("%s (ggml type %d)" % (PRISM_ONLY_TYPES[t], t) for t in bad)
+    msg = ("Модель не запущена: файл использует тип квантования %s, которого нет в установленном "
+           "llama.cpp. Такие файлы читает только сборка PrismML (форк llama.cpp) — установите её "
+           "в «Компонентах» или возьмите эту же модель в формате Q2_0." % names)
+    alt = _sibling_q2_0(path)
+    if alt:
+        msg += " Рядом уже есть файл, который эта сборка прочитает: %s." % alt
+    return msg
+
+
+_GGML_BAD_TYPE_RE = re.compile(r"invalid ggml type (\d+)", re.I)
+
+
+def _last_error_line(text):
+    """Самая содержательная строка лога llama-server (последняя с ошибкой)."""
+    rows = [r.strip() for r in str(text or "").splitlines() if r.strip()]
+    for row in reversed(rows):
+        if re.search(r"\b[EW]\b|\berror\b|\bfailed\b", row, re.I):
+            return re.sub(r"^\s*[\d.]+\s+[IWED]\s+\w+\s*[:\s]", "", row)[:300]
+    return rows[-1][:300] if rows else ""
+
+
+def explain_engine_failure(text=""):
+    """Понятная причина по логу llama-server; '' — если причина не опознана."""
+    s = str(text or "")
+    m = _GGML_BAD_TYPE_RE.search(s)
+    if m:
+        tid = int(m.group(1))
+        name = GGML_TYPE_NAMES.get(tid) or ("ggml type %d" % tid)
+        return ("llama.cpp не поддерживает тип квантования %s (ggml type %d): такой файл читает "
+                "только сборка PrismML (форк llama.cpp). Установите её в «Компонентах» или возьмите "
+                "эту же модель в формате Q2_0." % (name, tid))
+    low = s.lower()
+    if "out of memory" in low or "outofmemory" in low or "cudamalloc failed" in low:
+        return ("llama.cpp не смог выделить память под модель (VRAM/RAM): уменьшите число слоёв "
+                "на GPU, контекст или возьмите квантование поменьше.")
+    if "failed to load model" in low or "error loading model" in low:
+        line = _last_error_line(s)
+        return ("llama.cpp не смог загрузить модель%s. Частая причина — тип квантования или формат, "
+                "которого нет в этой сборке, либо повреждённый файл."
+                % (": " + line if line else ""))
+    return ""
+
+
+def read_engine_log(path, tail_bytes=64 << 10, lines=12):
+    """Последние строки лога движка (без чтения файла целиком)."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > tail_bytes:
+                fh.seek(size - tail_bytes)
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    rows = [ANSI.sub("", r).rstrip() for r in text.splitlines() if r.strip()]
+    return rows[-max(1, int(lines)):]
+
+
 def _model_load_problem(path, check_exists=False):
     """Return human-readable reason why path cannot be loaded as a runnable model, else ''."""
     path = str(path or "").strip()
@@ -2471,6 +2649,13 @@ def load_model(path, confirm=False):
     problem = _model_load_problem(target, check_exists=True)
     if problem:
         return {"ok": False, "error": problem, "path": target, "engine": plan.get("engine")}
+    # Несовместимое квантование: причина ДО старта движка (иначе 90 с ожидания и
+    # «движок не ответил»). Типы PrismML (PQ2_0 и т.п.) есть только в форке.
+    if plan.get("engine") == "llama.cpp":
+        quant = unsupported_quant_problem(target)
+        if quant:
+            return {"ok": False, "code": 400, "error": quant, "path": target,
+                    "engine": "llama.cpp", "status": "failed", "quant_unsupported": True}
 
     eng = plan["engine"]
     result = {"ok": False, "engine": eng, "model": target, "path": target,
@@ -2493,6 +2678,8 @@ def load_model(path, confirm=False):
                            "already": bool(res.get("already")),
                            "warnings": res.get("warnings") or plan.get("warnings") or [],
                            "error": res.get("error") or ""})
+            if res.get("engine_log_tail"):
+                result["engine_log_tail"] = res.get("engine_log_tail")
         if result["ok"]:
             result["status"] = "loaded"
         return result
@@ -2687,10 +2874,19 @@ def restart_engine(dry_run=False):
         return plan
     if cur and cur.get("pid"):
         plan["terminated_via"] = _terminate_pid(cur["pid"])
+    # Лог движка в файл (не DEVNULL): по нему видно причину отказа загрузки —
+    # несовместимый тип квантования, OOM, битый файл. Файл начинается заново.
+    log_path = os.path.join(HOME, "logs", "llama-server.out")
+    log_fh = None
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        log_fh = open(log_path, "wb")
+    except OSError:
+        log_fh = None
     popen_kwargs = {
         "cwd": HOME,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+        "stdout": log_fh if log_fh is not None else subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL,
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
@@ -2701,6 +2897,10 @@ def restart_engine(dry_run=False):
         plan["error"] = "Не удалось запустить движок: %s" % exc
         plan["ok"] = False
         return plan
+    finally:
+        if log_fh is not None:
+            log_fh.close()                            # процесс держит свою копию дескриптора
+    plan["log_path"] = log_path
     waited = 0.0
     status = ""
     while waited < 90:
@@ -2718,8 +2918,16 @@ def restart_engine(dry_run=False):
         time.sleep(1.0)
         waited += 1.0
     plan.update({"health": status, "waited_s": waited, "ok": bool(status)})
-    if not status and child.poll() is not None:
-        plan.setdefault("error", "llama-server завершился сразу после запуска (код %s)" % child.returncode)
+    if not status:
+        tail = read_engine_log(log_path)
+        if tail:
+            plan["engine_log_tail"] = tail
+        hint = explain_engine_failure("\n".join(tail))
+        if child.poll() is not None:
+            base = "llama-server завершился сразу после запуска (код %s)" % child.returncode
+        else:
+            base = "движок с этой моделью не ответил за 90 с"
+        plan["error"] = hint or base
     return plan
 
 def engine_pids_on(port):
@@ -2743,7 +2951,7 @@ def engine_pids_on(port):
 def stop_engine(dry_run=False):
     """Остановить движок, не трогая Slate: страница останется и покажет offline.
 
-    Это же действие выгружает модель из VRAM и RAM: в llama.cpp b13146 нет ни /load,
+    Это же действие выгружает модель из VRAM и RAM: в llama.cpp нет ни /load,
     ни /unload (README проекта, проверено на живом сервере - 404), поэтому «выгрузить
     модель» и «остановить движок» - одна и та же операция."""
     port = APP["conf"]["upstream_port"]
@@ -2898,6 +3106,8 @@ def switch_model(path):
             plan["ok"] = bool(start_res.get("ok"))
             if not plan["ok"]:
                 plan["error"] = start_res.get("error") or "движок с этой моделью не ответил за 90 с"
+                if start_res.get("engine_log_tail"):
+                    plan["engine_log_tail"] = start_res.get("engine_log_tail")
             return plan
         # Источник запуска указывает на другую модель: полный switch ниже
         # (apply_bat + draft/профиль), чтобы запустилась именно выбранная.
@@ -2942,6 +3152,8 @@ def switch_model(path):
     plan["ok"] = bool(start_res.get("ok"))
     if not plan["ok"]:
         plan["error"] = start_res.get("error") or "движок с новой моделью не ответил за 90 с"
+        if start_res.get("engine_log_tail"):
+            plan["engine_log_tail"] = start_res.get("engine_log_tail")
     return plan
 
 
@@ -4147,7 +4359,7 @@ class Handler(BaseHTTPRequestHandler):
             if not confirm:
                 return self._json({"error": {"message": "confirm required"}}, 400)
             res = load_model(obj.get("path") or "", confirm=True)
-            code = 200 if res.get("ok") else 409
+            code = 200 if res.get("ok") else int(res.get("code") or 409)
             err = str(res.get("error") or "")
             if not res.get("ok") and ("not found" in err.lower() or "unsupported" in err.lower() or "empty" in err.lower() or "auxiliary" in err.lower()):
                 code = 400
@@ -4177,7 +4389,7 @@ class Handler(BaseHTTPRequestHandler):
             if not confirm:
                 return self._json({"error": {"message": "confirm required"}}, 400)
             res = load_model(obj.get("path") or "", confirm=True)
-            code = 200 if res.get("ok") else 409
+            code = 200 if res.get("ok") else int(res.get("code") or 409)
             err = str(res.get("error") or "")
             if not res.get("ok") and ("not found" in err.lower() or "unsupported" in err.lower() or "empty" in err.lower() or "auxiliary" in err.lower()):
                 code = 400

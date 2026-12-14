@@ -56,9 +56,13 @@ DMG **не подписан и не нотаризован** (Apple Developer ID
 
 ## Архитектура: arm64 vs x64
 
-- `arm64` (Apple Silicon) — `llama-b13146-bin-macos-arm64.tar.gz`, Metal.
-- `x64` (Intel) — `llama-b13146-bin-macos-x64.tar.gz`; pin выбирается по
+- `arm64` (Apple Silicon) — `llama-prism-b12368-cefef7c-bin-macos-arm64.tar.gz`, Metal.
+- `x64` (Intel) — `llama-prism-b12368-cefef7c-bin-macos-x64.tar.gz`; pin выбирается по
   `uname -m`, ставится только один вариант.
+
+Сборка — форк PrismML (`PrismML-Eng/llama.cpp`): только он читает `PQ2_0`/`PTQ1_0`
+(ggml type 142/143) — квантования моделей Ternary-Bonsai 2/2.5. Upstream llama.cpp
+такие файлы отвергает; Metal-ядра этих типов тоже есть только в форке.
 
 Strata control для mac существует **только под arm64** (в релизе v0.2.30 нет
 `macos-x86_64`-ассета). На Intel Mac панель и llama.cpp работают, а Strata-

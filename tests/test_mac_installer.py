@@ -54,10 +54,10 @@ def test_pins_mac_schema_sha_and_arch():
     llama = {a["arch"]: a for a in data["llama"]["artifacts"]}
     assert set(llama) == {"arm64", "x64"}, llama
     assert llama["arm64"]["sha256"] == \
-        "e00958feecabd205a904fe6a3bab7083ec39bd47ee2915cb926d810cda1f8c32"
-    assert llama["arm64"]["bytes"] == 17276688
+        "374fed1bdc94e078476e3c4eb9d83a2747cec2c132e591d41292141a8da80a6f"
+    assert llama["arm64"]["bytes"] == 13241355
     assert llama["x64"]["sha256"] == \
-        "d55d0dcdec3bc1ae737c3f37cfd5c715173a4d2b69cc09ae111c39359f376fe1"
+        "71d60489bc97b4ccd8a6da9d705997383235a863693f7c14966824088395702b"
     py = {a["arch"]: a for a in data["python"]["artifacts"]}
     assert set(py) == {"arm64", "x64"}, py
     assert "aarch64-apple-darwin" in py["arm64"]["file"], py["arm64"]

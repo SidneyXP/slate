@@ -74,7 +74,7 @@ def test_fallback_pins_mirror_installer_pins():
         real = PINS[comp]
         assert fallback["version"] == real["version"], comp
         assert fallback["artifacts"] == real["artifacts"], comp
-        for key in ("cuda", "engine", "optional"):
+        for key in ("cuda", "engine", "optional", "repo"):
             assert fallback.get(key) == real.get(key), (comp, key)
 
 
@@ -124,6 +124,10 @@ def test_version_compare_builds_semver_and_python_build():
     assert components.compare_versions("3.13.18", "3.13.18+20261211") == 0
     assert components.compare_versions("мусор", "b13146") is None
     assert components.compare_versions("1.0.0", "2.0.0") == -1
+    # тег форка PrismML сравнивается по номеру сборки (установленный печатает build NNNNN)
+    assert components.compare_versions("prism-b12368-cefef7c", "b12368") == 0
+    assert components.compare_versions("prism-b12368-cefef7c", "b12300") == 1
+    assert components.compare_versions("prism-b12368-cefef7c", "prism-b12368-cefef7c") == 0
 
 
 def test_component_status_values():
@@ -323,7 +327,7 @@ def test_latest_github_and_digest():
                "size": 5, "digest": ""}]
 
     def fake(url):
-        if "ggml-org/llama.cpp" in url:
+        if "llama.cpp" in url:
             return {"tag_name": "b13200", "assets": assets}
         if "python-build-standalone" in url:
             return {"tag_name": "20261212", "assets": [

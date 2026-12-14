@@ -178,6 +178,25 @@ def test_llama_latest_artifacts_cudart_follows_chosen_build():
     assert [a["name"] for a in arts] == [main12["name"], cud12["name"]], arts
 
 
+def test_llama_latest_comes_from_pinned_repo():
+    """Обновление идёт из репозитория пина: форк PrismML, а не upstream.
+
+    Иначе «обновить» поставило бы сборку ggml-org, которая не читает PQ2_0.
+    """
+    urls = []
+
+    def fake(url):
+        urls.append(url)
+        return {"tag_name": "prism-b12400-abcdef1", "assets": list(LLAMA_ASSETS)}
+
+    with _Attr("_get_json", fake):
+        got = components.check_latest("llama")
+    assert got["version"] == "prism-b12400-abcdef1", got
+    assert urls and "PrismML-Eng/llama.cpp" in urls[0], urls
+    assert components.llama_repo(str(ROOT)) == "PrismML-Eng/llama.cpp"
+    assert components.parse_version("prism-b12400-abcdef1") == ("llama", 12400, "")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

@@ -9,20 +9,22 @@
     }]
   },
   "llama": {
-    "version": "b13146",
-    "cuda": "13.5",
+    "version": "prism-b12368-cefef7c",
+    "repo": "PrismML-Eng/llama.cpp",
+    "_flavor": "Форк PrismML, а не upstream ggml-org: только он читает PQ2_0/PTQ1_0/PQ2_0M (ggml type 142/143/145) — квантования моделей Ternary-Bonsai 2/2.5. Upstream llama.cpp знает типы 0..43 и такие файлы отвергает («invalid ggml type 142», см. ggml-org/llama.cpp#29058: PQ2_0 ещё не влит). Проверка обновлений берёт релизы из llama.repo, поэтому «latest» — тоже форк.",
+    "cuda": "13.3",
     "artifacts": [
-      {"file": "llama-b13146-bin-win-cuda-13.5-x64.zip",
-       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-win-cuda-13.5-x64.zip",
-       "sha256": "131525629ffb25a675002e8a106d2e7f5225c74eae80a2e696d8fde6991e8b3b",
+      {"file": "llama-prism-b12368-cefef7c-bin-win-cuda-13.3-x64.zip",
+       "url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12368-cefef7c/llama-prism-b12368-cefef7c-bin-win-cuda-13.3-x64.zip",
+       "sha256": "af5faf2aa4aa70be05882c9dd90d915730688ca4f4268c7d3374284eebe3068b",
        "extract": "bin/"},
-      {"file": "cudart-llama-bin-win-cuda-13.5-x64.zip",
-       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/cudart-llama-bin-win-cuda-13.5-x64.zip",
-       "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+      {"file": "cudart-llama-bin-win-cuda-13.3-x64.zip",
+       "url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12368-cefef7c/cudart-llama-bin-win-cuda-13.3-x64.zip",
+       "sha256": "1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b854808d03e",
        "extract": "bin/"},
-      {"file": "llama-b13146-bin-win-cpu-x64.zip",
-       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-win-cpu-x64.zip",
-       "sha256": "8664888616ebdfbccf2c0bc0f41506631c36eaff766e220deaf40a5d8a28cdc8",
+      {"file": "llama-prism-b12368-cefef7c-bin-win-cpu-x64.zip",
+       "url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12368-cefef7c/llama-prism-b12368-cefef7c-bin-win-cpu-x64.zip",
+       "sha256": "5d2ce39f4c14c3f14a4a30450e268e1e72c199631c5fbc1dc5456c1bc270a363",
        "extract": "bin/", "cpu_fallback": true}
     ]
   },

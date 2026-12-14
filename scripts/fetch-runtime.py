@@ -183,7 +183,7 @@ def extract_archive(src, dest):
 def payload_root(directory):
     """Единственная верхняя папка архива -> она; иначе сам каталог распаковки.
 
-    Спускаемся только в «корень дистрибутива» (llama-b13146/, python/,
+    Спускаемся только в «корень дистрибутива» (llama-prism-b12368-cefef7c/, python/,
     strata-control-.../). Каталоги-разделы (bin/, lib/, share/) — уже корень:
     иначе bin/strata превратился бы в tools/strata/strata.
     """

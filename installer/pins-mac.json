@@ -5,22 +5,24 @@
   "_arch": "arm64 — Apple Silicon (Metal); x64 — Intel Mac. У Strata x64-ассета в релизе нет: control вендора для mac существует только под arm64.",
   "_digests": "SHA256 сняты с release-ассетов GitHub (digest из API) и сверены с SHA256SUMS.txt релиза Strata; скачивание в fetch-runtime.py всегда проверяет байты.",
   "llama": {
-    "version": "b13146",
+    "version": "prism-b12368-cefef7c",
+    "repo": "PrismML-Eng/llama.cpp",
+    "_flavor": "Форк PrismML (как и Windows-пин): он читает PQ2_0/PTQ1_0 (ggml type 142/143); upstream таких типов не знает. Metal-ядра PQ2_0/PTQ1_0 есть только в форке.",
     "artifacts": [
       {
         "arch": "arm64",
-        "file": "llama-b13146-bin-macos-arm64.tar.gz",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-macos-arm64.tar.gz",
-        "sha256": "e00958feecabd205a904fe6a3bab7083ec39bd47ee2915cb926d810cda1f8c32",
-        "bytes": 17276688,
+        "file": "llama-prism-b12368-cefef7c-bin-macos-arm64.tar.gz",
+        "url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12368-cefef7c/llama-prism-b12368-cefef7c-bin-macos-arm64.tar.gz",
+        "sha256": "374fed1bdc94e078476e3c4eb9d83a2747cec2c132e591d41292141a8da80a6f",
+        "bytes": 13241355,
         "extract": "bin/"
       },
       {
         "arch": "x64",
-        "file": "llama-b13146-bin-macos-x64.tar.gz",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-macos-x64.tar.gz",
-        "sha256": "d55d0dcdec3bc1ae737c3f37cfd5c715173a4d2b69cc09ae111c39359f376fe1",
-        "bytes": 12859943,
+        "file": "llama-prism-b12368-cefef7c-bin-macos-x64.tar.gz",
+        "url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12368-cefef7c/llama-prism-b12368-cefef7c-bin-macos-x64.tar.gz",
+        "sha256": "71d60489bc97b4ccd8a6da9d705997383235a863693f7c14966824088395702b",
+        "bytes": 12647600,
         "extract": "bin/"
       }
     ]
