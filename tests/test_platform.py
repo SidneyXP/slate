@@ -102,13 +102,21 @@ def test_find_exe_prefers_bin_and_accepts_extensionless():
 
 def test_llama_exe_and_python_paths_per_platform():
     with tempfile.TemporaryDirectory(prefix="slate-plat-paths-") as tmp:
-        assert slate_platform.exe_name("llama-server") == "llama-server.exe"
+        with platform("nt"):
+            assert slate_platform.exe_name("llama-server") == "llama-server.exe"
+            assert slate_platform.llama_server_path(tmp) == os.path.join(
+                tmp, "bin", "llama-server.exe")
+            exe = Path(tmp) / "bin" / "llama-server.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"fake")
+            assert components.probe_llama(home=tmp)["exe"] == str(exe)
+            assert os.path.join(tmp, "runtime", "python", "python.exe") \
+                in components.python_candidates(tmp)
         with platform("darwin"):
             assert slate_platform.exe_name("llama-server") == "llama-server"
             assert slate_platform.llama_server_path(tmp) == os.path.join(
                 tmp, "bin", "llama-server")
             exe = Path(tmp) / "bin" / "llama-server"
-            exe.parent.mkdir(parents=True)
             exe.write_bytes(b"fake")
             got = components.probe_llama(home=tmp)
             assert got["installed"] is True and got["exe"] == str(exe), got
@@ -116,15 +124,6 @@ def test_llama_exe_and_python_paths_per_platform():
             py = Path(tmp) / "runtime" / "python" / "bin" / "python3"
             assert str(py) in components.python_candidates(tmp), \
                 components.python_candidates(tmp)
-        with platform("nt"):
-            assert slate_platform.exe_name("llama-server") == "llama-server.exe"
-            assert slate_platform.llama_server_path(tmp) == os.path.join(
-                tmp, "bin", "llama-server.exe")
-            exe = Path(tmp) / "bin" / "llama-server.exe"
-            exe.write_bytes(b"fake")
-            assert components.probe_llama(home=tmp)["exe"] == str(exe)
-            assert os.path.join(tmp, "runtime", "python", "python.exe") \
-                in components.python_candidates(tmp)
 
 
 def test_slate_conf_engine_exe_is_platform_aware():
@@ -147,10 +146,13 @@ def test_slate_conf_engine_exe_is_platform_aware():
 
 def test_cuda_row_windows_only_and_metal_note_elsewhere():
     with tempfile.TemporaryDirectory(prefix="slate-plat-cuda-") as tmp:
-        rows = {x["id"]: x for x in components.list_components(home=tmp)["components"]}
-        assert "cuda" in rows and "cuda" in components.BY_ID, "Windows: CUDA-строка на месте"
-        assert components.BY_ID["cuda"]["engine"] is True
-        assert "cuda" in components.ENGINE_COMPONENTS
+        with platform("nt"):
+            rows = {x["id"]: x for x in components.list_components(home=tmp)["components"]}
+            assert "cuda" in rows and "cuda" in components.BY_ID, \
+                "Windows: CUDA-строка на месте"
+            assert components.BY_ID["cuda"]["engine"] is True
+            assert "cuda" in components.ENGINE_COMPONENTS
+            assert "platform" not in rows
 
         with platform("darwin"):
             assert "cuda" not in components.BY_ID

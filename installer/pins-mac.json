@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "platform": "macos",
+  "_source_of_truth": "macOS: этот файл (installer/pins-mac.json) — единственный источник пинов для installer/mac/install.command и scripts/fetch-runtime.py. Windows остаётся на installer/pins.json (fetch-runtime.ps1, Inno Setup). Один компонент — один файл пинов, смешивать нельзя: Windows-установщик качает все артефакты из pins.json.",
+  "_arch": "arm64 — Apple Silicon (Metal); x64 — Intel Mac. У Strata x64-ассета в релизе нет: control вендора для mac существует только под arm64.",
+  "_digests": "SHA256 сняты с release-ассетов GitHub (digest из API) и сверены с SHA256SUMS.txt релиза Strata; скачивание в fetch-runtime.py всегда проверяет байты.",
+  "llama": {
+    "version": "b13146",
+    "artifacts": [
+      {
+        "arch": "arm64",
+        "file": "llama-b13146-bin-macos-arm64.tar.gz",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-macos-arm64.tar.gz",
+        "sha256": "e00958feecabd205a904fe6a3bab7083ec39bd47ee2915cb926d810cda1f8c32",
+        "bytes": 17276688,
+        "extract": "bin/"
+      },
+      {
+        "arch": "x64",
+        "file": "llama-b13146-bin-macos-x64.tar.gz",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13146/llama-b13146-bin-macos-x64.tar.gz",
+        "sha256": "d55d0dcdec3bc1ae737c3f37cfd5c715173a4d2b69cc09ae111c39359f376fe1",
+        "bytes": 12859943,
+        "extract": "bin/"
+      }
+    ]
+  },
+  "python": {
+    "version": "3.13.18+20261211",
+    "artifacts": [
+      {
+        "arch": "arm64",
+        "file": "cpython-3.13.18+20261211-aarch64-apple-darwin-install_only.tar.gz",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-aarch64-apple-darwin-install_only.tar.gz",
+        "sha256": "137a78fae17e63f1e099bb4efb721bcdd71325ad56bb2d548611a641e794f26f",
+        "bytes": 23069637,
+        "extract": "runtime/python/"
+      },
+      {
+        "arch": "x64",
+        "file": "cpython-3.13.18+20261211-x86_64-apple-darwin-install_only.tar.gz",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-x86_64-apple-darwin-install_only.tar.gz",
+        "sha256": "12948b9d71fc1e7818bb5087dd17a0a04fd8e293eab2d9a6603ad97c557c1430",
+        "bytes": 22598742,
+        "extract": "runtime/python/"
+      }
+    ]
+  },
+  "strata": {
+    "version": "0.2.30",
+    "engine": "0.1.77",
+    "optional": true,
+    "_mac_lag": "mac-ревизия control отстаёт от Windows: в релизе v0.2.30 лежит strata-control-0.1.77-macos-arm64.tar.gz, тогда как Windows-ассет — 0.1.79 (контрол отстаёт на 2 ревизии). Пин фиксирует реальные байты релиза; обновлять вместе с Windows-пином, когда вендор выпустит mac 0.1.79+.",
+    "_engine": "Движок Metal Strata тянет сам из своего подписанного feed (strata-feed.json + .sig) — в DMG/пине его нет; control-бандл лишь точка входа.",
+    "artifacts": [
+      {
+        "arch": "arm64",
+        "file": "strata-control-0.1.77-macos-arm64.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-control-0.1.77-macos-arm64.tar.gz",
+        "sha256": "0bc5d71cad5a5a1ec324878bb16538413d9d5725e549c46a070baafdb90f7566",
+        "bytes": 43839840,
+        "extract": "tools/strata/"
+      }
+    ]
+  }
+}
