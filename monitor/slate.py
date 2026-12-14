@@ -3402,6 +3402,104 @@ def _hf_budget_left():
         _HF_BUDGET["start"], _HF_BUDGET["used"] = now, 0
     return max(0, _HF_LIMIT - _HF_BUDGET["used"])
 
+
+def _annot_cached(repo, now=None):
+    """Готовая строка разбора из кэша, если она свежее TTL."""
+    hit = _ANNOT_CACHE.get(repo)
+    if hit and (now or time.time()) - hit[0] < _ANNOT_TTL:
+        return hit[1]
+    return None
+
+
+def _fit_verdict(groups, vram, ram):
+    """Вердикт «влезает» по группам квантов: (vram|fit|mmap|big|none, лучшая группа).
+
+    Один критерий на бейджи /api/catalog/annotate, топ /api/catalog/candidates и
+    фильтр окна каталога: иначе фильтр и бейдж на карточке говорят разное.
+    """
+    in_vram, in_ram = None, None
+    for g in groups or []:                 # группы идут от крупной к мелкой
+        total = g.get("total_size") or 0
+        kv = catalog.kv_estimate(total)
+        kind, text, tone = catalog.fit_hint(total, vram, ram, kv)
+        g["fit"] = [kind, text, tone]
+        if tone == "ok" and in_vram is None:
+            in_vram = g
+        if tone == "warn" and kind == "ram" and in_ram is None:
+            in_ram = g
+    best = in_vram or in_ram or ((groups or [None])[-1])
+    if best is None:
+        return "none", None
+    kind, text, tone = best["fit"]
+    return ("vram" if tone == "ok" else
+            "fit" if kind == "ram" else
+            "mmap" if kind == "mmap" else "big"), best
+
+
+def _annotate_rows(repos, gi):
+    """Детали HF по пачке репозиториев -> строки каталога (кэш 30 мин, 4 потока).
+
+    Строки те же, что отдаёт /api/catalog/annotate, и кладутся в _ANNOT_CACHE:
+    фильтр окна каталога и разбор на клиенте не удваивают запросы к Hugging Face.
+    """
+    import concurrent.futures
+
+    def one_repo(repo):
+        row = {"id": repo, "downloads": 0, "created_at": "", "verdict": "none", "best": None,
+               "quants": 0, "error": "", "pipeline": "", "license": "", "gated": False}
+        try:
+            d = catalog.detail(repo)
+        except Exception as exc:
+            row["error"] = "%s: %s" % (exc.__class__.__name__, exc)
+            return row
+        groups = d.get("groups") or []
+        verdict, best = _fit_verdict(groups, gi["vram_bytes"], gi["ram_bytes"])
+        if best is not None:
+            row["best"] = {"series": best["series"], "quant": best["quant"],
+                           "size": best["total_size"], "fit": best["fit"]}
+            row["verdict"] = verdict
+        row["quants"] = len(groups)
+        row["pipeline"] = d.get("pipeline") or ""
+        row["license"] = d.get("license") or ""
+        row["gated"] = bool(d.get("gated"))
+        # движки репозитория для бейджей на карточке: llama.cpp / strata, [] = компаньон
+        row["engines"] = list(d.get("engines") or [])
+        row["downloads"] = d.get("downloads") or 0
+        row["created_at"] = d.get("created_at") or ""
+        # краткое описание из того, что HF отдаёт вместе с файлами
+        arch = d.get("arch") or ""
+        ctx = d.get("context_length") or 0
+        parts = []
+        if arch:
+            parts.append(str(arch))
+        if ctx:
+            parts.append("ctx %sK" % (ctx // 1024 if ctx >= 1024 else ctx))
+        if row["license"]:
+            parts.append(row["license"])
+        n = len(groups)
+        if not n:
+            parts.append("кванты не найдены")
+        else:
+            word = ("квант" if n % 10 == 1 and n % 100 != 11 else
+                    "кванта" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "квантов")
+            parts.append("%d %s" % (n, word))
+        row["summary"] = " · ".join(parts)
+        row["arch"] = arch
+        row["ctx"] = ctx
+        row["quants_word"] = ("квант" if n % 10 == 1 and n % 100 != 11 else
+                              "кванта" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "квантов") if n else ""
+        return row
+
+    rows = []
+    if repos:
+        now = time.time()
+        _HF_BUDGET["used"] += len(repos)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for row in pool.map(one_repo, repos):
+                _ANNOT_CACHE[row["id"]] = (now, row)
+                rows.append(row)
+    return rows
+
 APP = {}
 
 
@@ -4219,6 +4317,12 @@ class Handler(BaseHTTPRequestHandler):
 
         Так листать можно быстро: HF отдаёт до 1000 моделей за запрос, разбор квантов
         (тяжёлый) делает отдельный /api/catalog/annotate пачками.
+
+        fit=vram,fit,... - фильтры памяти из мастера. Их нельзя применять к уже
+        нарезанной странице: в популярной десятке машин подходит лишь часть, и
+        выдача выглядит «пустой», хотя подходящих моделей много. Поэтому с fit
+        страница = size ПОДХОДЯЩИХ репозиториев: смотрим глубже окна (до scan_cap
+        кандидатов), разбор кэшируется и переиспользуется клиентским annotate.
         """
         def one(name, dflt):
             return (q.get(name) or [dflt])[0]
@@ -4230,6 +4334,34 @@ class Handler(BaseHTTPRequestHandler):
         need = size * (page + 1)
         items, cursor, guard = [], one("cursor", ""), 0
         sort = one("sort", "downloads")
+        fits = {t for t in str(one("fit", "")).split(",") if t in ("vram", "fit", "mmap", "big")}
+        gi = machine_info() if fits else {}
+        if fits and not (gi.get("vram_bytes") or gi.get("ram_bytes")):
+            fits = set()                    # ТТХ не замерены: фильтровать не по чему
+        scanned = 0
+        # сколько кандидатов разбираем, чтобы набрать need подходящих (пропорционально
+        # странице: 10 -> 60, 100 -> 250); потолок держит разбор в бюджете HF
+        scan_cap = min(600, max(60, int(size * 2.5)) * (page + 1)) if fits else 0
+
+        def fit_matches(part):
+            """Оставить репозитории, чей лучший квант попадает в выбранные тиры."""
+            now = time.time()
+            rows, todo = {}, []
+            for it in part:
+                repo = it.get("id") or ""
+                hit = _annot_cached(repo, now)
+                if hit is not None:
+                    rows[repo] = hit
+                elif catalog.valid_repo(repo):
+                    todo.append(repo)
+            spare = _hf_budget_left()
+            if len(todo) > spare:
+                todo = todo[:spare]         # не разобрали - в выдачу не берём
+            for row in _annotate_rows(todo, gi):
+                rows[row["id"]] = row
+            return [it for it in part
+                    if (rows.get(it.get("id") or "") or {}).get("verdict") in fits]
+
         if sort == "trend":
             # «тренды» = вышедшие за 30 дней, отсортированные по загрузкам.
             # Берём свежие (sort=createdAt), пока не уйдём за границу 30 дней.
@@ -4258,41 +4390,62 @@ class Handler(BaseHTTPRequestHandler):
                     break
             fresh = [i for i in fresh if ts(i.get("created_at")) >= cutoff]
             fresh.sort(key=lambda i: -(i.get("downloads") or 0))
+            total = len(fresh)
+            if fits:
+                picked = []
+                for i in range(0, len(fresh), 40):
+                    chunk = fresh[i:i + 40]
+                    picked += fit_matches(chunk)
+                    scanned += len(chunk)
+                    if len(picked) >= need or scanned >= scan_cap:
+                        break
+                fresh = picked
             window = fresh[page * size:(page + 1) * size]
             return self._json({
-                "page": page, "size": size, "has_next": len(fresh) > (page + 1) * size,
+                "page": page, "size": size,
+                "has_next": (len(fresh) > (page + 1) * size
+                             or (bool(fits) and scanned >= scan_cap and total > scanned)),
                 "items": [{"id": i.get("id"), "downloads": i.get("downloads") or 0,
                            "created_at": i.get("created_at") or "",
                            "pipeline": i.get("pipeline") or "",
                            "license": i.get("license") or "",
                            "likes": i.get("likes") or 0} for i in window]})
         while len(items) < need and guard < 20:
+            want = (need - len(items)) if not fits else min(100, max(size, 10), scan_cap - scanned)
+            if want <= 0:
+                break                       # разобрали потолок кандидатов за один запрос
             try:
                 res = catalog.search(q=one("q", ""), pipeline=one("pipeline", "text-generation"),
                                      sort=one("sort", "downloads"), cursor=cursor,
-                                     limit=min(1000, need - len(items)), gguf_only=True)
+                                     limit=min(1000, want), gguf_only=True)
             except Exception as exc:
                 return self._json({"error": {"message": "Hugging Face: %s: %s"
                                              % (exc.__class__.__name__, exc), "code": 502}}, 502)
             part = res.get("items") or []
-            items += part
             cursor = res.get("next_cursor") or ""
             guard += 1
+            if fits:
+                items += fit_matches(part)   # фильтр ДО нарезки страницы
+                scanned += len(part)
+            else:
+                items += part
             if not part or not cursor:
                 break
         window = items[page * size:(page + 1) * size]
-        return self._json({
-            "page": page, "size": size,
-            "has_next": len(items) > (page + 1) * size or bool(cursor),
-            "items": [{"id": i.get("id"), "downloads": i.get("downloads") or 0,
-                       "created_at": i.get("created_at") or "",
-                       "pipeline": i.get("pipeline") or "",
-                       "license": i.get("license") or "",
-                       "likes": i.get("likes") or 0} for i in window]})
+        out = {"page": page, "size": size,
+               "has_next": len(items) > (page + 1) * size or bool(cursor),
+               "items": [{"id": i.get("id"), "downloads": i.get("downloads") or 0,
+                          "created_at": i.get("created_at") or "",
+                          "pipeline": i.get("pipeline") or "",
+                          "license": i.get("license") or "",
+                          "likes": i.get("likes") or 0} for i in window]}
+        if fits:
+            out["scanned"] = scanned
+            out["matched"] = len(items)
+        return self._json(out)
 
     def api_catalog_annotate(self, body):
         """Разобрать пачку репозиториев: лучший квант под эту машину + вердикт."""
-        import concurrent.futures
         obj = self._body_json(body)
         if obj is None:
             return self._json({"error": {"message": "bad json"}}, 400)
@@ -4302,9 +4455,9 @@ class Handler(BaseHTTPRequestHandler):
         out = []
         todo = []
         for repo in repos:
-            hit = _ANNOT_CACHE.get(repo)
-            if hit and now - hit[0] < _ANNOT_TTL:
-                out.append(hit[1])
+            hit = _annot_cached(repo, now)
+            if hit is not None:
+                out.append(hit)
             else:
                 todo.append(repo)
 
@@ -4317,71 +4470,7 @@ class Handler(BaseHTTPRequestHandler):
                             "error": "лимит Hugging Face: 500 запросов за 5 минут"})
             todo = todo[:spare]
 
-        def one_repo(repo):
-            row = {"id": repo, "downloads": 0, "created_at": "", "verdict": "none", "best": None,
-                   "quants": 0, "error": "", "pipeline": "", "license": "", "gated": False}
-            try:
-                d = catalog.detail(repo)
-            except Exception as exc:
-                row["error"] = "%s: %s" % (exc.__class__.__name__, exc)
-                return row
-            groups = d.get("groups") or []
-            in_vram, in_ram = None, None
-            for g in groups:
-                kv = catalog.kv_estimate(g["total_size"])
-                kind, text, tone = catalog.fit_hint(g["total_size"], gi["vram_bytes"],
-                                                    gi["ram_bytes"], kv)
-                g["fit"] = [kind, text, tone]
-                if tone == "ok" and in_vram is None:
-                    in_vram = g
-                if tone == "warn" and kind == "ram" and in_ram is None:
-                    in_ram = g
-            best = in_vram or in_ram or (groups[-1] if groups else None)
-            if best is not None:
-                kind, text, tone = best["fit"]
-                row["best"] = {"series": best["series"], "quant": best["quant"],
-                               "size": best["total_size"], "fit": best["fit"]}
-                row["verdict"] = ("vram" if tone == "ok" else
-                                  "fit" if kind == "ram" else
-                                  "mmap" if kind == "mmap" else "big")
-            row["quants"] = len(groups)
-            row["pipeline"] = d.get("pipeline") or ""
-            row["license"] = d.get("license") or ""
-            row["gated"] = bool(d.get("gated"))
-            # движки репозитория для бейджей на карточке: llama.cpp / strata, [] = компаньон
-            row["engines"] = list(d.get("engines") or [])
-            row["downloads"] = d.get("downloads") or 0
-            row["created_at"] = d.get("created_at") or ""
-            # краткое описание из того, что HF отдаёт вместе с файлами
-            arch = d.get("arch") or ""
-            ctx = d.get("context_length") or 0
-            parts = []
-            if arch:
-                parts.append(str(arch))
-            if ctx:
-                parts.append("ctx %sK" % (ctx // 1024 if ctx >= 1024 else ctx))
-            if row["license"]:
-                parts.append(row["license"])
-            n = len(groups)
-            if not n:
-                parts.append("кванты не найдены")
-            else:
-                word = ("квант" if n % 10 == 1 and n % 100 != 11 else
-                        "кванта" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "квантов")
-                parts.append("%d %s" % (n, word))
-            row["summary"] = " · ".join(parts)
-            row["arch"] = arch
-            row["ctx"] = ctx
-            row["quants_word"] = ("квант" if n % 10 == 1 and n % 100 != 11 else
-                                  "кванта" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "квантов") if n else ""
-            return row
-
-        if todo:
-            _HF_BUDGET["used"] += len(todo)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                for row in pool.map(one_repo, todo):
-                    _ANNOT_CACHE[row["id"]] = (now, row)
-                    out.append(row)
+        out += _annotate_rows(todo, gi)
         return self._json({"items": out})
 
     def api_catalog_candidates(self, q):
@@ -4424,33 +4513,13 @@ class Handler(BaseHTTPRequestHandler):
                 row["error"] = "%s: %s" % (exc.__class__.__name__, exc)
                 return row
             groups = d.get("groups") or []
-            in_vram, in_ram = None, None
-            for g in groups:                       # группы уже отсортированы по размеру вниз
-                kv = catalog.kv_estimate(g["total_size"])
-                kind, text, tone = catalog.fit_hint(g["total_size"], gi["vram_bytes"],
-                                                    gi["ram_bytes"], kv)
-                g["fit"] = [kind, text, tone]
-                if tone == "ok" and in_vram is None:
-                    in_vram = g
-                if tone == "warn" and kind == "ram" and in_ram is None:
-                    in_ram = g
             # приоритет: самый крупный, что целиком в VRAM; иначе самый крупный, что влезает
             # в VRAM+RAM; иначе самый маленький с пометкой «только mmap»
-            best = in_vram or in_ram
-            if best is None and groups:
-                best = groups[-1]
+            verdict, best = _fit_verdict(groups, gi["vram_bytes"], gi["ram_bytes"])
             if best is not None:
-                kind, text, tone = best["fit"]
                 row["best"] = {"series": best["series"], "quant": best["quant"],
                                "size": best["total_size"], "fit": best["fit"]}
-                if tone == "ok":
-                    row["verdict"] = "vram"
-                elif tone == "warn" and kind == "ram":
-                    row["verdict"] = "fit"
-                elif kind == "mmap":
-                    row["verdict"] = "mmap"
-                else:
-                    row["verdict"] = "big"
+                row["verdict"] = verdict
             row["quants"] = len(groups)
             row["context_length"] = d.get("context_length") or 0
             return row

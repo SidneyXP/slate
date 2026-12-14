@@ -148,7 +148,8 @@ $("#local-picks").addEventListener("click", e => {
 
 /* ---- каталог Hugging Face: окно по популярности/новизне + догрузка квантов пачками ---- */
 const RW = { ids: [], meta: new Map(), annot: new Map(), page: 0, size: 10, hasNext: false,
-             sort: "downloads", dir: -1, q: "", loading: false, done: 0, total: 0, run: 0, openRepo: "" };
+             sort: "downloads", dir: -1, q: "", loading: false, done: 0, total: 0, run: 0, openRepo: "",
+             scanned: 0, matched: 0 };
 
 const FIT_TIER = { vram: 0, fit: 1, mmap: 2, big: 3 };
 const FIT_LABEL = { vram: ["ok", "влезает в VRAM"], fit: ["ok", "влезает (VRAM+RAM)"],
@@ -218,7 +219,8 @@ function renderRemote() {
 function text_page() {
   const info = $("#rpage-info");
   if (!info) return;
-  const total = RW.loading ? `${RW.done}/${RW.total}` : `${RW.ids.length}`;
+  const total = RW.loading ? `${RW.done}/${RW.total}`
+    : (RW.scanned ? `${RW.ids.length} из ${RW.scanned} проверенных` : `${RW.ids.length}`);
   info.textContent = `стр. ${RW.page + 1} · ${total}`;
   $("#rprev").disabled = RW.page === 0;
   $("#rnext").disabled = !RW.hasNext;
@@ -256,12 +258,19 @@ async function loadWindow() {
                                    page: String(RW.page),
                                    sort: RW.sort === "trend" ? "trend"
                                        : RW.sort === "new" ? "createdAt" : "downloads" });
+    // Фильтр памяти считает сервер: страница = size ПОДХОДЯЩИХ репозиториев, а не
+    // первые size популярных, из которых потом отсеивается почти всё. Когда включены
+    // все тиры, фильтровать нечего - лишний разбор HF не нужен.
+    const fits = [...document.querySelectorAll("#rfilters input[data-fit]:checked")].map(i => i.dataset.fit);
+    if (fits.length < 4) p.set("fit", fits.join(","));
     const d = await apiJson("api/catalog/window?" + p.toString());
     if (run !== RW.run) return;
     RW.ids = (d.items || []).map(i => i.id);
     RW.meta = new Map((d.items || []).map(i => [i.id, i]));
     RW.hasNext = !!d.has_next;
     RW.total = RW.ids.length;
+    RW.scanned = d.scanned || 0;
+    RW.matched = d.matched || 0;
     if (!RW.ids.length) {
       RW.loading = false;
       box.innerHTML = `<p class="note">Ничего не нашлось.</p>`;
@@ -288,7 +297,9 @@ async function loadWindow() {
   }
 }
 
-$("#rfilters").addEventListener("change", renderRemote);
+// фильтр памяти теперь считает сервер (fit в /api/catalog/window): меняя тиры,
+// перезагружаем страницу, иначе на экране останется прежняя выборка
+$("#rfilters").addEventListener("change", () => { RW.page = 0; loadWindow(); });
 $("#rsort").value = RW.sort;
 $("#rsort").addEventListener("change", e => { RW.sort = e.target.value; RW.page = 0; loadWindow(); });
 $("#rdir").addEventListener("click", e => {
