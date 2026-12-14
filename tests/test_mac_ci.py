@@ -1,0 +1,89 @@
+# tests/test_mac_ci.py
+"""Task 14c: сборка mac — build-dmg.sh и GitHub Actions macos-14 (структурно).
+
+Без запуска hdiutil/CI: читаем скрипт и workflow как данные.
+- build-dmg.sh: Slate-папка (payload monitor + install/uninstall/README),
+  pins-mac.json + fetch-runtime.py, chmod +x, hdiutil create, SHA256 DMG,
+  runtime-state не попадает, подпись/notarization только в комментариях;
+- .github/workflows/mac.yml: macos-14, python 3.13, portable-тесты по одному,
+  bash -n, сборка DMG, upload-artifact; signing/notarization — не реализованы.
+"""
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "installer" / "mac" / "build-dmg.sh"
+WORKFLOW = ROOT / ".github" / "workflows" / "mac.yml"
+PORTABLE = ("tests/test_platform.py", "tests/test_fetch_runtime.py",
+            "tests/test_mac_installer.py", "tests/test_mac_ci.py",
+            "tests/test_pins.py", "tests/test_license_notice.py",
+            "tests/test_public_hygiene.py")
+
+
+def _read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def test_build_dmg_script_layout_and_checks():
+    text = _read(SCRIPT)
+    assert text.startswith("#!/bin/bash"), text[:40]
+    assert "hdiutil create" in text and "-format UDZO" in text, "нужен UDZO-DMG"
+    assert 'Slate-mac-$DMG_ARCH.dmg' in text
+    assert "installer/payload/monitor" in text, "payload — источник monitor/"
+    assert "install.command" in text and "uninstall.command" in text
+    assert "README.md" in text
+    assert "installer/pins-mac.json" in text and "scripts/fetch-runtime.py" in text
+    assert "chmod +x" in text
+    assert "shasum -a 256" in text
+    assert "monitor/slate_platform.py" in text, "sanity: платформенный модуль в DMG"
+    # runtime-state не должен попасть в образ
+    for rel in ("provider.json", "slate.settings.json", "components-state.json"):
+        assert rel in text
+    assert re.search(r'\[ ! -e "\$APP/\$rel" \]', text), "нет проверки runtime-state"
+    # подпись/нотаризация — только комментарии, не реализованы
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        assert "codesign" not in line and "notarytool" not in line, line
+        assert "stapler" not in line, line
+
+
+def test_mac_workflow_runs_portable_suite_and_builds_dmg():
+    text = _read(WORKFLOW)
+    assert re.search(r"(?m)^name: mac$", text), "workflow должен называться mac"
+    assert "runs-on: macos-14" in text, "macOS arm64 runner"
+    assert "actions/checkout@v4" in text
+    assert "actions/setup-python@v5" in text and 'python-version: "3.13"' in text
+    for rel in PORTABLE:
+        assert rel in text, "portable-тест не запускается: " + rel
+        assert (ROOT / rel).is_file(), "нет файла теста: " + rel
+    assert 'echo "==> $t"' in text and 'python "$t"' in text, "каждый файл — отдельно"
+    assert "bash -n installer/mac/install.command" in text
+    assert "bash -n installer/mac/uninstall.command" in text
+    assert "bash -n installer/mac/build-dmg.sh" in text
+    assert "./installer/mac/build-dmg.sh" in text, "DMG собирается скриптом"
+    assert "actions/upload-artifact@v4" in text
+    assert "installer/dist/*.dmg" in text and "if-no-files-found: error" in text
+    # signing/notarization — документированный follow-up, не шаг CI
+    assert "notarization" in text.lower()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        assert "notarytool" not in line and "codesign" not in line, line
+
+
+def test_windows_workflow_untouched_and_mac_separate():
+    windows = _read(ROOT / ".github" / "workflows" / "tests.yml")
+    assert "runs-on: windows-latest" in windows
+    assert "macos" not in windows, "mac не должен ломать Windows-workflow"
+    assert "tests.yml" != "mac.yml"
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok", name)
+    print("MAC CI TESTS OK")

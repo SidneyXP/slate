@@ -1,0 +1,58 @@
+name: mac
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  mac:
+    # macos-14 = Apple Silicon (arm64): Metal-сборка llama.cpp и hdiutil.
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Portable Python tests
+        shell: bash
+        run: |
+          # Каждый файл запускается отдельно (видно, что упало), до переноса
+          # всего Windows-набора (Task 11f) здесь только переносимые тесты:
+          # mac-установщик, платформенная абстракция, пины, лицензии/гигиена.
+          set -e
+          for t in \
+            tests/test_platform.py \
+            tests/test_fetch_runtime.py \
+            tests/test_mac_installer.py \
+            tests/test_mac_ci.py \
+            tests/test_pins.py \
+            tests/test_license_notice.py \
+            tests/test_public_hygiene.py ; do
+            echo "==> $t"
+            python "$t"
+          done
+
+      - name: bash -n installers
+        shell: bash
+        run: |
+          bash -n installer/mac/install.command
+          bash -n installer/mac/uninstall.command
+          bash -n installer/mac/build-dmg.sh
+
+      - name: Build DMG (hdiutil)
+        shell: bash
+        run: ./installer/mac/build-dmg.sh --out installer/dist
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Slate-mac-dmg
+          path: |
+            installer/dist/*.dmg
+            installer/dist/*.dmg.sha256
+          if-no-files-found: error
+
+      # Подпись и notarization — опциональный следующий этап, НЕ реализованы:
+      # нужен Apple Developer ID + секреты (codesign/xcrun notarytool/stapler).
+      # Пока DMG unsigned, Gatekeeper-предупреждение описано в installer/mac/README.md.
