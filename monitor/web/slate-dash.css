@@ -97,4 +97,15 @@
   .dash-model #dash-model-note { flex: 1 1 100%; }
 }
 
+/* ---------- поток страницы и панель логов ----------
+   Панель с вкладками (включая Журналы) — обычный блок в потоке под hero,
+   а не оверлей: страница прокручивается до самого низа, футер идёт после
+   панели и ничего не накрывает. Внутри панели #log скроллится отдельно
+   (эти правила идут после app.css/slate-ui.css и важнее их @media). */
+body { height: auto; min-height: 100vh; }
+main { flex: 1 0 auto; min-height: 0; }
+.hero { flex: 0 0 auto; }
+.panel { flex: 1 1 auto; height: auto; min-height: 320px; max-height: 62vh; overflow: hidden; }
+.tail { position: static; }
+
 

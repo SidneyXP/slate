@@ -1034,10 +1034,25 @@ function applyLogFilter() {
   logMeta();
   if (follow) logEl.scrollTop = logEl.scrollHeight;
 }
+function refreshLogTab() {
+  const b = $('#tabs button[data-t="logs"]');
+  if (!b) return;
+  const label = warnCount ? `${warnCount} предупр.` : logCount ? fmt(logCount) : "";
+  let em = b.querySelector("em");
+  if (label) {
+    if (!em) { em = document.createElement("em"); b.append(em); }
+    text(em, label);
+    em.className = warnCount ? "warn" : "";
+  } else if (em) em.remove();
+  b.title = `${fmt(logCount)} строк${warnCount ? `, ${warnCount} предупреждений` : ""}`;
+}
 function append(lines) {
   if (!lines || !lines.length) return;
+  // при первом подключении сервер может прислать весь буфер (до 2000 строк):
+  // в DOM берём только хвост, который всё равно переживёт обрезку MAXLOG
+  const visible = lines.length > MAXLOG ? lines.slice(-MAXLOG) : lines;
   logEl.querySelector(".empty")?.remove();
-  logEl.append(...lines.map(lineEl));
+  logEl.append(...visible.map(lineEl));
   while (logEl.childElementCount > MAXLOG) logEl.firstChild.remove();
   logCount += lines.length; warnCount += lines.filter(l => l.lvl === "warn" || l.lvl === "err").length;
   const z = lines[lines.length - 1];
@@ -1045,7 +1060,7 @@ function append(lines) {
   $("#ticker").dataset.lvl = z.lvl;
   if (follow) logEl.scrollTop = logEl.scrollHeight;
   logMeta();
-  draw();
+  refreshLogTab();
 }
 logEl.addEventListener("scroll", () => { follow = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 12; $("#jump").hidden = follow; });
 $("#jump").onclick = () => { follow = true; logEl.scrollTop = logEl.scrollHeight; $("#jump").hidden = true; };
@@ -1072,6 +1087,7 @@ function clearLog(note) {
   text($("#ticker-t"), "");
   $("#ticker").dataset.lvl = "";
   logMeta();
+  refreshLogTab();
 }
 
 /* ---- streamed state and logs ---- */
@@ -1129,7 +1145,13 @@ const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   }
   logInstance = data.instance_id;
   if (data.dropped) append([{ t: Date.now() / 1000, src: "srv", lvl: "warn", msg: "Часть строк журнала потеряна из буфера сервера." }]);
-  const fresh = (data.lines || []).filter(line => lastLog === null || line.id > lastLog);
+  const seenIds = new Set();
+  const fresh = (data.lines || []).filter(line => {
+    if (lastLog !== null && line.id <= lastLog) return false;
+    if (seenIds.has(line.id)) return false;
+    seenIds.add(line.id);
+    return true;
+  });
   append(fresh);
   lastLog = data.next;
   if (!logCount && !reset) clearLog("Строк журнала ещё нет.");

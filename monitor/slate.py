@@ -1020,7 +1020,7 @@ class Logs:
         self.next_id = 1
         self.instance = "%016x" % (int(time.time() * 1000) & 0xFFFFFFFFFFFFFFFF)
         self.offset = 0
-        self.partial = ""
+        self.partial = b""
         self.reset = True
         self.dropped = False
 
@@ -1050,27 +1050,28 @@ class Logs:
             return
         with self.lock:
             if size < self.offset:                       # ротация или перезапуск сервера
-                self.offset, self.partial, self.reset = 0, "", True
+                self.offset, self.partial, self.reset = 0, b"", True
             start = self.offset
             if first and size > 400_000:
                 start = size - 400_000
             if size == start:
                 return
             self.offset = start
-        with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
+        # читаем байты: смещение и размер файла байтовые, а UTF-8-строка
+        # читалась бы символами и неполная строка дублировалась на следующем тике
+        with open(self.path, "rb") as fh:
             fh.seek(self.offset)
             data = fh.read(size - self.offset)
-        cut = data.rfind("\n")
-        if cut < 0:
-            self.partial += data
-            self.offset = size
+            self.offset = fh.tell()
+        if not data:
             return
-        self.partial += data[:cut]
-        lines = self.partial.split("\n")
-        self.partial = data[cut + 1:]
-        self.offset = size - len(self.partial.encode("utf-8", "replace"))
-        for line in lines:
-            self._emit(line)
+        self.partial += data
+        if b"\n" not in self.partial:
+            return
+        lines = self.partial.split(b"\n")
+        self.partial = lines.pop()                       # недописанный хвост ждёт следующего тика
+        for raw in lines:
+            self._emit(raw.decode("utf-8", "replace"))
 
     def since(self, after):
         with self.lock:
@@ -5224,6 +5225,7 @@ class Handler(BaseHTTPRequestHandler):
         after = int(q.get("after", ["0"])[0] or 0) if q.get("after") else 0
         instance = (q.get("instance") or [""])[0]
         cur = after
+        last_ping = time.time()
         try:
             while True:
                 d = APP["logs"].since(cur)
@@ -5234,8 +5236,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     cur = d["next"]
                     instance = d["instance_id"]
+                    last_ping = time.time()
+                elif time.time() - last_ping >= 1.0:
+                    # SSE-комментарий держит соединение живым и заставляет браузер
+                    # отдать уже отправленный кадр, даже если новых строк нет
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_ping = time.time()
                 time.sleep(0.35)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
 
