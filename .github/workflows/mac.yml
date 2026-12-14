@@ -8,24 +8,47 @@ jobs:
   mac:
     # macos-14 = Apple Silicon (arm64): Metal-сборка llama.cpp и hdiutil.
     runs-on: macos-14
+    # Секреты подписи живут в env уровня job: контекст `secrets` нельзя
+    # использовать в `if:` шага (ограничение GitHub Actions), а `env` — можно.
+    # Пустая строка = секрет не задан (форк, обычный PR, репозиторий без
+    # сертификатов): шаги подписи пропускаются, unsigned DMG уходит как раньше.
+    # На pull_request значения принудительно пустые: секреты выдаются и PR из
+    # ветвей этого же репозитория, а сертификат не должен быть доступен коду
+    # PR. Значения маскируются в логах.
+    env:
+      APPLE_CERT_P12: ${{ github.event_name != 'pull_request' && secrets.APPLE_CERT_P12 || '' }}
+      APPLE_CERT_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.APPLE_CERT_PASSWORD || '' }}
+      APPLE_SIGN_IDENTITY: ${{ github.event_name != 'pull_request' && secrets.APPLE_SIGN_IDENTITY || '' }}
+      APPLE_API_KEY_P8: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_KEY_P8 || '' }}
+      APPLE_API_KEY_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_KEY_ID || '' }}
+      APPLE_API_ISSUER: ${{ github.event_name != 'pull_request' && secrets.APPLE_API_ISSUER || '' }}
+      APPLE_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_ID || '' }}
+      APPLE_APP_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.APPLE_APP_PASSWORD || '' }}
+      APPLE_TEAM_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_TEAM_ID || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
+      - name: Install test dependencies
+        shell: bash
+        run: python -m pip install --disable-pip-version-check pyyaml
+
       - name: Portable Python tests
         shell: bash
         run: |
           # Каждый файл запускается отдельно (видно, что упало), до переноса
           # всего Windows-набора (Task 11f) здесь только переносимые тесты:
-          # mac-установщик, платформенная абстракция, пины, лицензии/гигиена.
+          # mac-установщик, платформенная абстракция, пины, лицензии/гигиена,
+          # и структурная проверка gated-подписи (test_release_signing).
           set -e
           for t in \
             tests/test_platform.py \
             tests/test_fetch_runtime.py \
             tests/test_mac_installer.py \
             tests/test_mac_ci.py \
+            tests/test_release_signing.py \
             tests/test_pins.py \
             tests/test_license_notice.py \
             tests/test_public_hygiene.py ; do
@@ -53,6 +76,181 @@ jobs:
             installer/dist/*.dmg.sha256
           if-no-files-found: error
 
-      # Подпись и notarization — опциональный следующий этап, НЕ реализованы:
-      # нужен Apple Developer ID + секреты (codesign/xcrun notarytool/stapler).
-      # Пока DMG unsigned, Gatekeeper-предупреждение описано в installer/mac/README.md.
+      # --- Подпись/notarization: опциональный блок, включается только секретами.
+      # Без секретов поведение прежнее: unsigned DMG + прежний artifact.
+      - name: Notice - macOS signing skipped (no APPLE_CERT_P12)
+        if: env.APPLE_CERT_P12 == ''
+        shell: bash
+        run: |
+          echo "::notice title=macOS signing skipped::APPLE_CERT_P12 is empty - uploading the unsigned DMG (current behavior). See docs/SIGNING.md."
+          {
+            echo "### macOS signing skipped"
+            echo "No \`APPLE_CERT_P12\` secret: the DMG is unsigned and not notarized."
+            echo "Gatekeeper will warn on first launch; see \`docs/SIGNING.md\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate macOS signing secrets
+        if: env.APPLE_CERT_P12 != '' && env.APPLE_CERT_PASSWORD == ''
+        shell: bash
+        run: |
+          echo "::error title=Incomplete signing secrets::APPLE_CERT_P12 is set but APPLE_CERT_PASSWORD is empty. Set both or neither (docs/SIGNING.md)."
+          exit 1
+
+      - name: Import Developer ID Application certificate
+        if: env.APPLE_CERT_P12 != '' && env.APPLE_CERT_PASSWORD != '' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/slate-signing.keychain-db"
+          CERT_P12="$RUNNER_TEMP/slate-signing.p12"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          # base64 -> p12; openssl есть и на macOS, и на Linux (флаги BSD base64
+          # отличаются, поэтому не используем base64 напрямую).
+          printf '%s' "$APPLE_CERT_P12" | openssl base64 -d -A -out "$CERT_P12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT_P12" -k "$KEYCHAIN" -P "$APPLE_CERT_PASSWORD" \
+            -A -t cert -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          # Только временный keychain: логин-keychain CI не нужен для codesign.
+          security list-keychains -d user -s "$KEYCHAIN"
+          rm -f "$CERT_P12"
+          IDENTITY="${APPLE_SIGN_IDENTITY:-}"
+          if [ -z "$IDENTITY" ]; then
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
+              | sed -n 's/.*"\(Developer ID Application[^"]*\)".*/\1/p' | head -n1)"
+          fi
+          if [ -z "$IDENTITY" ]; then
+            echo "::error title=No signing identity::В импортированном .p12 нет Developer ID Application. Проверьте сертификат (docs/SIGNING.md)."
+            exit 1
+          fi
+          echo "SLATE_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "SLATE_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          security find-identity -v -p codesigning "$KEYCHAIN"
+
+      - name: Codesign DMG (Developer ID, hardened runtime, timestamp)
+        if: env.APPLE_CERT_P12 != '' && env.APPLE_CERT_PASSWORD != '' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG="$(ls installer/dist/*.dmg | head -n1)"
+          # --deep/--options runtime адресованы вложенному Mach-O коду; сегодня
+          # в DMG только скрипты и Python (Mach-O появится вместе с .app), для
+          # диска Apple считает их no-op. Флаги оставлены, чтобы шаг не менялся
+          # при появлении Slate.app. Если codesign их не примет для образа —
+          # повторяем без них (подпись + timestamp остаются).
+          if ! /usr/bin/codesign --force --deep --options runtime --timestamp \
+               --sign "$SLATE_SIGN_IDENTITY" "$DMG"; then
+            echo "::warning title=codesign retry::codesign не принял --deep/--options runtime для DMG; повтор без них."
+            /usr/bin/codesign --force --timestamp \
+              --sign "$SLATE_SIGN_IDENTITY" "$DMG"
+          fi
+          /usr/bin/codesign --verify --verbose=2 "$DMG"
+          /usr/bin/codesign --display --verbose=4 "$DMG"
+
+      - name: Notarize DMG (App Store Connect API key)
+        if: env.APPLE_CERT_P12 != '' && env.APPLE_CERT_PASSWORD != '' && env.APPLE_API_KEY_P8 != '' && env.APPLE_API_KEY_ID != '' && env.APPLE_API_ISSUER != '' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG="$(ls installer/dist/*.dmg | head -n1)"
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          LOG="$RUNNER_TEMP/notary.log"
+          printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8.raw"
+          if grep -q -- '-----BEGIN PRIVATE KEY-----' "$RUNNER_TEMP/AuthKey.p8.raw"; then
+            mv "$RUNNER_TEMP/AuthKey.p8.raw" "$KEY"
+          else
+            # Секрет может быть base64 (как сертификат) или сырым PEM.
+            openssl base64 -d -A -in "$RUNNER_TEMP/AuthKey.p8.raw" -out "$KEY"
+            rm -f "$RUNNER_TEMP/AuthKey.p8.raw"
+          fi
+          xcrun notarytool submit "$DMG" \
+            --key "$KEY" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait | tee "$LOG"
+          if ! grep -q 'status: Accepted' "$LOG"; then
+            echo "::error title=Notarization failed::notarytool вернул не Accepted. Лог: docs/SIGNING.md (notarytool log)."
+            exit 1
+          fi
+          rm -f "$KEY"
+
+      - name: Notarize DMG (Apple ID app-specific password)
+        if: env.APPLE_CERT_P12 != '' && env.APPLE_CERT_PASSWORD != '' && (env.APPLE_API_KEY_P8 == '' || env.APPLE_API_KEY_ID == '' || env.APPLE_API_ISSUER == '') && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != '' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG="$(ls installer/dist/*.dmg | head -n1)"
+          LOG="$RUNNER_TEMP/notary.log"
+          xcrun notarytool submit "$DMG" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait | tee "$LOG"
+          if ! grep -q 'status: Accepted' "$LOG"; then
+            echo "::error title=Notarization failed::notarytool вернул не Accepted. Лог: docs/SIGNING.md (notarytool log)."
+            exit 1
+          fi
+
+      - name: Warn - signed but not notarized
+        if: env.APPLE_CERT_P12 != '' && env.APPLE_CERT_PASSWORD != '' && (env.APPLE_API_KEY_P8 == '' || env.APPLE_API_KEY_ID == '' || env.APPLE_API_ISSUER == '') && (env.APPLE_ID == '' || env.APPLE_APP_PASSWORD == '' || env.APPLE_TEAM_ID == '') && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          echo "::warning title=Signed but not notarized::DMG подписан Developer ID, но notary-секреты не заданы: Gatekeeper всё ещё предупредит. Добавьте APPLE_API_KEY_* или APPLE_ID/APPLE_APP_PASSWORD/APPLE_TEAM_ID (docs/SIGNING.md)."
+
+      - name: Staple notarization ticket
+        if: env.APPLE_CERT_P12 != '' && ((env.APPLE_API_KEY_P8 != '' && env.APPLE_API_KEY_ID != '' && env.APPLE_API_ISSUER != '') || (env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != '')) && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -eu
+          DMG="$(ls installer/dist/*.dmg | head -n1)"
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+
+      - name: Verify signed DMG (codesign/spctl)
+        if: env.APPLE_CERT_P12 != '' && env.APPLE_CERT_PASSWORD != '' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -eu
+          DMG="$(ls installer/dist/*.dmg | head -n1)"
+          /usr/bin/codesign --verify --verbose=2 "$DMG"
+          # spctl для диска проверяет подпись/тикет; на unsigned DMG шаг не
+          # запускается, поэтому ложных красных сборок нет.
+          spctl -a -t open --context context:primary-signature -v "$DMG" || {
+            echo "::warning title=spctl rejected::spctl не принял DMG (проверьте notarization/staple)."
+          }
+
+      - name: Recompute DMG SHA256 after signing
+        if: env.APPLE_CERT_P12 != '' && env.APPLE_CERT_PASSWORD != '' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG="$(ls installer/dist/*.dmg | head -n1)"
+          # Подпись меняет байты DMG: старый .sha256 от build-dmg.sh невалиден.
+          shasum -a 256 "$DMG" | tee "$DMG.sha256"
+
+      - name: Upload signed DMG artifact
+        if: env.APPLE_CERT_P12 != '' && env.APPLE_CERT_PASSWORD != '' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Slate-mac-dmg
+          path: |
+            installer/dist/*.dmg
+            installer/dist/*.dmg.sha256
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Remove temporary signing keychain
+        if: always() && env.APPLE_CERT_P12 != '' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -eu
+          KEYCHAIN="${SLATE_KEYCHAIN:-$RUNNER_TEMP/slate-signing.keychain-db}"
+          security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/slate-signing.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/AuthKey.p8.raw"
+
+      # Артефакт выше (шаг "Upload DMG artifact") остаётся прежним: если
+      # секретов нет, подписанного артефакта не появляется и unsigned DMG
+      # публикуется ровно как раньше.

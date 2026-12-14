@@ -72,6 +72,12 @@ __pycache__/
 .venv/
 .pytest_cache/
 
+# --- code-signing material: НИКОГДА не коммитить (docs/SIGNING.md) ---
+*.p12
+*.pfx
+*.p8
+/certs/
+
 # payload: состояние и пользовательские настройки
 /installer/payload/monitor/*.state.json
 /installer/payload/monitor/*.settings.json

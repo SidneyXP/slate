@@ -6,7 +6,8 @@
   pins-mac.json + fetch-runtime.py, chmod +x, hdiutil create, SHA256 DMG,
   runtime-state не попадает, подпись/notarization только в комментариях;
 - .github/workflows/mac.yml: macos-14, python 3.13, portable-тесты по одному,
-  bash -n, сборка DMG, upload-artifact; signing/notarization — не реализованы.
+  bash -n, сборка DMG, upload-artifact; подпись/notarization — опциональный
+  gated-блок (Task 22), проверяется в tests/test_release_signing.py.
 """
 import re
 from pathlib import Path
@@ -16,8 +17,8 @@ SCRIPT = ROOT / "installer" / "mac" / "build-dmg.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "mac.yml"
 PORTABLE = ("tests/test_platform.py", "tests/test_fetch_runtime.py",
             "tests/test_mac_installer.py", "tests/test_mac_ci.py",
-            "tests/test_pins.py", "tests/test_license_notice.py",
-            "tests/test_public_hygiene.py")
+            "tests/test_release_signing.py", "tests/test_pins.py",
+            "tests/test_license_notice.py", "tests/test_public_hygiene.py")
 
 
 def _read(path):
@@ -65,13 +66,13 @@ def test_mac_workflow_runs_portable_suite_and_builds_dmg():
     assert "./installer/mac/build-dmg.sh" in text, "DMG собирается скриптом"
     assert "actions/upload-artifact@v4" in text
     assert "installer/dist/*.dmg" in text and "if-no-files-found: error" in text
-    # signing/notarization — документированный follow-up, не шаг CI
+    # Подпись/notarization теперь опциональный gated-блок Task 22: без секретов
+    # шаги пропускаются с notice, unsigned DMG публикуется как раньше.
+    assert "Upload DMG artifact" in text, "unsigned upload должен остаться"
+    assert "env.APPLE_CERT_P12" in text, "gating подписи по env.APPLE_CERT_P12"
     assert "notarization" in text.lower()
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
-        assert "notarytool" not in line and "codesign" not in line, line
+    assert "python -m pip install --disable-pip-version-check pyyaml" in text, \
+        "test_release_signing импортирует yaml"
 
 
 def test_windows_workflow_untouched_and_mac_separate():

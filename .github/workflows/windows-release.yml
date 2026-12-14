@@ -1,0 +1,122 @@
+name: windows-release
+# Релизная Windows-сборка: Setup.exe через Inno Setup + опциональная
+# Authenticode-подпись. Запускается вручную (workflow_dispatch) или по тегу v*.
+# PR/push-тесты остаются в tests.yml и здесь не дублируются.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    # Секреты подписи — в env уровня job: `secrets` недоступен в `if:` шага,
+    # а `env` доступен. Пустое значение = секрет не задан: шаг подписи
+    # пропускается с notice, неизменённый Setup.exe всё равно уходит в artifact.
+    env:
+      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup 6 (ISCC)
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y --limit-output
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) { throw 'ISCC.exe не найден после установки Inno Setup 6' }
+          Write-Host "ISCC: $iscc"
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          # build-installer.ps1 сам синхронизирует payload из checkout, проверяет
+          # Source в .iss и компилирует dist\Slate-Setup.exe; ISCC absent = throw.
+          ./installer/build-installer.ps1 -SourceDir .
+          $exe = 'installer/dist/Slate-Setup.exe'
+          if (-not (Test-Path $exe)) { throw "не собран $exe" }
+          Write-Host ("built: {0} bytes" -f (Get-Item $exe).Length)
+
+      # --- Authenticode: опционально, включается только секретами. ---
+      - name: Notice - Windows signing skipped (no WINDOWS_CERT_PFX_BASE64)
+        if: env.WINDOWS_CERT_PFX_BASE64 == ''
+        shell: pwsh
+        run: |
+          Write-Host "::notice title=Windows signing skipped::WINDOWS_CERT_PFX_BASE64 is empty - uploading the unsigned Setup.exe (current behavior). See docs/SIGNING.md."
+          @(
+            '### Windows signing skipped',
+            'No `WINDOWS_CERT_PFX_BASE64` secret: Setup.exe is unsigned.',
+            'SmartScreen may warn on first download; see `docs/SIGNING.md`.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Validate Windows signing secrets
+        if: env.WINDOWS_CERT_PFX_BASE64 != '' && env.WINDOWS_CERT_PASSWORD == ''
+        shell: pwsh
+        run: |
+          Write-Host "::error title=Incomplete signing secrets::WINDOWS_CERT_PFX_BASE64 is set but WINDOWS_CERT_PASSWORD is empty. Set both or neither (docs/SIGNING.md)."
+          exit 1
+
+      - name: Sign installer (signtool, SHA256 + timestamp)
+        if: env.WINDOWS_CERT_PFX_BASE64 != '' && env.WINDOWS_CERT_PASSWORD != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'installer/dist/Slate-Setup.exe'
+          $pfx = Join-Path $env:RUNNER_TEMP 'slate-authenticode.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
+              -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe не найден в Windows Kits' }
+            Write-Host "signtool: $signtool"
+            & $signtool sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERT_PASSWORD `
+              /tr http://timestamp.digicert.com /td SHA256 $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign завершился с кодом $LASTEXITCODE" }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify Authenticode signature
+        if: env.WINDOWS_CERT_PFX_BASE64 != '' && env.WINDOWS_CERT_PASSWORD != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'installer/dist/Slate-Setup.exe'
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
+            -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          & $signtool verify /pa /v $exe
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify завершился с кодом $LASTEXITCODE" }
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne 'Valid') { throw "Authenticode status: $($sig.Status)" }
+          $sig | Format-List
+
+      - name: Compute SHA256 manifest
+        shell: pwsh
+        run: |
+          $exe = 'installer/dist/Slate-Setup.exe'
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          # Манифест считается после подписи: signtool меняет байты exe.
+          "{0}  {1}" -f $hash, (Split-Path $exe -Leaf) |
+            Set-Content -Path 'installer/dist/Slate-Setup.exe.sha256' -Encoding ascii
+          Get-Content 'installer/dist/Slate-Setup.exe.sha256'
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Slate-Windows-Setup
+          path: |
+            installer/dist/Slate-Setup.exe
+            installer/dist/Slate-Setup.exe.sha256
+          if-no-files-found: error
