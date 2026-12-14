@@ -113,8 +113,8 @@ def test_start_popen_argv_shape_for_cmd_and_exe():
     finally:
         provider.subprocess = orig
     assert calls == [
-        [cmd, "launch", "--no-tui", "--port", "8081"],
-        [exe, "launch", "--no-tui", "--port", "8181", "--extra"],
+        [cmd, "launch", "--no-tui", "--port", "8081", "--yes"],
+        [exe, "launch", "--no-tui", "--port", "8181", "--yes", "--extra"],
     ], calls
 
 

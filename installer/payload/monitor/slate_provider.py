@@ -80,6 +80,60 @@ def config_path(monitor_dir):
     return os.path.join(monitor_dir, "provider.json")
 
 
+# Стоковый CLI v0.2.30: `--model NAME` принимает только tier/имя (Q2_0,
+# Compact, Ultra...), а локальные файлы/папки — `--model-path PATH` («a folder
+# of shards, or one .gguf or one .strata file»). `--model <путь>` даёт ошибку
+# «There is no model called '<path>'» — живой регресс load_model.
+_MODEL_VALUE_FLAGS = ("--model", "--model-path")
+_MODEL_ATTACHED_PREFIXES = ("--model=", "--model-path=")
+
+
+def is_local_model_path(model):
+    """True, если model — путь к локальному паку, а не tier/имя стокового CLI."""
+    text = str(model or "").strip()
+    if not text:
+        return False
+    if text.lower().endswith((".strata", ".gguf")):
+        return True
+    if os.sep in text or (os.path.altsep and os.path.altsep in text):
+        return True
+    return os.path.exists(text)
+
+
+def model_flag_for(model):
+    """Флаг модели: локальный пак -> --model-path, tier/имя -> --model."""
+    return "--model-path" if is_local_model_path(model) else "--model"
+
+
+def _split_model_args(extra):
+    """(модель из extra, остальные args): убрать --model/--model-path всех форм.
+
+    Нужно и для дедупликации при запуске (аргументы могли сохраниться от старой
+    версии с `--model <путь>`), и чтобы не отдать CLI два флага модели сразу.
+    """
+    model = ""
+    rest = []
+    items = [str(a) for a in extra]
+    i = 0
+    while i < len(items):
+        text = items[i]
+        low = text.strip().lower()
+        if low in _MODEL_VALUE_FLAGS:
+            if i + 1 < len(items):
+                model = items[i + 1]
+                i += 2
+            else:
+                i += 1
+            continue
+        if low.startswith(_MODEL_ATTACHED_PREFIXES):
+            model = text.split("=", 1)[1] if "=" in text else ""
+            i += 1
+            continue
+        rest.append(text)
+        i += 1
+    return model, rest
+
+
 def load(path):
     cfg = dict(CONFIG_DEFAULT)
     try:
@@ -140,24 +194,39 @@ class Provider:
                 "port": int(data.get("port") or self.cfg.get("strata_port") or 8081),
                 "raw": data}
 
-    def start(self, model=None):
+    def start(self, model=None, wait_seconds=90):
+        """Launch Strata неинтерактивно и дождаться /health.
+
+        Модель: локальный пак (.strata/.gguf/папка/путь) уходит в --model-path,
+        tier/имя (Q2_0, Compact...) — в --model: стоковый CLI не знает моделей
+        по пути (живой регресс: «There is no model called '<path>'»).
+        --yes снимает вопрос первого запуска «скачать движок?» (сотни МБ);
+        stdin=DEVNULL гарантирует, что любой вопрос не повесит поток-обработчик
+        (живой load-запрос висел >240 с). wait_seconds — бюджет только на этот
+        запуск: первому (со скачиванием движка) load_model даёт больше времени,
+        короткие пробы статуса оставляют стоковые 90 с.
+        """
         if not self.exe:
             raise RuntimeError("strata.exe не найден — укажите путь в настройки")
         args = ["launch", "--no-tui", "--port", str(self.cfg.get("strata_port") or 8081)]
-        extra = [str(x) for x in (self.cfg.get("strata_args") or [])]
-        model = str(model or self.cfg.get("strata_model") or "").strip()
-        if model and "--model" not in extra:
-            args += ["--model", model]
+        extra_model, extra = _split_model_args(self.cfg.get("strata_args") or [])
+        model = str(model or self.cfg.get("strata_model") or extra_model or "").strip()
+        if model:
+            args += [model_flag_for(model), model]
+        if not any(str(a).strip().lower() == "--yes" for a in extra):
+            args.append("--yes")
         args += extra
         popen_kwargs = {}
         if os.name == "nt":
             popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
         # .cmd/.bat запускает CreateProcess через системный cmd.exe (shell=False).
-        subprocess.Popen([self.exe] + self.args_prefix + args, stdout=subprocess.DEVNULL,
+        subprocess.Popen([self.exe] + self.args_prefix + args,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, **popen_kwargs)
-        return self.wait_up()
+        return self.wait_up(seconds=wait_seconds)
 
     def wait_up(self, seconds=90):
+        """Ждать /health до seconds; семантика пробы не меняется."""
         for _ in range(int(seconds * 2)):
             if self.health():
                 return True

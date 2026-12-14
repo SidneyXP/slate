@@ -35,7 +35,7 @@ def _make_model(name="Model.strata", subdir="dirA"):
 def _fake_provider_module(running=False, status_model="", start_error=None,
                           stop_error=None, status_error=None, start_ok=True):
     """Фейковый модуль slate_provider: Provider без subprocess/Popen."""
-    calls = {"start": [], "stop": 0}
+    calls = {"start": [], "stop": 0, "wait": []}
 
     class FakeProvider:
         def __init__(self, cfg=None, **kw):
@@ -57,8 +57,9 @@ def _fake_provider_module(running=False, status_model="", start_error=None,
             self._up = False
             return True
 
-        def start(self, model=None):
+        def start(self, model=None, wait_seconds=None):
             calls["start"].append(model)
+            calls["wait"].append(wait_seconds)
             if start_error is not None:
                 raise start_error
             self._up = True
@@ -145,6 +146,15 @@ def test_load_model_strata_stop_error_clean_error():
     assert calls["stop"] == 1 and calls["start"] == [], calls
 
 
+def test_load_model_strata_uses_long_wait_budget():
+    """Первый запуск скачивает движок Strata (сотни МБ) — 90 с мало."""
+    path = _make_model()
+    mod, calls = _fake_provider_module()
+    res = _load_with_fake(path, mod)
+    assert res["ok"] is True and res["status"] == "loaded", res
+    assert calls["wait"] == [300], calls
+
+
 def test_strata_args_strips_attached_model_form():
     orig = slate.PROVIDER_CFG
     slate.PROVIDER_CFG = dict(orig)
@@ -153,7 +163,7 @@ def test_strata_args_strips_attached_model_form():
         out = slate._strata_args_for_model("C:/m/new.strata")
     finally:
         slate.PROVIDER_CFG = orig
-    assert out == ["--model", "C:/m/new.strata", "--port", "8081"], out
+    assert out == ["--model-path", "C:/m/new.strata", "--port", "8081"], out
 
 
 def test_strata_args_strips_model_case_and_mixed_forms():
@@ -165,7 +175,7 @@ def test_strata_args_strips_model_case_and_mixed_forms():
         out = slate._strata_args_for_model("C:/m/new.strata")
     finally:
         slate.PROVIDER_CFG = orig
-    assert out == ["--model", "C:/m/new.strata", "--port", "8081"], out
+    assert out == ["--model-path", "C:/m/new.strata", "--port", "8081"], out
 
 
 def test_load_model_strata_same_full_path_case_insensitive():

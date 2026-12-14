@@ -116,6 +116,10 @@ import slate_provider as provider   # noqa: E402
 
 PROVIDER_CFG = provider.load(provider.config_path(os.path.dirname(os.path.abspath(__file__))))
 
+# Правило флага модели (локальный пак -> --model-path) общее с провайдером;
+# держим ссылку, чтобы подменённый в тестах slate.provider не ломал хелпер.
+_STRATA_MODEL_FLAG = provider.model_flag_for
+
 LLAMA_ONLY = ("/props", "/slots", "/load", "/unload", "/tokenize",
               "/embeddings", "/infill", "/v1/embeddings", "/v1/infill")
 
@@ -2367,27 +2371,33 @@ def unload_model(confirm=False):
 
 
 def _strata_args_for_model(model_path):
-    """Build strata CLI args for loading a specific model (stock CLI)."""
+    """Build strata CLI args for loading a specific model (stock CLI).
+
+    Из сохранённых strata_args убираем ВСЕ формы флага модели — `--model v`,
+    `--model=v`, `--model-path v`, `--model-path=v` (регистр не важен): старые
+    версии писали путь в --model, и CLI отвечал «There is no model called
+    '<path>'». Затем ставим один правильный флаг: локальный файл/папка —
+    --model-path, tier/имя (Q2_0, Compact...) — --model.
+    """
     model_path = str(model_path or "").strip()
     existing = list(PROVIDER_CFG.get("strata_args") or [])
     extras = []
-    skip = False
-    for a in existing:
-        if skip:
-            skip = False
+    i = 0
+    while i < len(existing):
+        text = str(existing[i])
+        low = text.strip().lower()
+        if low in ("--model", "--model-path"):
+            i += 2          # флаг и его значение
             continue
-        al = str(a).strip().lower()
-        if al == "--model":
-            skip = True
+        if low.startswith(("--model=", "--model-path=")):
+            i += 1          # склеенная форма --model=value / --model-path=value
             continue
-        if al.startswith("--model="):
-            # склеенная форма --model=path (включая варианты регистра)
-            continue
-        if str(a).strip():
-            extras.append(str(a))
+        if text.strip():
+            extras.append(text)
+        i += 1
     out = []
     if model_path:
-        out += ["--model", model_path]
+        out += [_STRATA_MODEL_FLAG(model_path), model_path]
     out += extras
     return out
 
@@ -2468,7 +2478,10 @@ def load_model(path, confirm=False):
             running = cli_running
             reported = str(st.get("model") or "").strip()
             # Сверяем полные пути без учёта регистра. Если CLI вернул только имя
-            # без разделителей пути, допустимо сравнение по basename.
+            # без разделителей пути, допустимо сравнение по basename. С
+            # --model-path CLI по умолчанию показывает custom-label — имя файла
+            # (--custom-label не задаём), поэтому правило basename остаётся
+            # основным для локальных паков; tier/имя с путём не совпадёт.
             if os.sep in reported or (os.path.altsep and os.path.altsep in reported):
                 same = (os.path.normcase(os.path.normpath(reported))
                         == os.path.normcase(os.path.normpath(target)))
@@ -2483,7 +2496,10 @@ def load_model(path, confirm=False):
                     if not prov.health():
                         break
                     time.sleep(0.5)
-            ok = prov.start(model=target)
+            # Первый запуск на машине без движка Strata скачивает его (сотни МБ):
+            # стоковых 90 с не хватает, даём 300 с. --yes/stdin=DEVNULL в
+            # Provider.start снимают интерактивный вопрос.
+            ok = prov.start(model=target, wait_seconds=300)
         except Exception as exc:
             result.update({"ok": False, "status": "failed", "error": str(exc) or exc.__class__.__name__})
             return result
