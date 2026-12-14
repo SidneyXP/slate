@@ -93,27 +93,40 @@ assert vals2.get("port") == "9090", vals2
 assert s.command_text({"port": "8082"}, exe=EXE).startswith(EXE + " ")
 print("4 OK: exe с пробелами квотится, quoted exe разбирается, без пробелов - без кавычек")
 
-# 5. cp1251 + CRLF round-trip через apply_bat: бэкап, кодек и комментарий целы.
+# 5. ANSI + CRLF round-trip через apply_bat: бэкап, кодек и комментарий целы.
+# ANSI-кодовая страница зависит от локали машины: cp1251 на русской, cp1252 на
+# en-US CI-раннере. Комментарий берём представимый в mbcs этой системы, иначе
+# тест проверял бы конкретную кодовую страницу, а не сохранность ANSI-байтов.
+def _ansi_ok(value):
+    try:
+        value.encode("mbcs")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+ANSI_COMMENT = next(p for p in ("русский комментарий", "Grüße für ANSI",
+                                "ASCII comment") if _ansi_ok(p))
 tmp = tempfile.mkdtemp(prefix="slate-bat-launch-")
 bat = os.path.join(tmp, "start-engine.bat")
 orig = ("@echo off\r\n"
-        "rem llama-server launch: русский комментарий\r\n"
+        "rem llama-server launch: " + ANSI_COMMENT + "\r\n"
         + EXE + " ^\r\n"
         "  -c 4096\r\n")
-open(bat, "wb").write(orig.encode("cp1251"))
+open(bat, "wb").write(orig.encode("mbcs"))
 text, codec = s.read_bat_text(bat)
-assert codec == "mbcs" and "русский" in text, (codec, text)
+assert codec == "mbcs" and ANSI_COMMENT in text, (codec, text)
 vals, _ = s.parse_bat(text)
 assert vals.get("ctx_size") == "4096", vals
 vals["ctx_size"] = "8192"
 res = s.apply_bat(bat, vals, confirm=True)
 raw = open(bat, "rb").read()
 assert b"\r\n" in raw, "CRLF потерян"
-assert "русский комментарий".encode("cp1251") in raw, "ANSI-комментарий испорчен"
+assert ANSI_COMMENT.encode("mbcs") in raw, "ANSI-комментарий испорчен"
 assert b"--ctx-size 8192" in raw and b"4096" not in raw, raw
 assert res.get("backup") and os.path.isfile(res["backup"]), res
 new_text, _ = s.read_bat_text(bat)
 assert len(launch_lines(new_text)) == 1, new_text
-print("5 OK: cp1251 + CRLF + бэкап сохранены, запуск один")
+print("5 OK: ANSI + CRLF + бэкап сохранены, запуск один")
 
 print("BAT LAUNCH LINE TESTS OK")

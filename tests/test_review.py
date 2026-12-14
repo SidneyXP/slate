@@ -27,21 +27,34 @@ assert "SUPERSECRET" not in str(unk) and "hf_ABC" not in str(unk)
 assert vals.get("model") == "m.gguf" and vals.get("alias") == "model1"
 print("2 OK: секреты замаскированы, обычные флаги не тронуты:", safe)
 
-# 3. ANSI bat + CRLF preserved on apply
+# 3. ANSI bat + CRLF preserved on apply.
+# ANSI-кодовая страница зависит от локали машины: cp1251 на русской, cp1252 на
+# en-US CI-раннере. Комментарий берём представимый в mbcs этой системы, иначе
+# тест проверял бы конкретную кодовую страницу, а не сохранность ANSI-байтов.
+def _ansi_ok(value):
+    try:
+        value.encode("mbcs")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+ANSI_COMMENT = next(p for p in ("русский комментарий", "Grüße für ANSI",
+                                "ASCII comment") if _ansi_ok(p))
 tmp = tempfile.mkdtemp(prefix="slate-review-")
 bat = os.path.join(tmp, "start.bat")
-orig = "@echo off\r\nrem русский комментарий\r\nC:\\tools\\llama-server.exe ^\r\n  -c 4096\r\n"
-open(bat, "wb").write(orig.encode("cp1251"))
+orig = "@echo off\r\nrem " + ANSI_COMMENT + "\r\nC:\\tools\\llama-server.exe ^\r\n  -c 4096\r\n"
+open(bat, "wb").write(orig.encode("mbcs"))
 text, codec = s.read_bat_text(bat)
-assert codec == "mbcs" and "русский" in text, (codec, text)
+assert codec == "mbcs" and ANSI_COMMENT in text, (codec, text)
 vals, _ = s.parse_bat(text)
 vals["ctx_size"] = "8192"
 res = s.apply_bat(bat, vals, confirm=True)
 raw = open(bat, "rb").read()
 assert b"\r\n" in raw, "CRLF потерян"
-assert "русский комментарий".encode("cp1251") in raw, "ANSI-комментарий испорчен"
+assert ANSI_COMMENT.encode("mbcs") in raw, "ANSI-комментарий испорчен"
 assert b"--ctx-size 8192" in raw
-print("3 OK: cp1251 + CRLF сохранены при записи, значение применено")
+print("3 OK: ANSI + CRLF сохранены при записи, значение применено")
 
 # 4. remote quant matching (offline: catalog.detail подменён, сети нет)
 def fake_detail(repo):
