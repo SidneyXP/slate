@@ -596,6 +596,7 @@ const COMP = { items: [], busy: false, run: 0, pending: null };
 
 function compBadge(it) {
   if (it.status === "missing") return `<span class="badge">не установлено</span>`;
+  if (it.status === "no-build") return `<span class="badge" title="${esc(it.update_note || "")}">нет сборки</span>`;
   if (it.status === "restarting") return `<span class="badge warn">перезапускается</span>`;
   if (it.status === "dirty") return `<span class="badge err" title="${esc((it.self_update || {}).warning || "")}">локальные изменения</span>`;
   if (it.status === "diverged") return `<span class="badge err" title="${esc((it.self_update || {}).error || "")}">расхождение с origin</span>`;
@@ -660,6 +661,16 @@ function compInstallButton(it) {
   return `<button type="button" class="btn small solid" data-install="${esc(it.id)}" data-target="${target}"${dis}>${label}</button>`;
 }
 
+function compDeleteButton(it) {
+  if (!it.engine_dir) return "";
+  if (it.engine_active) {
+    return `<span class="badge" title="движок, которым Slate запустит текущую модель">активный движок</span>`;
+  }
+  if (!it.installed || !it.deletable) return "";
+  const dis = COMP.busy ? " disabled" : "";
+  return `<button type="button" class="btn small ghost" data-delete="${esc(it.id)}"${dis}>Удалить движок</button>`;
+}
+
 function renderComponents() {
   const box = $("#components-list");
   if (!COMP.items.length) {
@@ -688,6 +699,7 @@ function renderComponents() {
       </div>
       <div style="display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;justify-content:flex-end">
         ${compInstallButton(it)}
+        ${compDeleteButton(it)}
         <button type="button" class="btn small ghost" data-check="${esc(it.id)}"${dis}>Проверить обновление</button>
       </div>
     </div>`;
@@ -708,6 +720,7 @@ function compJobLine(id, job) {
 function compSetBusy(on) {
   COMP.busy = !!on;
   document.querySelectorAll("#components-list [data-install], #components-list [data-check], "
+    + "#components-list [data-delete], "
     + "#components-list [data-slate-update], #components-list [data-slate-rollback], "
     + "#components-list [data-slate-restart]").forEach(b => {
     if (COMP.busy) b.disabled = true;
@@ -845,6 +858,19 @@ function compPythonConfirmHtml() {
     + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
 }
 
+function compDeleteConfirmHtml(it) {
+  const dir = it.engine_dir || "";
+  const lines = [
+    "Каталог движка будет удалён: " + dir + ".",
+    "Модели, настройки и общие CUDA DLL (cudart/cublas в bin/) не затрагиваются.",
+    it.engine_serve_slot
+      ? "Рабочий слот bin/ удалить нельзя."
+      : "Движок можно поставить заново со страницы компонентов.",
+  ];
+  return `<div><span>Удаление движка</span>: <b>${esc(it.title)}</b></div>`
+    + lines.map(x => `<div style="margin-top:4px">${esc(x)}</div>`).join("");
+}
+
 function compOpenDialog(id, target, action) {
   const it = COMP.items.find(x => x.id === id);
   if (!it) return;
@@ -855,6 +881,10 @@ function compOpenDialog(id, target, action) {
     title.textContent = "Откат Slate";
     msg.innerHTML = compRollbackConfirmHtml(it);
     yes.textContent = "Откатить";
+  } else if (act === "delete") {
+    title.textContent = "Удаление движка";
+    msg.innerHTML = compDeleteConfirmHtml(it);
+    yes.textContent = "Удалить движок";
   } else if (act === "slate-update") {
     title.textContent = "Самообновление Slate";
     msg.innerHTML = compSlateConfirmHtml(it);
@@ -884,6 +914,12 @@ $("#components-list").addEventListener("click", e => {
   const ins = e.target.closest("[data-install]");
   if (!ins || ins.disabled) return;
   compOpenDialog(ins.dataset.install, ins.dataset.target);
+});
+
+$("#components-list").addEventListener("click", e => {
+  const del = e.target.closest("[data-delete]");
+  if (!del || del.disabled) return;
+  compOpenDialog(del.dataset.delete, "pinned", "delete");
 });
 
 $("#comp-dlg-yes").onclick = async () => {
@@ -918,6 +954,15 @@ $("#comp-dlg-yes").onclick = async () => {
       const res = await apiJson("api/components/slate/restart", postJson({ mode: "python", confirm: true }));
       $("#comp-dlg").close();
       await compWaitRestart(res.message, "python");
+      return;
+    }
+    if (act === "delete") {
+      $("#comp-dlg-status").textContent = "Удаляем движок…";
+      const res = await apiJson("api/components/delete", postJson({ id, confirm: true }));
+      $("#comp-dlg").close();
+      foot(`Движок удалён: ${res.title || id} (${res.deleted || ""})`, true);
+      COMP.busy = false;
+      await loadComponents();
       return;
     }
     $("#comp-dlg-status").textContent = "Запускаем установку…";

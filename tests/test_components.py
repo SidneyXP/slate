@@ -14,6 +14,7 @@
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import tarfile
@@ -606,7 +607,8 @@ def test_routes_and_load_guard_registered():
 def test_api_components_shape():
     got = slate.api_components()
     ids = [x["id"] for x in got["components"]]
-    assert ids == ["llama", "strata", "python", "packages", "slate", "cuda"], ids
+    assert ids == ["llama", "llama-upstream", "ik_llama", "strata",
+                   "python", "packages", "slate", "cuda"], ids
     for item in got["components"]:
         for key in ("id", "title", "desc", "installed", "installed_version",
                     "pinned_version", "latest_version", "status", "notes"):
@@ -627,7 +629,8 @@ def test_setup_ui_components_card():
     assert html.index('id="components-card"') > html.index("</ol>"), \
         "карточка компонентов не должна быть внутри шагов wizard"
     for token in ("api/components", "api/components/check", "api/components/install",
-                  "api/components/jobs/", "data-install", "data-check", "comp-dlg"):
+                  "api/components/jobs/", "api/components/delete", "data-install",
+                  "data-check", "data-delete", "comp-dlg"):
         assert token in js, token
     # кнопки движка не возвращаем
     for bad in ("data-engine-start", "data-engine-stop", "data-engine-restart"):
@@ -659,6 +662,62 @@ def test_i18n_keys_for_components():
     ]
     for key in keys:
         assert ('"%s"' % key) in i18n, "нет i18n-ключа: " + key
+
+
+def test_engine_components_page_and_delete():
+    """Четыре движка на странице: delete только движков, активный и слот защищены."""
+    with tempfile.TemporaryDirectory(prefix="slate-engines-page-") as tmp:
+        home = Path(tmp)
+        (home / "bin").mkdir()
+        (home / "bin" / "llama-server.exe").write_bytes(b"MZ")
+        (home / "bin" / "cudart64_13.dll").write_bytes(b"dll")
+        (home / "models").mkdir()
+        (home / "models" / "m.gguf").write_bytes(b"GGUF")
+        side = home / "engines" / "upstream"
+        side.mkdir(parents=True)
+        (side / "llama-server.exe").write_bytes(b"MZ")
+        by = {x["id"]: x for x in components.list_components(home=str(home))["components"]}
+        assert by["llama"]["engine_active"] is True
+        assert by["llama"]["deletable"] is False
+        assert by["llama"]["engine_dir"].endswith("bin")
+        assert by["llama-upstream"]["installed"] is True
+        assert by["llama-upstream"]["deletable"] is True
+        assert by["llama-upstream"]["engine_dir"].endswith(os.path.join("engines", "upstream"))
+        assert by["ik_llama"]["status"] == "no-build"
+        assert by["ik_llama"]["update_disabled"] is True
+        no_build = components.start_install("ik_llama", "pinned", home=str(home))
+        assert "нет официальных сборок" in no_build["error"], no_build
+        active = components.delete_engine("llama", home=str(home), active="llama")
+        assert "активный" in active["error"] and active["code"] == 409, active
+        gone = components.delete_engine("llama-upstream", home=str(home), active="llama")
+        assert gone["ok"] is True, gone
+        assert not side.exists()
+        assert (home / "models" / "m.gguf").is_file()
+        assert (home / "bin" / "cudart64_13.dll").is_file()
+        assert (home / "bin" / "llama-server.exe").is_file()
+        not_engine = components.delete_engine("python", home=str(home))
+        assert "не движок" in not_engine["error"], not_engine
+        # .strata-модель делает активной Strata: рабочий слот bin/ всё равно защищён
+        slot = components.delete_engine("llama", home=str(home), active="strata")
+        assert "bin" in slot["error"], slot
+
+
+def test_upstream_artifacts_pick_cuda_or_cpu_into_own_dir():
+    """Вторая сборка: свой каталог engines/upstream, без дубля общих CUDA DLL."""
+    with tempfile.TemporaryDirectory(prefix="slate-upstream-") as tmp:
+        _write_pins(tmp, PINS)
+        saved = components.get_hooks().get("has_nvidia")
+        try:
+            components.set_hooks(has_nvidia=lambda: True)
+            arts = components.upstream_artifacts(tmp, "pinned")
+            assert len(arts) == 1, arts               # cudart остаётся общим в bin/
+            assert "cuda" in arts[0]["name"].lower(), arts
+            assert arts[0]["extract"] == "engines/upstream/", arts
+            components.set_hooks(has_nvidia=lambda: False)
+            cpu = components.upstream_artifacts(tmp, "pinned")
+            assert len(cpu) == 1 and "cpu" in cpu[0]["name"].lower(), cpu
+        finally:
+            components.set_hooks(has_nvidia=saved)
 
 
 if __name__ == "__main__":

@@ -221,7 +221,25 @@
     "Задача компонента: ": "Component job: ", "Проверка обновлений: ": "Update check: ",
     "Не удалось получить компоненты: ": "Could not load components: ",
     "Ошибка: ": "Error: ",
-    "проверка завершена": "check finished", "проверка завершена с ошибками": "check finished with errors"
+    "проверка завершена": "check finished", "проверка завершена с ошибками": "check finished with errors",
+    "Удалить движок": "Delete engine", "Удаление движка": "Engine removal",
+    "нет сборки": "no build", "активный движок": "active engine",
+    "Движок удалён: ": "Engine deleted: ", "Удаляем движок…": "Deleting the engine…",
+    "Каталог движка будет удалён": "The engine directory will be removed",
+    "Модели, настройки и общие CUDA DLL (cudart/cublas в bin/) не затрагиваются.": "Models, settings and the shared CUDA DLLs (cudart/cublas in bin/) are not touched.",
+    "Рабочий слот bin/ удалить нельзя.": "The bin/ serving slot cannot be removed.",
+    "Движок можно поставить заново со страницы компонентов.": "The engine can be installed again from the components page.",
+    "движок, которым Slate запустит текущую модель": "the engine Slate will use for the current model",
+    "отдельный каталог engines/upstream: модель не прерывается": "separate engines/upstream directory: the model is not interrupted",
+    "общие CUDA DLL (cudart/cublas) берутся из bin/": "shared CUDA DLLs (cudart/cublas) come from bin/",
+    "удаление движка не трогает модели и bin/": "removing the engine touches neither models nor bin/",
+    "официальных Windows-сборок нет (релиз t0002 без ассетов)": "no official Windows builds (release t0002 has no assets)",
+    "слот остаётся в реестре: установка недоступна": "the slot stays in the registry: installation is unavailable",
+    "нет сборки: ik_llama.cpp не публикует Windows-релизы": "no build: ik_llama.cpp publishes no Windows releases",
+    "llama.cpp · PrismML": "llama.cpp · PrismML", "llama.cpp · upstream": "llama.cpp · upstream",
+    "движок GGUF (форк PrismML, слот bin/): llama-server": "GGUF engine (PrismML fork, bin/ slot): llama-server",
+    "официальная сборка ggml-org в engines/upstream": "official ggml-org build in engines/upstream",
+    "ikawrakow/ik_llama.cpp: официальных Windows-сборок нет": "ikawrakow/ik_llama.cpp: no official Windows builds"
   };
 
   var FRAG = [

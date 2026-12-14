@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import slate_catalog as catalog          # noqa: E402
+import slate_engines as engine_registry   # noqa: E402
 import slate_platform                    # noqa: E402
 import slate_settings as engine_settings  # noqa: E402
 import slate_components as components    # noqa: E402
@@ -2571,11 +2572,27 @@ def _stop_strata_runtime():
     return {"stopped": True, "running": True, "model": st.get("model") or ""}
 
 
+def current_engine_id():
+    """Движок, которым Slate запустит текущую модель.
+
+    .strata-модель идёт через провайдер Strata, остальное — сборкой рабочего
+    слота bin/ (форк PrismML). Это же значение защищает движок от удаления.
+    """
+    try:
+        model = str((bat_values() or {}).get("model") or "")
+    except Exception:
+        model = ""
+    if model and catalog.engine_of(path=model) == "strata":
+        return "strata"
+    return engine_registry.serve_engine_id()
+
+
 # Раздел компонентов стопает движок этим же кодом (без циклического импорта).
 components.set_hooks(
     stop_llama=_stop_llama_runtime,
     stop_strata=_stop_strata_runtime,
     has_nvidia=lambda: bool(machine_info().get("gpu_count")),
+    active_engine=current_engine_id,
 )
 
 
@@ -3931,6 +3948,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_components_check(body)
         if path == "/api/components/install" and self.command == "POST":
             return self.api_components_install(body)
+        if path == "/api/components/delete" and self.command == "POST":
+            return self.api_components_delete(body)
         if path == "/api/components/slate/rollback" and self.command == "POST":
             return self.api_components_slate_rollback(body)
         if path == "/api/components/slate/restart" and self.command == "POST":
@@ -4209,6 +4228,27 @@ class Handler(BaseHTTPRequestHandler):
         if res.get("error"):
             return self._json({"ok": False, "error": {"message": res["error"]}}, 400)
         return self._json({"ok": True, "job": res["job"]})
+
+    def api_components_delete(self, body):
+        """POST /api/components/delete {id, confirm:true}: удалить каталог движка.
+
+        Удаляются только движки: активный (им Slate запустит текущую модель) и
+        рабочий слот bin/ отказывают 409, модели и общие CUDA DLL не трогаются.
+        """
+        obj = self._body_json(body)
+        if obj is None:
+            return self._json({"error": {"message": "bad json"}}, 400)
+        if obj.get("confirm") is not True:
+            return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
+        res = components.delete_engine(obj.get("id"), home=HOME)
+        if res.get("busy"):
+            return self._json({"ok": False, "error": {"message": res.get("error") or "занято",
+                                                      "code": 409}}, 409)
+        if res.get("error"):
+            code = 409 if int(res.get("code") or 400) == 409 else 400
+            return self._json({"ok": False, "error": {"message": res["error"],
+                                                      "code": code}}, code)
+        return self._json(res)
 
     def api_components_slate_update(self, obj):
         """Самообновление Slate: merge/stage, detached-апдейтер, выход панели.
