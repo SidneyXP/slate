@@ -73,6 +73,63 @@ def test_detail_mixed_repo_keeps_gguf_runnable_and_strata_downloadable():
     assert [p["name"] for p in d["strata_packs"]] == ["Model.strata"]
 
 
+def test_detail_other_files_lists_non_model_siblings():
+    fake = {"id": "acme/Model-GGUF", "siblings": [
+        {"rfilename": "Model-Q4_K_M.gguf", "size": 4_000_000_000},
+        {"rfilename": "mmproj-Model-f16.gguf", "size": 100_000_000},
+        {"rfilename": "tokenizer/tokenizer.json", "size": 12_345},
+        {"rfilename": "tokenizer/chat_template.jinja", "size": 678},
+        {"rfilename": "README.md", "size": 42},
+    ], "gguf": {"architecture": "qwen3moe"}}
+
+    d = _with_fake_json(fake, lambda: catalog.detail("acme/Model-GGUF"))
+    other = {f["name"]: f["size"] for f in d["other_files"]}
+    assert other == {
+        "tokenizer/tokenizer.json": 12_345,
+        "tokenizer/chat_template.jinja": 678,
+        "README.md": 42,
+    }, other
+    # model/companion gguf уже отдаются отдельными полями, не дублируются
+    assert all(not name.endswith(".gguf") for name in other), other
+    assert [g["series"] for g in d["groups"]] == ["Model-Q4_K_M.gguf"]
+
+
+def test_detail_other_files_empty_for_model_only_repo():
+    fake = {"id": "acme/Model-GGUF", "siblings": [
+        {"rfilename": "Model-Q4_K_M.gguf", "size": 4_000_000_000},
+    ], "gguf": {"architecture": "qwen3moe"}}
+    d = _with_fake_json(fake, lambda: catalog.detail("acme/Model-GGUF"))
+    assert d["other_files"] == []
+
+
+def test_safe_rel_accepts_safe_relative_subpaths():
+    safe = catalog._safe_rel
+    assert safe("tokenizer/chat_template.jinja") == "tokenizer/chat_template.jinja"
+    assert safe("DFlash2\\tiny-Q4_K_M.gguf") == "DFlash2/tiny-Q4_K_M.gguf"
+    assert safe("a/b/c/Model.strata") == "a/b/c/Model.strata"
+    assert safe("Model-Q4_K_M.gguf") == "Model-Q4_K_M.gguf"
+    assert safe("tokenizer/tokenizer.json") == "tokenizer/tokenizer.json"
+
+
+def test_safe_rel_rejects_unsafe_paths_per_segment():
+    bad = [
+        "", "   ", " tokenizer/tokenizer.json ", "../x.gguf", "a/../../x.gguf", "a/../x.gguf",
+        "/abs/x.gguf", "\\abs\\x.gguf", "C:/x.gguf", "c:\\x.gguf",
+        "//server/share/x.gguf", "x.gguf:ads", "a/x.gguf:ads",
+        "tokenizer//x.gguf", "tokenizer/./x.gguf", "tokenizer/../x.gguf",
+        "tokenizer/.hidden/x.gguf", ".hidden/x.gguf",
+        "tokenizer/ x.gguf", "tokenizer/x.gguf ",
+        "tokenizer/x./x.gguf", "tokenizer/x /x.gguf",
+        "tokenizer/x?.gguf", "tokenizer/x*.gguf", "tokenizer/x<.gguf",
+        "tokenizer/x>.gguf", "tokenizer/x|.gguf", 'tokenizer/x".gguf',
+        "tokenizer/x\x01.gguf",
+        "CON", "con/x.gguf", "nul.gguf", "com1.gguf", "lpt9/x.gguf",
+        "tokenizer/CON.txt", "tokenizer/aux.json",
+    ]
+    for name in bad:
+        assert catalog._safe_rel(name) == "", name
+
+
 def test_scan_local_marks_ple():
     with tempfile.TemporaryDirectory() as tmp:
         d = os.path.join(tmp, "strata-engine__Repo")

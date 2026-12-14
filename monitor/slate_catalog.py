@@ -317,6 +317,7 @@ def detail(repo):
     m, _hdrs = _get_json(url, timeout=30)
     files = []
     packs = []
+    other = []
     for s in m.get("siblings") or []:
         name = s.get("rfilename") or ""
         low = name.lower()
@@ -324,6 +325,9 @@ def detail(repo):
             packs.append({"name": name, "size": s.get("size") or 0})
             continue
         if not low.endswith(".gguf"):
+            # не-модельные файлы репозитория (tokenizer/*, README, config): UI
+            # может предложить их позже отдельным списком, не смешивая с квантами
+            other.append({"name": name, "size": s.get("size") or 0})
             continue
         files.append({"name": name, "size": s.get("size") or 0, "quant": quant_of(name),
                       "series": series_of(name), "mmproj": "mmproj" in low,
@@ -386,6 +390,7 @@ def detail(repo):
                 "draft_files": [{"name": f["name"], "size": f["size"]} for f in files if f["draft"]],
                 "companions": [{"name": f["name"], "size": f["size"]} for f in files
                                if f["aux"] and not f["mmproj"] and not f["draft"]],
+                "other_files": sorted(other, key=lambda f: f["name"]),
                 "url": HF_WEB + "/" + repo})
     # какие движки реально есть в репозитории: список для бейджей на карточке
     engines = []
@@ -583,24 +588,26 @@ def _looks_draft(name):
 
 
 def _safe_rel(name):
-    """Путь файла внутри HF-репозитория. Подпапки (a/b.gguf) разрешены, но только
-    относительные; absolutes, '..', пустые сегменты и символы Windows - нет.
-    Возвращает путь через '/' или '' - если имя недопустимо."""
-    rel = str(name or "").replace("\\", "/").strip()
+    """Безопасный относительный путь внутри HF-репозитория (файл или подпапка).
+
+    Подпапки (tokenizer/chat_template.jinja, DFlash2/x.gguf) разрешены. Отбиваем
+    абсолютные пути, '..', пустые сегменты, ADS/двоеточия, служебные устройства
+    Windows и ведущие/хвостовые точки-пробелы в КАЖДОМ сегменте. Возвращает путь
+    через '/' или '' - если имя недопустимо. Отбор model/aux-файлов делает
+    вызывающий код (is_downloadable_file), здесь только безопасность пути.
+    """
+    rel = str(name or "").replace("\\", "/")
     if not rel or rel.startswith("/") or ":" in rel:
         return ""
     parts = []
     for seg in rel.split("/"):
-        if seg in ("", ".", "..") or seg.rstrip(" .") != seg:
+        if seg in ("", ".", "..") or seg != seg.strip(" ."):
             return ""
         if any(ch in _BAD_SEG or ord(ch) < 32 for ch in seg):
             return ""
         if re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", seg, re.I):
             return ""
         parts.append(seg)
-    low = parts[-1].lower()
-    if not (low.endswith(".gguf") or low.endswith(".strata")):
-        return ""
     return "/".join(parts)
 
 

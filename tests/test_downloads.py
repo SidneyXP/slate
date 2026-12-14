@@ -10,7 +10,9 @@ print("payload bytes:", len(PAYLOAD))
 
 class H(BaseHTTPRequestHandler):
     ranges_seen = []
+    paths_seen = []
     def do_GET(self):
+        H.paths_seen.append(self.path)
         rng = self.headers.get("Range")
         if rng:
             start = int(rng.split("=")[1].split("-")[0])
@@ -70,6 +72,8 @@ print("subdir:", final_sub["status"], final_sub["error"], dest_sub)
 assert final_sub["status"] == "done" and os.path.isfile(dest_sub)
 assert open(dest_sub, "rb").read() == PAYLOAD
 assert not os.path.exists(dest_sub + ".part-slate")
+assert any("/test-org/tiny-model/resolve/main/DFlash2/tiny-Q4_K_M.gguf" in p
+           for p in H.paths_seen), H.paths_seen
 print("subdir file verified OK:", dest_sub)
 
 # resume: заранее кладу половину .part-slate — загрузка должна дозакачать с Range
