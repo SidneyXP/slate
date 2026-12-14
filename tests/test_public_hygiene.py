@@ -120,6 +120,23 @@ def test_purge_prep_is_documented_and_safe_by_default():
     assert "monitor/slate.out" in script and "monitor/bench-install.dir" in script
     for ext in ("docs/superpowers", "installer/docs", "installer/stage"):
         assert ext in script, "purge scope missing " + ext
+    # First -Execute run failed: the payload mirror artifact was not in the path
+    # list, so rev-list --objects still found it in history.
+    payload_bench = "installer/payload/monitor/bench-install.dir"
+    assert payload_bench in script, "purge scope missing payload bench artifact"
+    assert payload_bench in doc, "runbook missing payload bench artifact"
+    # Deleting paths cannot scrub old revisions of tests: the audited path must be
+    # replaced in every blob via a runtime-written literal replace-text file.
+    assert "--replace-text" in script, "replace-text must scrub all blobs"
+    assert "--replace-text" in doc, "runbook must document replace-text"
+    assert "'literal:'" in script, "replace rule must be literal (no regex escapes)"
+    assert "[System.IO.File]::WriteAllText" in script, \
+        "replace-text file must be written at run time"
+    assert "[System.Text.Encoding]::ASCII" in script, \
+        "replace-text file must be ASCII"
+    # Verification must check the needle in every ref, not only in path history.
+    assert "grep -c" in script, "verification must git grep the needle per ref"
+    assert "grep -c" in doc, "runbook must document per-ref grep check"
     assert "$Push -and -not $Yes" in script, "force-push должен требовать -Yes"
     assert "DRY RUN" in script
     assert "PREP ONLY" in doc and "force-push" in doc.lower()
