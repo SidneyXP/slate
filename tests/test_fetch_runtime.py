@@ -47,7 +47,8 @@ def _pins(port, blobs, sha_override=None):
                 "sha256": sha, "bytes": len(data), "extract": extract}
     return {
         "_source_of_truth": "test",
-        "llama": {"version": "b-test", "artifacts": [art("llama", "bin/")]},
+        "prism": {"version": "b-test", "artifacts": [art("prism", "bin/")]},
+        "upstream": {"version": "b13265-test", "artifacts": [art("upstream", "engines/upstream/")]},
         "python": {"version": "3.13.18+test", "artifacts": [art("python", "runtime/python/")]},
         "strata": {"version": "0.2.30", "engine": "0.1.77",
                    "artifacts": [art("strata", "tools/strata/")]},
@@ -78,8 +79,10 @@ class _Server:
 
 def _blobs():
     return {
-        "llama": ("llama-test-bin-macos-arm64.tar.gz",
+        "prism": ("llama-test-bin-macos-arm64.tar.gz",
                   _tar_bytes({"llama-server": "#!/bin/sh\necho llama\n"})),
+        "upstream": ("llama-upstream-test-bin-macos-arm64.tar.gz",
+                     _tar_bytes({"llama-server": "#!/bin/sh\necho upstream\n"})),
         "python": ("cpython-test-aarch64-apple-darwin-install_only.tar.gz",
                    _tar_bytes({"python/bin/python3": "#!/bin/sh\necho py\n"})),
         "strata": ("strata-control-test-macos-arm64.tar.gz",
@@ -113,15 +116,17 @@ def test_fetch_runtime_installs_pinned_and_skips_on_rerun():
             pins.write_text(json.dumps(_pins(server.port, blobs)), encoding="utf-8")
             got = _run(["--install-dir", str(install), "--pins", str(pins),
                         "--platform", "darwin", "--arch", "arm64",
-                        "--components", "llama,python,strata"])
+                        "--components", "prism,upstream,python,strata"])
         assert got.returncode == 0, got.stderr
         assert (install / "bin" / "llama-server").is_file()
+        assert (install / "engines" / "upstream" / "llama-server").is_file()
         assert (install / "runtime" / "python" / "bin" / "python3").is_file()
         assert (install / "tools" / "strata" / "bin" / "strata").is_file()
         marker = json.loads((install / "runtime" / ".installed.json")
                             .read_text(encoding="utf-8"))
         comps = marker["components"]
-        assert comps["llama"]["version"] == "b-test", comps
+        assert comps["prism"]["version"] == "b-test", comps
+        assert comps["upstream"]["version"] == "b13265-test", comps
         assert comps["python"]["version"] == "3.13.18+test", comps
         assert comps["strata"]["version"] == "0.2.30", comps
         assert (install / "logs" / "runtime.json").is_file()
@@ -140,14 +145,14 @@ def test_fetch_runtime_bad_sha_rejected_and_archive_removed():
         with _Server(served) as server:
             pins = Path(tmp) / "pins.json"
             pins.write_text(json.dumps(_pins(server.port, blobs,
-                                             sha_override={"llama": "0" * 64})),
+                                             sha_override={"prism": "0" * 64})),
                             encoding="utf-8")
             got = _run(["--install-dir", str(install), "--pins", str(pins),
                         "--platform", "darwin", "--arch", "arm64",
-                        "--components", "llama"])
+                        "--components", "prism"])
         assert got.returncode != 0, got.stderr
         assert "sha256" in got.stderr.lower(), got.stderr
-        cache = install / "tools" / "downloads" / "llama" / blobs["llama"][0]
+        cache = install / "tools" / "downloads" / "prism" / blobs["prism"][0]
         assert not cache.exists(), "архив с неверным sha256 должен быть удалён"
 
 
@@ -200,12 +205,53 @@ def test_fetch_runtime_unknown_arch_and_component_errors():
             {"arch": "arm64", "file": "a.tar.gz", "url": "https://example.invalid/a",
              "sha256": "1" * 64, "extract": "bin/"}]}}), encoding="utf-8")
         got = _run(["--install-dir", str(Path(tmp) / "i"), "--pins", str(pins),
-                    "--platform", "darwin", "--arch", "x64", "--components", "llama"])
+                    "--platform", "darwin", "--arch", "x64", "--components", "prism"])
         assert got.returncode != 0 and "arch=x64" in got.stderr, got.stderr
         got = _run(["--install-dir", str(Path(tmp) / "i"), "--pins", str(pins),
                     "--platform", "darwin", "--arch", "arm64",
                     "--components", "nope"])
         assert got.returncode != 0 and "неизвестные компоненты" in got.stderr, got.stderr
+
+
+def test_fetch_runtime_legacy_llama_pin_migrates_to_prism():
+    """Старый pins-mac с ключом llama: ставится как id реестра prism, без перекачивания."""
+    blobs = _blobs()
+    with tempfile.TemporaryDirectory(prefix="slate-fetch-legacy-") as tmp:
+        served = _setup(tmp, blobs)
+        install = Path(tmp) / "install"
+        with _Server(served) as server:
+            pins = Path(tmp) / "pins-legacy.json"
+            data = _pins(server.port, blobs)
+            data["llama"] = data.pop("prism")
+            data.pop("upstream")
+            pins.write_text(json.dumps(data), encoding="utf-8")
+            got = _run(["--install-dir", str(install), "--pins", str(pins),
+                        "--platform", "darwin", "--arch", "arm64",
+                        "--components", "llama,python"])
+        assert got.returncode == 0, got.stderr
+        assert (install / "bin" / "llama-server").is_file()
+        marker = json.loads((install / "runtime" / ".installed.json")
+                            .read_text(encoding="utf-8"))
+        assert "prism" in marker["components"], marker["components"]
+        assert "llama" not in marker["components"], marker["components"]
+
+
+def test_fetch_runtime_real_pins_dry_run_per_arch():
+    """Реальные pins-mac: arm64 ставит все движки, x64 — только prism (реестр)."""
+    real = str(ROOT / "installer" / "pins-mac.json")
+    with tempfile.TemporaryDirectory(prefix="slate-fetch-plan-") as tmp:
+        arm = _run(["--install-dir", str(Path(tmp) / "i1"), "--pins", real,
+                    "--platform", "darwin", "--arch", "arm64", "--dry-run"])
+        assert arm.returncode == 0, arm.stderr
+        for token in ("ПЛАН prism", "ПЛАН upstream", "ПЛАН strata", "ПЛАН python"):
+            assert token in arm.stderr, arm.stderr
+        x64 = _run(["--install-dir", str(Path(tmp) / "i2"), "--pins", real,
+                    "--platform", "darwin", "--arch", "x64", "--dry-run"])
+        assert x64.returncode == 0, x64.stderr
+        assert "ПЛАН prism" in x64.stderr and "ПЛАН python" in x64.stderr, x64.stderr
+        assert "пропуск upstream" in x64.stderr, x64.stderr
+        assert "пропуск strata" in x64.stderr, x64.stderr
+        assert "ПЛАН upstream" not in x64.stderr and "ПЛАН strata" not in x64.stderr
 
 
 if __name__ == "__main__":

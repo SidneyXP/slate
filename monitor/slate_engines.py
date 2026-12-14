@@ -58,7 +58,8 @@ ENGINES = [
         "serve": True,
         "build": "pinned",
         "enabled": True,
-        "platforms": ("nt",),
+        "platforms": ("nt", "darwin"),
+        "arches": {"nt": ("x64",), "darwin": ("arm64", "x64")},
         "formats": ("gguf",),
         "ggml_types": tuple(t for t, _q in _PRISM_ONLY_TYPES),
         "quants": tuple(q for _t, q in _PRISM_ONLY_TYPES),
@@ -75,7 +76,8 @@ ENGINES = [
         "serve": False,
         "build": "pinned",
         "enabled": True,
-        "platforms": ("nt",),
+        "platforms": ("nt", "darwin"),
+        "arches": {"nt": ("x64",), "darwin": ("arm64",)},
         "formats": ("gguf",),
         "ggml_types": (),
         "quants": (),
@@ -93,6 +95,7 @@ ENGINES = [
         "build": "none",
         "enabled": False,
         "platforms": (),
+        "arches": {},
         "formats": ("gguf",),
         "ggml_types": (),
         "quants": (),
@@ -110,6 +113,7 @@ ENGINES = [
         "build": "pinned",
         "enabled": True,
         "platforms": ("nt", "darwin", "linux"),
+        "arches": {"nt": ("x64",), "darwin": ("arm64",)},
         "formats": ("strata",),
         "ggml_types": (),
         "quants": (),
@@ -162,13 +166,26 @@ def serve_engine_id():
     return eng["id"] if eng else ""
 
 
-def supported(engine):
-    """Есть ли у движка сборка под текущую платформу и разрешена ли установка."""
+def supported(engine, platform_name=None, arch=""):
+    """Есть ли у движка сборка под платформу (и архитектуру) и разрешена ли установка.
+
+    platform_name None — текущая платформа. arch пустой — архитектуру не
+    проверяем (страница компонентов на Windows); fetch-runtime.py передаёт
+    arm64/x64, поэтому upstream на Intel Mac и Strata на Intel Mac честно
+    считаются неподдерживаемыми.
+    """
     if not engine or not engine.get("enabled", True):
         return False
     if (engine or {}).get("build") == "none":
         return False
-    return slate_platform.platform_name() in tuple((engine or {}).get("platforms") or ())
+    name = platform_name or slate_platform.platform_name()
+    if name not in tuple((engine or {}).get("platforms") or ()):
+        return False
+    if arch:
+        allowed = ((engine or {}).get("arches") or {}).get(name)
+        if allowed is not None and str(arch).lower() not in tuple(allowed):
+            return False
+    return True
 
 
 def dir_path(engine, home):

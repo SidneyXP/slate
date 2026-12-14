@@ -1961,6 +1961,9 @@ def start_install(comp, target="pinned", home=None):
         return {"error": "самообновление Slate перезапускает панель: используется "
                          "start_self_update (роут /api/components/install)"}
     eng = engines.get(comp)
+    if eng and not slate_platform.is_windows():
+        return {"error": "движки на macOS ставит installer/mac (pins-mac.json): "
+                         "страница компонентов пишет Windows-пины"}
     if eng and not engines.supported(eng):
         if eng["id"] == "ik_llama":
             return {"error": "у ik_llama.cpp нет официальных сборок: ikawrakow не "

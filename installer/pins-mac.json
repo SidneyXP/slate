@@ -2,9 +2,9 @@
   "schema": 1,
   "platform": "macos",
   "_source_of_truth": "macOS: этот файл (installer/pins-mac.json) — единственный источник пинов для installer/mac/install.command и scripts/fetch-runtime.py. Windows остаётся на installer/pins.json (fetch-runtime.ps1, Inno Setup). Один компонент — один файл пинов, смешивать нельзя: Windows-установщик качает все артефакты из pins.json.",
-  "_arch": "arm64 — Apple Silicon (Metal); x64 — Intel Mac. У Strata x64-ассета в релизе нет: control вендора для mac существует только под arm64.",
+  "_arch": "Ключи = id движков из реестра (prism, upstream, strata) + python. arm64 — Apple Silicon (Metal); x64 — Intel Mac. У Strata x64-ассета в релизе нет (control вендора для mac только arm64), у upstream в b13265 macOS-ассет только arm64: на Intel Mac оба движка недоступны, остаётся prism.",
   "_digests": "SHA256 сняты с release-ассетов GitHub (digest из API) и сверены с SHA256SUMS.txt релиза Strata; скачивание в fetch-runtime.py всегда проверяет байты.",
-  "llama": {
+  "prism": {
     "version": "prism-b12368-cefef7c",
     "repo": "PrismML-Eng/llama.cpp",
     "_flavor": "Форк PrismML (как и Windows-пин): он читает PQ2_0/PTQ1_0 (ggml type 142/143); upstream таких типов не знает. Metal-ядра PQ2_0/PTQ1_0 есть только в форке.",
@@ -24,6 +24,22 @@
         "sha256": "71d60489bc97b4ccd8a6da9d705997383235a863693f7c14966824088395702b",
         "bytes": 12647600,
         "extract": "bin/"
+      }
+    ]
+  },
+  "upstream": {
+    "version": "b13265",
+    "repo": "ggml-org/llama.cpp",
+    "_flavor": "Официальная сборка ggml-org для macOS (Metal). Типов PrismML (PQ2_0/PTQ1_0) не знает.",
+    "_x64": "В релизе b13265 macOS-ассет только arm64 (llama-b13265-bin-macos-arm64.tar.gz): на Intel Mac upstream-движка нет. Пин фиксирует реальные байты релиза; x64 добавится, когда ggml-org его соберёт.",
+    "artifacts": [
+      {
+        "arch": "arm64",
+        "file": "llama-b13265-bin-macos-arm64.tar.gz",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-macos-arm64.tar.gz",
+        "sha256": "aad699da2ec80e62944588d90d88f83eae466481a78e5556c3caffd3f3a56cf7",
+        "bytes": 17539600,
+        "extract": "engines/upstream/"
       }
     ]
   },
@@ -51,6 +67,7 @@
   "strata": {
     "version": "0.2.30",
     "engine": "0.1.77",
+    "repo": "Niko1221/Strata",
     "optional": true,
     "_mac_lag": "mac-ревизия control отстаёт от Windows: в релизе v0.2.30 лежит strata-control-0.1.77-macos-arm64.tar.gz, тогда как Windows-ассет — 0.1.79 (контрол отстаёт на 2 ревизии). Пин фиксирует реальные байты релиза; обновлять вместе с Windows-пином, когда вендор выпустит mac 0.1.79+.",
     "_engine": "Движок Metal Strata тянет сам из своего подписанного feed (strata-feed.json + .sig) — в DMG/пине его нет; control-бандл лишь точка входа.",

@@ -38,7 +38,7 @@ def test_pins_mac_schema_sha_and_arch():
     assert data.get("platform") == "macos", data.get("platform")
     assert "pins.json" in data.get("_source_of_truth", ""), \
         "должно быть документировано разделение pins-mac.json / pins.json"
-    for comp in ("llama", "python", "strata"):
+    for comp in ("prism", "upstream", "python", "strata"):
         spec = data[comp]
         assert spec["version"], comp
         arts = spec["artifacts"]
@@ -50,13 +50,13 @@ def test_pins_mac_schema_sha_and_arch():
             assert art["file"].endswith((".tar.gz", ".tgz")), art
             assert urllib.parse.unquote(art["url"]).endswith(art["file"]), art
             assert isinstance(art["bytes"], int) and art["bytes"] > 0, art
-            assert art["extract"] in ("bin/", "runtime/python/", "tools/strata/"), art
-    llama = {a["arch"]: a for a in data["llama"]["artifacts"]}
-    assert set(llama) == {"arm64", "x64"}, llama
-    assert llama["arm64"]["sha256"] == \
+            assert art["extract"] in ("bin/", "engines/upstream/", "runtime/python/", "tools/strata/"), art
+    prism = {a["arch"]: a for a in data["prism"]["artifacts"]}
+    assert set(prism) == {"arm64", "x64"}, prism
+    assert prism["arm64"]["sha256"] == \
         "374fed1bdc94e078476e3c4eb9d83a2747cec2c132e591d41292141a8da80a6f"
-    assert llama["arm64"]["bytes"] == 13241355
-    assert llama["x64"]["sha256"] == \
+    assert prism["arm64"]["bytes"] == 13241355
+    assert prism["x64"]["sha256"] == \
         "71d60489bc97b4ccd8a6da9d705997383235a863693f7c14966824088395702b"
     py = {a["arch"]: a for a in data["python"]["artifacts"]}
     assert set(py) == {"arm64", "x64"}, py
@@ -111,7 +111,7 @@ def test_install_command_no_root_and_pinned_runtime():
     assert not re.search(r"(?m)^\s*sudo\b", text), "install.command не должен звать sudo"
     assert "scripts/fetch-runtime.py" in text
     assert "installer/pins-mac.json" in text
-    assert "--platform darwin" in text and "--components llama,python,strata" in text
+    assert "--platform darwin" in text and "--components prism,upstream,python,strata" in text
     assert "python.path" in text and "slate-run.sh" in text
     assert "org.slate.panel.plist.tpl" in text and "plutil -lint" in text
     assert "launchctl load -w" in text

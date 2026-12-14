@@ -36,7 +36,10 @@ import zipfile
 AGENT = "Slate-Fetch-Runtime/1.0"
 HTTP_TIMEOUT = 60
 MARKER_NAME = ".installed.json"
-COMPONENT_ORDER = ("llama", "python", "strata")
+# id движков = id из реестра monitor/slate_engines.py; python — не движок
+COMPONENT_ORDER = ("prism", "upstream", "python", "strata")
+# Старые имена (pins-mac до миграции): llama -> prism, без перекачивания.
+LEGACY_COMPONENTS = {"llama": "prism", "llama-upstream": "upstream"}
 STRATA_ENTRY_NAMES = ("strata", "strata.cmd", "strata.exe", "strata.bat")
 
 
@@ -90,6 +93,65 @@ def default_install_dir(platform_name):
         return os.path.join(base, "Slate")
     base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
     return os.path.join(base, "Slate")
+
+
+_REGISTRY = None
+
+
+def registry_module():
+    """Реестр движков (monitor/slate_engines.py) рядом со скриптом; None — без него.
+
+    В DMG лежит APP/scripts/fetch-runtime.py и APP/monitor/slate_engines.py;
+    в репозитории — scripts/ и monitor/ на уровень выше. Каталоги движков,
+    поддержка платформы и архитектуры берутся из реестра, а не из пинов.
+    """
+    global _REGISTRY
+    if _REGISTRY is not None:
+        return _REGISTRY or None
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for cand in (os.path.join(repo, "monitor"), os.path.join(repo, "..", "monitor")):
+        if os.path.isfile(os.path.join(cand, "slate_engines.py")):
+            cand = os.path.abspath(cand)
+            if cand not in sys.path:
+                sys.path.insert(0, cand)
+            try:
+                import slate_engines
+            except Exception as exc:           # без реестра — старый путь по extract
+                info("реестр движков недоступен: %s" % exc)
+                _REGISTRY = False
+                return None
+            _REGISTRY = slate_engines
+            return _REGISTRY
+    _REGISTRY = False
+    return None
+
+
+def canonical_component(name):
+    """Имя компонента из CLI: старый llama -> prism."""
+    key = str(name or "").strip().lower()
+    return LEGACY_COMPONENTS.get(key, key)
+
+
+def pin_key(component, pins):
+    """Ключ в пинах: id движка, а для старых пинов — их прежнее имя."""
+    if component in pins:
+        return component
+    for old, new in LEGACY_COMPONENTS.items():
+        if new == component and old in pins:
+            return old
+    return component
+
+
+def default_extract(component, registry=None):
+    """Каталог компонента по реестру (движки) или по умолчанию (python/старые пины)."""
+    eng = registry.get(component) if registry is not None else None
+    if eng is not None:
+        return tuple(eng.get("dir") or ())
+    if component == "python":
+        return ("runtime", "python")
+    if component == "strata":
+        return ("tools", "strata")
+    return ("bin",)
 
 
 def python_rel_path(platform_name):
@@ -294,12 +356,21 @@ def _strata_entry(root):
     return sorted(candidates)[0][1] if candidates else ""
 
 
-def install_component(component, spec, artifact, install_dir, platform_name):
-    """Распаковать артефакт в каталог компонента; вернуть {install info}."""
-    target_rel = str(artifact.get("extract") or "").strip("/") or (
-        "bin/" if component == "llama" else
-        "runtime/python/" if component == "python" else "tools/strata/")
-    target = os.path.join(install_dir, *[p for p in target_rel.split("/") if p])
+def install_component(component, spec, artifact, install_dir, platform_name,
+                      registry=None):
+    """Распаковать артефакт в каталог компонента; вернуть {install info}.
+
+    Каталог движка — из реестра (HOME/bin, HOME/engines/upstream, HOME/tools/strata),
+    а не из произвольного extract пина; extract остаётся запасным путём для
+    старых пинов и python.
+    """
+    if registry is not None and registry.get(component) is not None:
+        target = registry.dir_path(registry.get(component), install_dir)
+    else:
+        rel = str(artifact.get("extract") or "").strip("/")
+        if not rel:
+            rel = "/".join(default_extract(component))
+        target = os.path.join(install_dir, *[p for p in rel.split("/") if p])
     stage = tempfile.mkdtemp(prefix="slate-rt-%s-" % component, dir=install_dir)
     try:
         extracted = os.path.join(stage, "out")
@@ -392,14 +463,18 @@ def append_runtime_log(install_dir, records):
                   fh, ensure_ascii=False, indent=1)
 
 
-def component_installed(component, spec, artifact, install_dir, platform_name):
+def component_installed(component, spec, artifact, install_dir, platform_name,
+                        registry=None):
     """Уже стоит эта версия и файлы на месте? (skip без --force)."""
     marker = read_marker(install_dir)
     prev = (marker.get("components") or {}).get(component) or {}
     if str(prev.get("version") or "") != str(spec.get("version") or ""):
         return False
-    target = os.path.join(install_dir, *[p for p in str(
-        artifact.get("extract") or "").strip("/").split("/") if p])
+    if registry is not None and registry.get(component) is not None:
+        target = registry.dir_path(registry.get(component), install_dir)
+    else:
+        target = os.path.join(install_dir, *[p for p in str(
+            artifact.get("extract") or "").strip("/").split("/") if p])
     if component == "python":
         return os.path.isfile(os.path.join(target, *python_rel_path(platform_name)))
     if component == "strata":
@@ -442,8 +517,16 @@ def main(argv=None):
         fail("неизвестная архитектура %r: arm64|x64" % arch)
     pins_path = args.pins or default_pins_path()
     pins = load_pins(pins_path)
-    wanted = [x.strip().lower() for x in str(args.components or "").split(",") if x.strip()]
-    unknown = [x for x in wanted if x not in COMPONENT_ORDER]
+    registry = registry_module()
+    wanted, unknown = [], []
+    for raw in str(args.components or "").split(","):
+        if not raw.strip():
+            continue
+        component = canonical_component(raw)
+        if component not in COMPONENT_ORDER or pin_key(component, pins) not in pins:
+            unknown.append(raw.strip())
+            continue
+        wanted.append(component)
     if unknown:
         fail("неизвестные компоненты: %s" % ", ".join(unknown))
     os.makedirs(install_dir, exist_ok=True)
@@ -452,10 +535,16 @@ def main(argv=None):
     marker = read_marker(install_dir)
     records = []
     for component in wanted:
-        spec = pins.get(component) or {}
+        spec = pins.get(pin_key(component, pins)) or {}
         if not isinstance(spec, dict):
             fail("в пинах нет компонента %s" % component)
         version = str(spec.get("version") or "")
+        eng = registry.get(component) if registry is not None else None
+        if eng is not None and not registry.supported(eng, platform_name, arch):
+            # движок без сборки под эту платформу/архитектуру (upstream x64,
+            # Strata x64, ik_llama): честно пропускаем, остальное ставим
+            info("пропуск %s: нет сборки под %s/%s (реестр)" % (component, platform_name, arch))
+            continue
         try:
             artifact = select_artifact(spec, arch, component)
         except RuntimeError as exc:
@@ -464,10 +553,14 @@ def main(argv=None):
                 continue
             fail(str(exc))
         if args.dry_run:
-            info("ПЛАН %s %s -> %s" % (component, version, artifact.get("extract")))
+            if eng is not None:
+                target = registry.dir_path(eng, install_dir)
+            else:
+                target = artifact.get("extract")
+            info("ПЛАН %s %s -> %s" % (component, version, target))
             continue
         if not args.force and component_installed(component, spec, artifact,
-                                                 install_dir, platform_name):
+                                                 install_dir, platform_name, registry):
             info("%s %s уже установлен (skip; --force для переустановки)"
                  % (component, version))
             continue
@@ -478,7 +571,7 @@ def main(argv=None):
                 os.path.join(install_dir, "tools", "downloads", component),
                 offline_dir=args.offline_dir, force=args.force)
             result = install_component(component, spec, artifact, install_dir,
-                                       platform_name)
+                                       platform_name, registry)
         except RuntimeError as exc:
             fail("%s: %s" % (component, exc))
         marker.setdefault("components", {})[component] = {

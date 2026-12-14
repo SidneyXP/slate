@@ -98,13 +98,13 @@ say "код обновлён (runtime-state не тронут)"
 # --- 3. pinned-рантайм: python/llama/strata, SHA256 ---------------------------
 OFFLINE_ARGS=""
 [ -n "${SLATE_OFFLINE_DIR:-}" ] && OFFLINE_ARGS="--offline-dir $SLATE_OFFLINE_DIR"
-say "ставлю рантайм по пинам (python, llama.cpp, strata)…"
+say "ставлю рантайм по пинам (python, PrismML, upstream llama.cpp, strata)…"
 # shellcheck disable=SC2086
 "$BOOT_PY" "$SRC/scripts/fetch-runtime.py" \
   --install-dir "$SLATE_HOME" \
   --pins "$SRC/installer/pins-mac.json" \
   --platform darwin --arch "$PIN_ARCH" \
-  --components llama,python,strata $OFFLINE_ARGS
+  --components prism,upstream,python,strata $OFFLINE_ARGS
 
 PY="$("$BOOT_PY" "$SRC/scripts/fetch-runtime.py" --install-dir "$SLATE_HOME" \
       --platform darwin --print-python)"

@@ -64,6 +64,14 @@ DMG **не подписан и не нотаризован** (Apple Developer ID
 (ggml type 142/143) — квантования моделей Ternary-Bonsai 2/2.5. Upstream llama.cpp
 такие файлы отвергает; Metal-ядра этих типов тоже есть только в форке.
 
+Ключи пинов — id движков из реестра (`monitor/slate_engines.py`): `prism`, `upstream`,
+`strata` (+ `python`). Старый ключ `llama` читается как `prism` без перекачивания
+(`LEGACY_COMPONENTS` в `scripts/fetch-runtime.py`).
+
+Второй движок, `upstream` (`ggml-org/llama.cpp`, b13265), ставится в
+`engines/upstream/` только на Apple Silicon: в релизе b13265 macOS-ассет есть
+только `arm64`. На Intel Mac доступен один GGUF-движок — PrismML (`bin/`).
+
 Strata control для mac существует **только под arm64** (в релизе v0.2.30 нет
 `macos-x86_64`-ассета). На Intel Mac панель и llama.cpp работают, а Strata-
 провайдер недоступен — это ограничение вендора, не установщика.
@@ -84,9 +92,11 @@ signed feed (`strata-feed.json` + `.sig`, подписанный feed) при п
 1. Копирует `monitor/` в `~/Applications/Slate/monitor` (rsync, runtime-state
    исключён — настройки/состояние/логи остаются).
 2. `scripts/fetch-runtime.py`: скачивает pinned-архивы, сверяет SHA256,
-   распаковывает в `bin/` (llama.cpp), `runtime/python/` (Python), `tools/strata/`
-   (Strata). Повторный запуск с той же версией — skip; `--force` у
-   fetch-runtime.py переустанавливает.
+   распаковывает в каталоги реестра: `bin/` (prism), `engines/upstream/`
+   (upstream llama.cpp, только Apple Silicon), `runtime/python/` (Python),
+   `tools/strata/` (Strata, только Apple Silicon). Движок без сборки под
+   архитектуру пропускается с пояснением. Повторный запуск с той же версией —
+   skip; `--force` у fetch-runtime.py переустанавливает.
 3. Пишет `python.path` и генерирует `slate-run.sh` (запуск `slate.py`, лог
    `logs/slate.out` с ротацией после 512 КБ).
 4. Ставит `~/Library/LaunchAgents/org.slate.panel.plist` (`RunAtLoad=true`,

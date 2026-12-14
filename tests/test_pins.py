@@ -17,16 +17,19 @@ def test_pins():
     assert data["prism"]["cuda"] == "13.3"
     assert data["python"]["version"].startswith("3.13.")
 
-def test_mac_pins_same_llama_flavor():
+def test_mac_pins_same_ids_as_registry():
     mac = json.loads(PINS_MAC.read_text(encoding="utf-8"))
     win = json.loads(PINS.read_text(encoding="utf-8"))
-    assert mac["llama"]["version"] == win["prism"]["version"]
-    assert mac["llama"]["repo"] == win["prism"]["repo"]
-    for art in mac["llama"]["artifacts"]:
+    assert mac["prism"]["version"] == win["prism"]["version"]
+    assert mac["prism"]["repo"] == win["prism"]["repo"]
+    for art in mac["prism"]["artifacts"]:
         assert "PrismML-Eng/llama.cpp" in art["url"], art
         assert re.fullmatch(r"[0-9a-f]{64}", art["sha256"]), art
+    assert mac["upstream"]["version"] == win["upstream"]["version"] == "b13265"
+    assert [a["arch"] for a in mac["upstream"]["artifacts"]] == ["arm64"]
+    assert mac["strata"]["repo"] == win["strata"]["repo"]
 
 if __name__ == "__main__":
     test_pins()
-    test_mac_pins_same_llama_flavor()
+    test_mac_pins_same_ids_as_registry()
     print("pins ok")
