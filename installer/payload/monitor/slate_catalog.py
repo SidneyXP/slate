@@ -138,7 +138,20 @@ def search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=T
             raise ValueError("неизвестный движок: %s (есть: %s)"
                              % (want, ", ".join(engine_registry.ids())))
         items = [x for x in items if x.get("engine_hint") == want]
-    return {"items": items, "next_cursor": _link_next(hdrs), "engine": want}
+    notice = ""
+    if want and not items:
+        eng = engine_registry.get(want) or {}
+        if eng.get("build") == "none" or not eng.get("quants"):
+            notice = ("Фильтр по «%s»: у движка нет закреплённых квантов в реестре%s, "
+                      "поэтому модели для него в выдаче Hugging Face не определить. "
+                      "Слот отмечен «нет сборки» в «Компонентах»."
+                      % (eng.get("title") or want,
+                         " и нет официальной сборки" if eng.get("build") == "none" else ""))
+        else:
+            notice = ("Фильтр по «%s»: в этой выдаче нет моделей с таким движком — "
+                      "измените запрос или страницу." % (eng.get("title") or want))
+    return {"items": items, "next_cursor": _link_next(hdrs), "engine": want,
+            "notice": notice}
 
 
 def engine_hint(meta):

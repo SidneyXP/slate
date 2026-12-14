@@ -2451,21 +2451,25 @@ def engine_offer(engine_id, types=(), action=""):
     if not eng:
         return {}
     try:
-        probe = components.probe_engine(eng["id"], HOME)
+        state = components.engine_install_state(eng["id"], HOME)
     except Exception:
-        probe = {}
+        state = {}
     try:
         installable = bool(engine_registry.supported(eng))
         dest = engine_registry.dir_path(eng, HOME)
     except Exception:
         installable, dest = False, ""
-    installed = bool(probe.get("installed"))
+    # «установлен» — только нужная сборка: чужой exe в bin/ не считается
+    installed = bool(state.get("ok"))
     action = action or ("switch" if installed else "download")
     wanted = sorted({int(t) for t in (types or ()) if str(t).strip().isdigit()})
     names = engine_type_names()
     quants = [names[t] for t in wanted if t in names]
     return {"engine": eng["id"], "title": eng["title"], "desc": eng.get("desc") or "",
             "installed": installed, "installable": installable, "dir": dest,
+            "version": str(state.get("version") or ""),
+            "pinned": str(state.get("pinned") or ""),
+            "matches_pin": state.get("matches_pin"),
             "action": action, "types": wanted, "quants": quants,
             "quant": quants[0] if quants else "", "current": current_engine_id(),
             "href": "setup.html?engine=%s#components-card" % eng["id"],
@@ -2526,7 +2530,11 @@ def engine_proposal_for_types(types, registry=None):
             return None                  # сборка слота тип читает (или её не проверить)
         installed, action = False, "download"   # в bin/ другая сборка: нужна пиновая
     else:
-        installed = bool(reg.installed(eng, HOME))
+        if reg is engine_registry:
+            # нужная сборка, а не любой exe в каталоге движка
+            installed = bool(components.engine_install_state(target_id, HOME).get("ok"))
+        else:
+            installed = bool(reg.installed(eng, HOME))
         action = "switch" if installed else "download"
     quants = [names[t] for t in sorted(wanted) if t in names]
     return {
@@ -2554,8 +2562,8 @@ def proposal_message(action, engine, types, names=None):
         return ("Модель написана в формате %s: её читает движок «%s», и он уже установлен — "
                 "переключите Slate на него в «Компонентах»." % (label, title))
     return ("Модель написана в формате %s: такие файлы читает только движок «%s». "
-            "В рабочем слоте bin/ его нет — поставьте пин-сборку в «Компонентах», "
-            "и модель запустится." % (label, title))
+            "Нужной пин-сборки у Slate нет — поставьте её в «Компонентах», и модель "
+            "запустится." % (label, title))
 
 
 def model_engine_proposal(path="", registry=None):
@@ -2792,20 +2800,66 @@ def current_engine_id():
     return matcher(exe, HOME) if matcher else ""
 
 
+def engine_process_pids(engine_id):
+    """PID процессов, запущенных из каталога движка ([] — файлы никто не держит)."""
+    eng = engine_registry.get(engine_id)
+    if not eng:
+        return []
+    root = os.path.normcase(os.path.abspath(engine_registry.dir_path(eng, HOME)))
+    try:
+        import psutil
+    except Exception:
+        return []
+    pids = []
+    try:
+        procs = list(psutil.process_iter(["pid", "exe"]))
+    except Exception:
+        return []
+    for proc in procs:
+        try:
+            info = proc.info or {}
+            exe = os.path.normcase(os.path.abspath(str(info.get("exe") or "")))
+        except Exception:
+            continue
+        if exe.startswith(root + os.sep):
+            pid = int(info.get("pid") or 0)
+            if pid:
+                pids.append(pid)
+    return sorted(set(pids))
+
+
 def switch_engine(engine_id):
     """Переключить рабочий движок: exe из его каталога -> конфиг и start-engine.bat.
 
-    Движок должен быть установлен. Текущий сервер не трогаем: новый движок
-    применится при следующей загрузке модели. Переключение — состояние конфигурации,
-    поэтому оно и делает движок «активным» (его нельзя удалить).
+    Движок должен быть установлен и совпадать с пином; переключение на запущенный
+    из своего каталога движок запрещено («остановите сервер»), чтобы не менять
+    конфигурацию у работающего процесса. Все проверки — до записи батника:
+    при отказе ничего не меняется. Новый движок применится при следующей
+    загрузке модели; выбор сохраняется в start-engine.bat (main читает его exe).
     """
     eng = engine_registry.get(engine_id)
     if not eng:
         return {"ok": False, "error": "неизвестный движок: %s" % (engine_id or "(пусто)")}
-    exe = engine_registry.find_exe(eng, HOME)
-    if not exe:
+    state = components.engine_install_state(eng["id"], HOME)
+    if not state.get("installed"):
         return {"ok": False, "engine": eng["id"],
                 "error": "движок не установлен: %s" % eng["title"]}
+    if state.get("matches_pin") is False:
+        return {"ok": False, "code": 409, "engine": eng["id"],
+                "error": "сборка %s не соответствует пину %s (в каталоге %s): "
+                         "переустановите движок" % (state.get("version") or "?",
+                                                    state.get("pinned") or "?",
+                                                    state.get("dir") or "")}
+    if eng["id"] == current_engine_id():
+        return {"ok": True, "already": True, "engine": eng["id"], "title": eng["title"],
+                "exe": state.get("exe") or "", "installed": True,
+                "message": "движок %s уже выбран для запуска" % eng["title"]}
+    running = engine_process_pids(eng["id"])
+    if running:
+        return {"ok": False, "code": 409, "engine": eng["id"], "pids": running,
+                "error": "движок %s сейчас запущен (pid %s): остановите сервер и повторите"
+                         % (eng["title"], ", ".join(str(p) for p in running))}
+    exe = state.get("exe") or engine_registry.find_exe(eng, HOME)
     conf = APP.get("conf") or CONF
     bat = conf.get("start_bat") or CONF["start_bat"]
     try:
@@ -2815,7 +2869,12 @@ def switch_engine(engine_id):
         return {"ok": False, "engine": eng["id"],
                 "error": "не удалось записать start-engine.bat: %s" % exc}
     conf["engine_exe"] = exe
+    warnings = []
+    if state.get("matches_pin") is None:
+        warnings.append("версию сборки прочитать не удалось: %s"
+                        % (state.get("version") or "пусто"))
     return {"ok": True, "engine": eng["id"], "title": eng["title"], "exe": exe,
+            "warnings": warnings,
             "message": "выбран движок %s: применится при следующей загрузке модели" % eng["title"]}
 
 
@@ -4511,7 +4570,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": {"message": "нужно подтверждение (confirm)"}}, 400)
         res = switch_engine(obj.get("id"))
         if not res.get("ok"):
-            return self._json({"ok": False, "error": {"message": res.get("error") or "не удалось"}}, 400)
+            code = 409 if int(res.get("code") or 400) == 409 else 400
+            return self._json({"ok": False, "engine": res.get("engine"),
+                               "error": {"message": res.get("error") or "не удалось",
+                                         "code": code}}, code)
         return self._json(res)
 
     def api_components_slate_update(self, obj):

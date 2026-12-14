@@ -96,6 +96,23 @@ def test_detail_marks_group_engine_by_quant():
     assert by_series["Ternary-Bonsai-2.5-27B-Q2_0.gguf"]["engine_hint"] == "upstream"
 
 
+def test_ik_llama_filter_explains_empty_result():
+    """Слот без сборки: пустой фильтр объяснён, а не просто «ничего нет»."""
+    got = _search([BONSAI, GPTOSS], engine="ik_llama")
+    assert got["items"] == [], got["items"]
+    notice = str(got.get("notice") or "")
+    assert "ik_llama" in notice and "нет сборки" in notice, notice
+
+
+def test_quant_rows_badge_by_engine_hint():
+    """Строки квантов показывают движок группы (engine_hint), не общий llama.cpp."""
+    js = (ROOT / "monitor" / "web" / "setup.js").read_text(encoding="utf-8")
+    assert "if (g.engine_hint) return g.engine_hint;" in js, \
+        "бейдж кванта не берёт движок группы из API"
+    assert '"PrismML"' in js and '"llama.cpp upstream"' in js, "нет подписей движков"
+    assert "У ik_llama.cpp нет официальных сборок" in js, "нет пояснения пустого фильтра"
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

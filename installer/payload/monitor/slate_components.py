@@ -500,6 +500,47 @@ def probe_engine(engine_id, home=None):
             "dir": engines.dir_path(eng, home)}
 
 
+def _pin_version_matches(pinned, got):
+    """Совпадает ли версия сборки с пином (True/False/None — сравнить нельзя).
+
+    Пин llama.cpp — «prism-b12368-cefef7c», а `--version` печатает «b12368»:
+    установленный токен входит в версию пина — это та же сборка.
+    """
+    pin = str(pinned or "").strip().lower()
+    cur = str(got or "").strip().lower()
+    if not pin or not cur:
+        return None
+    if pin == cur:
+        return True
+    return cur in pin
+
+
+def engine_install_state(engine_id, home=None):
+    """Состояние движка против пина: установлен ли и та ли это сборка.
+
+    «Установлен» для предложения при загрузке (engine_offer) — только ok:
+    любой чужой exe в bin/ нужной сборкой не считается. matches_pin None —
+    версию не прочитать (не врём ни в ту, ни в другую сторону).
+    """
+    home = home or HOME
+    eng = engines.get(engine_id)
+    if not eng:
+        return {"installed": False, "version": "", "pinned": "", "matches_pin": None,
+                "ok": False, "exe": "", "dir": ""}
+    if eng.get("flavor") == "strata":
+        probe = probe_strata(home)
+    else:
+        probe = probe_engine(engine_id, home)
+    version = str(probe.get("version") or "")
+    pinned = str(pins_for(engine_id, home).get("version") or "")
+    matches = _pin_version_matches(pinned, version)
+    return {"installed": bool(probe.get("installed")), "version": version,
+            "pinned": pinned, "matches_pin": matches,
+            "ok": bool(probe.get("installed")) and matches is True,
+            "exe": str(probe.get("exe") or ""),
+            "dir": str(probe.get("dir") or engines.dir_path(eng, home))}
+
+
 def active_engine_id(home=None):
     """Движок из текущей конфигурации сервера (hook из slate.py).
 
@@ -2516,6 +2557,8 @@ def list_components(home=None):
             item["engine_shared_cuda"] = bool(eng.get("shared_cuda"))
             item["engine_serve_slot"] = bool(eng.get("serve"))
             item["engine_active"] = cid == active_engine_id(home)
+            item["engine_pin_matches"] = _pin_version_matches(pinned,
+                                                              probe.get("version") or "")
             item["deletable"] = bool(engines.supported(eng) and not item["engine_active"])
         items.append(item)
     if not slate_platform.is_windows():

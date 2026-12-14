@@ -255,7 +255,14 @@
     "Модель и текущий сервер не перезапускаются: новый движок применится при следующей загрузке модели.": "The model and the running server are not restarted: the new engine applies the next time a model is loaded.",
     "Активный движок удалить нельзя.": "The active engine cannot be deleted.",
     "Движок удалён: ": "Engine deleted: ",
-    "Не удалось выполнить с движком: ": "Could not apply the engine action: "
+    "Не удалось выполнить с движком: ": "Could not apply the engine action: ",
+    "PrismML": "PrismML", "llama.cpp upstream": "llama.cpp upstream",
+    "Читается форком PrismML (PQ2_0/PTQ1_0/PQ2_0M)": "Read by the PrismML fork (PQ2_0/PTQ1_0/PQ2_0M)",
+    "Читается официальной сборкой upstream llama.cpp": "Read by the official upstream llama.cpp build",
+    "ik_llama.cpp: официальных Windows-сборок нет": "ik_llama.cpp: no official Windows builds",
+    "У ik_llama.cpp нет официальных сборок и закреплённых квантов в реестре: модели для него в выдаче Hugging Face не определить. Слот помечен «нет сборки» в «Компонентах».": "ik_llama.cpp has no official builds and no fixed quants in the registry, so Hugging Face results cannot be attributed to it. The slot is marked 'no build' on the Components page.",
+    "Под фильтр по движку «": "Nothing matches the engine filter '",
+    "» ничего не подошло: измените запрос или страницу.": "': change the query or page."
   };
 
   var FRAG = [

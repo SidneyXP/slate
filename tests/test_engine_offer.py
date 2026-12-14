@@ -88,19 +88,33 @@ def test_prism_quant_refuses_and_offers_prismml():
     assert calls["n"] == 0, "движок запускался для несовместимого файла"
 
 
+def _with_state(state, fn):
+    """Подмена состояния движка (пин/версия) без запуска --version."""
+    saved = slate.components.engine_install_state
+    slate.components.engine_install_state = lambda engine_id, home=None: dict(state)
+    try:
+        return fn()
+    finally:
+        slate.components.engine_install_state = saved
+
+
 def test_installed_engine_is_offered_as_switch():
-    with tempfile.TemporaryDirectory(prefix="slate-offer-home-") as tmp:
-        home = Path(tmp)
-        (home / "bin").mkdir()
-        (home / "bin" / "llama-server.exe").write_bytes(b"MZ")
-        saved_home = slate.HOME
-        slate.HOME = str(home)
-        try:
-            offer = slate.engine_offer("prism")
-        finally:
-            slate.HOME = saved_home
-        assert offer.get("installed") is True, offer
-        assert offer.get("action") == "switch", offer
+    state = {"installed": True, "version": "b12368", "pinned": "prism-b12368-cefef7c",
+             "matches_pin": True, "ok": True, "exe": "bin/llama-server.exe", "dir": "bin"}
+    offer = _with_state(state, lambda: slate.engine_offer("prism"))
+    assert offer.get("installed") is True, offer
+    assert offer.get("action") == "switch", offer
+    assert offer.get("matches_pin") is True, offer
+
+
+def test_wrong_build_in_bin_is_not_installed():
+    """Чужой exe в каталоге движка: не «установлен», предлагается пин-скачивание."""
+    state = {"installed": True, "version": "b13146", "pinned": "prism-b12368-cefef7c",
+             "matches_pin": False, "ok": False, "exe": "bin/llama-server.exe", "dir": "bin"}
+    offer = _with_state(state, lambda: slate.engine_offer("prism"))
+    assert offer.get("installed") is False, offer
+    assert offer.get("action") == "download", offer
+    assert offer.get("version") == "b13146" and offer.get("pinned"), offer
 
 
 def test_compatible_model_has_no_engine_offer():

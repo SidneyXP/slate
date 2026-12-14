@@ -191,6 +191,16 @@ function rowHtml(id) {
   </div>`;
 }
 
+function engineEmptyNote() {
+  if (!RW.engine) {
+    return "Под фильтр ничего не подошло — включите «не влезает» или измените запрос.";
+  }
+  if (RW.engine === "ik_llama") {
+    return "У ik_llama.cpp нет официальных сборок и закреплённых квантов в реестре: модели для него в выдаче Hugging Face не определить. Слот помечен «нет сборки» в «Компонентах».";
+  }
+  return `Под фильтр по движку «${ENGINE_LABEL[RW.engine] || RW.engine}» ничего не подошло: измените запрос или страницу.`;
+}
+
 function renderRemote() {
   const box = $("#remote-repos");
   const on = new Set([...document.querySelectorAll("#rfilters input[data-fit]:checked")].map(i => i.dataset.fit));
@@ -215,7 +225,7 @@ function renderRemote() {
       : d.error ? `<div class="rquant"><p class="note" style="color:var(--err)">${esc(d.error)}</p></div>`
       : quantBlockHtml(d);
     return row + block;
-  }).join("") || `<p class="note">Под фильтр ничего не подошло — включите «не влезает» или измените запрос.</p>`;
+  }).join("") || `<p class="note">${esc(engineEmptyNote())}</p>`;
   text_page();
 }
 
@@ -352,13 +362,21 @@ function fitBadge(fit) {
 const ENGINE_TITLE = {
   "llama.cpp": "Запускается движком llama.cpp",
   strata: "Запускается движком Strata",
+  prism: "Читается форком PrismML (PQ2_0/PTQ1_0/PQ2_0M)",
+  upstream: "Читается официальной сборкой upstream llama.cpp",
+  ik_llama: "ik_llama.cpp: официальных Windows-сборок нет",
   aux: "Вспомогательный файл или репозиторий без самостоятельной модели",
+};
+const ENGINE_LABEL = {
+  "llama.cpp": "llama.cpp", strata: "Strata", prism: "PrismML",
+  upstream: "llama.cpp upstream", ik_llama: "ik_llama.cpp", aux: "компаньон",
 };
 function engineBadge(kind, title) {
   if (!kind) return "";
-  const cls = kind === "llama.cpp" ? "engine-llama" : kind === "strata" ? "engine-strata" : "engine-aux";
-  const label = kind === "aux" ? "компаньон" : kind === "strata" ? "Strata" : "llama.cpp";
-  return `<span class="badge ${cls}" title="${esc(title || ENGINE_TITLE[kind] || "")}">${label}</span>`;
+  const llamaFamily = kind === "llama.cpp" || kind === "prism" || kind === "upstream";
+  const cls = kind === "strata" ? "engine-strata" : llamaFamily ? "engine-llama" : "engine-aux";
+  const label = ENGINE_LABEL[kind] || kind;
+  return `<span class="badge ${cls}" title="${esc(title || ENGINE_TITLE[kind] || "")}">${esc(label)}</span>`;
 }
 function engineBadges(kinds) {
   return (kinds || []).map(k => engineBadge(k)).join("");
@@ -373,10 +391,12 @@ function engineMetaMark(basis) {
 function groupEngineKind(g) {
   if (!g) return "";
   if (g.aux) return "aux";
+  // движок группы приходит из API (engine_hint реестра): PrismML, upstream, Strata
+  if (g.engine_hint) return g.engine_hint;
   const series = String(g.series || "").toLowerCase();
   if (g.engine === "strata" || g.kind === "strata" || series.endsWith(".strata")) return "strata";
-  if (g.engine === "llama.cpp" || g.kind === "llama.cpp" || series.endsWith(".gguf")) return "llama.cpp";
-  return "llama.cpp";                  // группы каталога — только GGUF-кванты и Strata-паки
+  if (g.engine === "llama.cpp" || g.kind === "llama.cpp" || series.endsWith(".gguf")) return "upstream";
+  return "upstream";                   // группы каталога — только GGUF-кванты и Strata-паки
 }
 
 /* кванты разворачиваются прямо под выбранной моделью (аккордеон), а не отдельным
