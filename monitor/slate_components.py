@@ -897,7 +897,7 @@ def check_latest(comp, home=None):
         if comp == "cuda":
             release = cuda_release_entry()
             pick = cuda_latest_choice(release, cuda_major(home))
-            return {"version": pick["variant"].split("cuda-", 1)[1],
+            return {"version": cuda_variant_norm(pick["variant"]),
                     "assets": [pick["asset"]],
                     "variants": [x["variant"] for x in cuda_variants(release)],
                     "error": ""}
@@ -1200,6 +1200,22 @@ _LLAMA_BIN_RE = re.compile(
 _CUDART_RE = re.compile(r"^cudart-llama-bin-win-(cuda-[\d.]+)-x64\.zip$", re.I)
 
 
+_CUDA_VARIANT_PREFIX = "cuda-"
+
+
+def cuda_variant_norm(value):
+    """Единый вид CUDA-варианта для сравнений.
+
+    Ассеты llama.cpp зовут вариант «cuda-13.5», а пин llama.cuda — «13.5».
+    Любое сравнение вариантов идёт через этот helper: 'cuda-13.5', 'CUDA-13.5 ',
+    '13.5' -> '13.5'.
+    """
+    s = str(value or "").strip()
+    if s.lower().startswith(_CUDA_VARIANT_PREFIX):
+        s = s[len(_CUDA_VARIANT_PREFIX):].strip()
+    return s
+
+
 def _cuda_key(version):
     return tuple(int(x) for x in re.findall(r"\d+", version or "")) or (0,)
 
@@ -1238,17 +1254,17 @@ def llama_artifacts(home, target="pinned", entry=None):
         if not cuda:
             raise RuntimeError("в latest-релизе llama.cpp нет CUDA-сборки для Windows")
         # приоритет — та же CUDA, что в пине: не апгрейдим драйвер молча
-        want_cuda = str(pins_for("llama", home).get("cuda") or "")
+        want_cuda = cuda_variant_norm(pins_for("llama", home).get("cuda"))
         main, variant = cuda[0]
         if want_cuda:
             for art, ver in cuda:
-                if ver == "cuda-" + want_cuda:
+                if cuda_variant_norm(ver) == want_cuda:
                     main, variant = art, ver
                     break
         chosen.append(main)
-        cuda_version = variant.split("cuda-", 1)[1]
+        cuda_version = cuda_variant_norm(variant)
         for art, version in sorted(cudarts, key=lambda x: _cuda_key(x[1]), reverse=True):
-            if version == cuda_version:
+            if cuda_variant_norm(version) == cuda_version:
                 chosen.append(art)
                 break
     else:
@@ -1264,9 +1280,9 @@ def llama_artifacts(home, target="pinned", entry=None):
 
 
 def cuda_pinned_variant(home=None):
-    """CUDA-вариант пина (pins llama.cuda), например 13.5."""
-    return str(pins_for("llama", home).get("cuda")
-               or FALLBACK_PINS["llama"].get("cuda") or "")
+    """CUDA-вариант пина (pins llama.cuda) в едином виде, например 13.5."""
+    return cuda_variant_norm(pins_for("llama", home).get("cuda")
+                             or FALLBACK_PINS["llama"].get("cuda") or "")
 
 
 def cuda_pinned_artifact(home=None):
@@ -1277,12 +1293,12 @@ def cuda_pinned_artifact(home=None):
             if _CUDART_RE.match(str(a.get("file") or ""))]
     if not arts:
         raise RuntimeError("в pins.json нет cudart-артефакта llama.cpp")
-    want = str(cfg.get("cuda") or "")
+    want = cuda_variant_norm(cfg.get("cuda"))
     art = arts[0]
     if want:
         for cand in arts:
             m = _CUDART_RE.match(str(cand.get("file") or ""))
-            if m and m.group(1).lower() == "cuda-" + want:
+            if m and cuda_variant_norm(m.group(1)) == want:
                 art = cand
                 break
     sha = _digest_sha(art.get("sha256"))
@@ -1309,12 +1325,12 @@ def cuda_latest_choice(entry, major):
     if not items:
         raise RuntimeError("в latest-релизе llama.cpp нет cudart-сборки для Windows")
     same = [x for x in items
-            if not major or _cuda_key(x["variant"])[0] == int(major)]
+            if not major or _cuda_key(cuda_variant_norm(x["variant"]))[0] == int(major)]
     if not same:
         raise RuntimeError("в latest-релизе llama.cpp нет cudart для CUDA %d.x "
                            "(доступны: %s)"
                            % (int(major), ", ".join(x["variant"] for x in items)))
-    return max(same, key=lambda x: _cuda_key(x["variant"]))
+    return max(same, key=lambda x: _cuda_key(cuda_variant_norm(x["variant"])))
 
 
 def cuda_major(home=None):
