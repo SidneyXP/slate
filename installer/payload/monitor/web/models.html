@@ -34,7 +34,12 @@
   <div class="page">
     <div class="page-head">
       <h1>Модели</h1>
-      <p>Только локально установленные GGUF в папке моделей. «В настройки» подставит путь в раздел «Настройки движка» — применение потребует рестарта движка.</p>
+      <p>Локально установленные GGUF и каталог Hugging Face. «В настройки» подставит путь или репозиторий в раздел «Настройки движка» — применение потребует рестарта движка.</p>
+    </div>
+
+    <div class="tabs-seg" role="tablist" aria-label="Источник моделей" style="margin-bottom:12px">
+      <button type="button" role="tab" data-tab="local" aria-selected="true">Локально</button>
+      <button type="button" role="tab" data-tab="remote" aria-selected="false">Hugging Face</button>
     </div>
 
     <div class="card" id="dl-card" hidden>
@@ -48,6 +53,28 @@
         <span class="mmeta" id="machine-line" style="font-family:var(--font-mono);font-size:12px;color:var(--fg-3)"></span>
       </div>
       <div id="local-list"></div>
+    </section>
+
+    <section id="pane-remote" hidden>
+      <div class="toolbar" style="margin-bottom:6px">
+        <input class="inp grow-inp" id="q" type="search" autocomplete="off" placeholder="Поиск репозитория: qwen, gemma, llama…" aria-label="Поиск репозитория">
+        <select class="inp" id="sort" aria-label="Сортировка">
+          <option value="downloads">популярность</option>
+          <option value="likes">лайки</option>
+          <option value="trending">тренды</option>
+          <option value="created">новизна</option>
+        </select>
+        <select class="inp" id="pipeline" aria-label="Задача">
+          <option value="">любая задача</option>
+          <option value="text-generation">текст</option>
+          <option value="image-text-to-text">vision</option>
+          <option value="automatic-speech-recognition">речь</option>
+        </select>
+        <label class="chk"><input type="checkbox" class="inp" id="gguf-only" checked> только GGUF</label>
+      </div>
+      <p class="mmeta" id="remote-status" style="margin:0 0 8px"></p>
+      <div id="remote-list"></div>
+      <div style="margin-top:10px"><button type="button" class="btn ghost" id="more" hidden>Показать ещё</button></div>
     </section>
 
   </div>

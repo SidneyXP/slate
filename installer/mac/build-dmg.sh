@@ -8,6 +8,7 @@
 #   scripts/fetch-runtime.py pinned-загрузчик рантайма
 #   installer/pins-mac.json  mac-пины (SHA256)
 #   installer/make-icon.py   генератор tray-icon.png (Pillow)
+#   installer/mac/org.slate.panel.plist.tpl  шаблон LaunchAgent (install.command шаг 5)
 #
 # Подпись и notarization НЕ выполняются: это опциональный следующий этап
 # (нужен Apple Developer ID). Gatekeeper-предупреждение описано в README.md.
@@ -44,7 +45,7 @@ STAGE="$(mktemp -d "${TMPDIR:-/tmp}/slate-dmg.XXXXXX")"
 cleanup() { rm -rf "$STAGE"; }
 trap cleanup EXIT
 APP="$STAGE/Slate"
-mkdir -p "$APP/installer" "$APP/scripts"
+mkdir -p "$APP/installer/mac" "$APP/scripts"
 
 # payload -> monitor/ (источник — git-checkout, не живой C:\llama)
 rsync -a "$REPO/installer/payload/monitor/" "$APP/monitor/"
@@ -53,6 +54,7 @@ cp "$REPO/installer/mac/uninstall.command" "$APP/uninstall.command"
 cp "$REPO/installer/mac/README.md" "$APP/README.md"
 cp "$REPO/scripts/fetch-runtime.py" "$APP/scripts/fetch-runtime.py"
 cp "$REPO/installer/pins-mac.json" "$APP/installer/pins-mac.json"
+cp "$REPO/installer/mac/org.slate.panel.plist.tpl" "$APP/installer/mac/org.slate.panel.plist.tpl"
 cp "$REPO/installer/mac/make-icon.py" "$APP/installer/make-icon.py"
 cp "$REPO/installer/payload/llama-tray.py" "$APP/llama-tray.py"
 for extra in LICENSE NOTICE; do
@@ -63,6 +65,7 @@ chmod +x "$APP/install.command" "$APP/uninstall.command"
 # sanity: без этих файлов установка на mac не поднимется
 for rel in monitor/slate.py monitor/slate_platform.py monitor/web/index.html \
            scripts/fetch-runtime.py installer/pins-mac.json README.md \
+           installer/mac/org.slate.panel.plist.tpl \
            llama-tray.py installer/make-icon.py; do
   [ -e "$APP/$rel" ] || die "в DMG нет $rel"
 done

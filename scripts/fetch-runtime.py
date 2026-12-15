@@ -25,6 +25,7 @@ import os
 import platform as py_platform
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -201,7 +202,15 @@ def _chmod_like(path, mode):
 
 
 def extract_archive(src, dest):
-    """zip -> zipfile, tar.gz/tgz/tar -> tarfile; ссылки/устройства пропускаем."""
+    """zip -> zipfile, tar.gz/tgz/tar -> tarfile.
+
+    Симлинки tar (bin/python3 -> python3.13, версионные dylib llama.cpp)
+    раскрываются в обычные файлы внутри dest: без этого не было бы ни
+    интерпретатора pinned Python (install.command падает на --print-python),
+    ни версионных библиотек движка. Выход за пределы dest запрещён (архивы
+    и так сверяются по SHA256, но путь ссылки не доверенный); устройства и
+    прочие специальные члены пропускаем.
+    """
     os.makedirs(dest, exist_ok=True)
     lower = str(src).lower()
     if lower.endswith(".zip"):
@@ -220,6 +229,7 @@ def extract_archive(src, dest):
                 _chmod_like(target, info_.external_attr >> 16)
         return dest
     if lower.endswith((".tar.gz", ".tgz", ".tar")):
+        links = []
         with tarfile.open(src, "r:*") as tf:
             for member in tf.getmembers():
                 parts = _parts(member.name)
@@ -229,8 +239,11 @@ def extract_archive(src, dest):
                 if member.isdir():
                     os.makedirs(target, exist_ok=True)
                     continue
+                if member.issym():
+                    links.append((target, member.linkname))
+                    continue
                 if not member.isfile():
-                    continue                  # симлинки/устройства не распаковываем
+                    continue                  # hardlink/устройства не распаковываем
                 os.makedirs(os.path.dirname(target) or dest, exist_ok=True)
                 src_file = tf.extractfile(member)
                 if src_file is None:
@@ -238,8 +251,51 @@ def extract_archive(src, dest):
                 with src_file, open(target, "wb") as wf:
                     shutil.copyfileobj(src_file, wf)
                 _chmod_like(target, member.mode)
+        _materialize_tar_links(dest, links)
         return dest
     raise RuntimeError("неизвестный формат архива: %s" % os.path.basename(src))
+
+
+def _inside(root, path):
+    """path лежит внутри root (после normpath; без выхода через ..)."""
+    try:
+        root_abs = os.path.normcase(os.path.abspath(root))
+        path_abs = os.path.normcase(os.path.abspath(path))
+        return os.path.commonpath([root_abs, path_abs]) == root_abs
+    except ValueError:                         # разные диски на Windows
+        return False
+
+
+def _materialize_tar_links(dest, links):
+    """Раскрыть tar-симлинки в обычные файлы-копии внутри dest.
+
+    Ссылка может указывать на другой симлинк (python -> python3 -> python3.13)
+    и идти в архиве раньше цели: повторяем проходы, пока есть прогресс.
+    """
+    pending = list(links)
+    for _ in range(8):
+        if not pending:
+            break
+        rest, progress = [], False
+        for target, link in pending:
+            if os.path.lexists(target):
+                continue                       # реальный файл уже распакован
+            if not link or os.path.isabs(link) or re.match(r"^[A-Za-z]:", link):
+                continue
+            candidate = os.path.normpath(os.path.join(os.path.dirname(target), link))
+            if not _inside(dest, candidate):
+                continue                       # выход за пределы каталога распаковки
+            if os.path.isdir(candidate):
+                continue                       # ссылки на каталоги не нужны
+            if os.path.isfile(candidate):
+                os.makedirs(os.path.dirname(target) or dest, exist_ok=True)
+                shutil.copy2(candidate, target)
+                progress = True
+                continue
+            rest.append((target, link))
+        pending = rest
+        if not progress:
+            break
 
 
 def payload_root(directory):
@@ -272,8 +328,73 @@ def copy_tree(src, dest):
             shutil.copy2(source, target)
 
 
+def urllib_https_supported():
+    """Умеет ли этот Python-установщик HTTPS через urllib.
+
+    На macOS штатный python3 бывает сборкой без рабочего ssl (или с битой
+    привязкой OpenSSL у сторонней поставки): тогда urllib регистрирует только
+    UnknownHandler и urlopen(https://...) падает с 'unknown url type: https'.
+    """
+    try:
+        import ssl  # noqa: F401
+        import http.client
+        return hasattr(http.client, "HTTPSConnection")
+    except Exception:
+        return False
+
+
+def _curl_download(url, tmp):
+    """Запасная загрузка через системный curl (macOS/Windows 10+/Linux).
+
+    Нужна, когда python-установщик не может HTTPS (нет ssl) или не доверяет
+    корневым сертификатам (python.org без Install Certificates): curl берёт
+    системное хранилище. Целостность всё равно проверяется SHA256 в
+    fetch_verified. Возвращает (ok, причина).
+    """
+    curl = shutil.which("curl")
+    if not curl:
+        return False, "curl не найден"
+    _unlink(tmp)
+    cmd = [curl, "-fL", "--silent", "--show-error", "--retry", "2",
+           "--connect-timeout", "30", "--output", tmp, url]
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=HTTP_TIMEOUT * 30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _unlink(tmp)
+        return False, str(exc)
+    if cp.returncode != 0 or not os.path.isfile(tmp):
+        _unlink(tmp)
+        detail = (cp.stderr or cp.stdout or "").strip() or ("curl exit %s" % cp.returncode)
+        return False, detail
+    return True, ""
+
+
+def _https_hint(exc):
+    text = str(exc).lower()
+    if "unknown url type" in text or "ssl" in text or "certificate" in text:
+        return (". Python-установщик без рабочего HTTPS/ssl (проверьте "
+                "`python3 -c \"import ssl\"`); поставьте Python с OpenSSL "
+                "(python.org или: xcode-select --install)")
+    return ""
+
+
 def download(url, dest):
     tmp = dest + ".part"
+    _unlink(tmp)
+    https = str(url).lower().startswith("https://")
+    if https and not urllib_https_supported():
+        info("в этом Python нет HTTPS (ssl недоступен) — качаю через curl")
+        ok, reason = _curl_download(url, tmp)
+        if ok:
+            os.replace(tmp, dest)
+            return
+        _unlink(tmp)
+        raise RuntimeError(
+            "не удалось скачать %s: python без поддержки HTTPS (ssl не "
+            "импортируется: проверьте `python3 -c \"import ssl\"`), запасной "
+            "curl не сработал: %s (поставьте Python с OpenSSL или Xcode CLT: "
+            "xcode-select --install; либо --offline-dir)"
+            % (url, reason))
     request = urllib.request.Request(url, headers={"User-Agent": AGENT})
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as resp, \
@@ -289,8 +410,16 @@ def download(url, dest):
         raise RuntimeError("HTTP %s при скачивании %s" % (exc.code, url))
     except (urllib.error.URLError, OSError) as exc:
         _unlink(tmp)
-        raise RuntimeError("не удалось скачать %s: %s (проверьте сеть или "
-                           "--offline-dir)" % (url, exc))
+        # urllib мог упасть на отсутствии ssl/недоверии CA — пробуем curl
+        ok, reason = _curl_download(url, tmp)
+        if ok:
+            info("urllib не скачал (%s) — скачано через curl" % exc)
+            os.replace(tmp, dest)
+            return
+        _unlink(tmp)
+        raise RuntimeError("не удалось скачать %s: %s%s; запасной curl: %s "
+                           "(проверьте сеть или --offline-dir)"
+                           % (url, exc, _https_hint(exc), reason or "ошибка"))
 
 
 def _unlink(path):

@@ -852,6 +852,12 @@ class Hardware:
         self._init_gpus()
 
     def _init_gpus(self):
+        if self.ps:
+            # имя CPU собираем всегда, даже без NVML (mac/Linux без NVIDIA-карт)
+            try:
+                self.static["cpu_name"] = self._cpu_name()
+            except Exception:
+                pass
         if not self.nv_ok:
             return
         nv = self.nv
@@ -866,15 +872,11 @@ class Hardware:
             self.static["cuda"] = "%d.%d" % (cv // 1000, cv % 1000)
         except Exception:
             pass
-        cpu_name = ""
         for i in range(n):
             h = nv.nvmlDeviceGetHandleByIndex(i)
             self.static["gpus"].append({"index": i, "name": str(nv.nvmlDeviceGetName(h))})
             self.hist.append({"index": i, "util": [None] * HIST, "power": [None] * HIST, "temp": [None] * HIST,
                               "mem_used": [None] * HIST, "pcie_rx_mb": [None] * HIST, "pcie_tx_mb": [None] * HIST})
-        if self.ps:
-            cpu_name = self._cpu_name()
-        self.static["cpu_name"] = cpu_name
 
     @staticmethod
     def _cpu_name():
@@ -884,6 +886,20 @@ class Hardware:
             m = re.search(r"ProcessorNameString\s+REG_SZ\s+(.+)", out)
             if m:
                 return m.group(1).strip()
+        except Exception:
+            pass
+        try:                                        # macOS
+            out = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            if out.strip():
+                return out.strip()
+        except Exception:
+            pass
+        try:                                        # Linux
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("model name"):
+                        return line.split(":", 1)[1].strip()
         except Exception:
             pass
         return ""

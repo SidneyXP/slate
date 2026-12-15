@@ -123,6 +123,15 @@ def test_install_command_no_root_and_pinned_runtime():
     assert 'logs/slate.out' in text
 
 
+def test_install_command_installs_psutil_into_pinned_python():
+    """Без psutil аппаратная статистика и вердикты «влезает ли квант» нулевые."""
+    text = _read(MAC / "install.command")
+    assert 'import psutil' in text
+    assert "-m pip install --quiet psutil" in text
+    assert text.index('import psutil') < text.index("--- 4. slate-run.sh"), \
+        "psutil должен ставиться после pinned Python и до slate-run.sh"
+
+
 def test_install_command_preserves_runtime_state():
     text = _read(MAC / "install.command")
     assert "rsync" in text and "--delete" in text

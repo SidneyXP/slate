@@ -112,6 +112,21 @@ PY="$("$BOOT_PY" "$SRC/scripts/fetch-runtime.py" --install-dir "$SLATE_HOME" \
 printf '%s\n' "$PY" > "$PYTHON_ENTRY"
 say "python.path -> $PY"
 
+# --- 3.5 psutil в pinned Python ------------------------------------------------
+# Без psutil аппаратная статистика панели (CPU/RAM) нулевая, а вердикты
+# каталога «влезает ли квант» всегда «слишком велика». Best-effort: без сети
+# установка продолжается с предупреждением.
+if "$PY" -c "import psutil" >/dev/null 2>&1; then
+  say "psutil уже есть в pinned Python"
+else
+  say "ставлю psutil в pinned Python (аппаратная статистика панели)…"
+  if "$PY" -m pip install --quiet psutil; then
+    say "psutil установлен"
+  else
+    say "ПРЕДУПРЕЖДЕНИЕ: psutil не установлен — CPU/RAM в панели будут нулевыми, проверьте сеть и повторите"
+  fi
+fi
+
 # --- 4. slate-run.sh ---------------------------------------------------------
 RUN_SH="$SLATE_HOME/slate-run.sh"
 cat > "$RUN_SH" <<EOF

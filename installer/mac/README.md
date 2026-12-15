@@ -54,6 +54,38 @@ DMG **не подписан и не нотаризован** (Apple Developer ID
 `install.command`, `uninstall.command` и `slate-run.sh` должны быть исполняемыми:
 `chmod +x install.command uninstall.command`.
 
+Это ограничение дистрибуции (DMG без Apple Developer ID), а не дефект Slate:
+алерт «разработчик не подтверждён» после разрешения в Privacy & Security
+ожидаем. Если macOS дополнительно помечает `install.command` карантином после
+скачивания — снимите его: `xattr -dr com.apple.quarantine /Applications/Slate`.
+
+## Если не скачивается рантайм (ошибка HTTPS/SSL)
+
+`[fetch-runtime] ОШИБКА: ... <urlopen error unknown url type: https>` (или
+`CERTIFICATE_VERIFY_FAILED`) означает проблему с Python-загрузчиком, а не с
+сетью или URL: `install.command` берёт для шага 2 системный `python3`
+(`command -v python3`), а у него не импортируется `ssl` (сборка без OpenSSL,
+битая привязка библиотек у Homebrew/сторонней поставки) либо не установлены
+корневые сертификаты (python.org без `Install Certificates.command`). Без
+`ssl` urllib не регистрирует HTTPS-обработчик и отвечает `unknown url type:
+https` ещё до сетевого запроса.
+
+Что делает установщик: `scripts/fetch-runtime.py` при недоступном HTTPS в
+urllib (и при ошибке TLS/сертификата) автоматически скачивает архив через
+системный `curl` (`/usr/bin/curl`, системное хранилище сертификатов);
+целостность всё равно проверяется по SHA256. Если `curl` тоже не сработал,
+сообщение содержит подсказку. Проверить загрузчик:
+
+```bash
+python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"
+```
+
+Варианты, если нужно починить сам `python3`: поставить Xcode Command Line
+Tools (`xcode-select --install`) или Python с python.org и один раз выполнить
+`/Applications/Python 3.x/Install Certificates.command`; либо временный обход
+без переустановки — `SSL_CERT_FILE=/etc/ssl/cert.pem ./install.command`, либо
+офлайн-архивы `SLATE_OFFLINE_DIR=/path/с/архивами ./install.command`.
+
 ## Архитектура: arm64 vs x64
 
 - `arm64` (Apple Silicon) — `llama-prism-b12368-cefef7c-bin-macos-arm64.tar.gz`, Metal.
@@ -98,7 +130,11 @@ signed feed (`strata-feed.json` + `.sig`, подписанный feed) при п
    архитектуру пропускается с пояснением. Повторный запуск с той же версией —
    skip; `--force` у fetch-runtime.py переустанавливает.
 3. Пишет `python.path` и генерирует `slate-run.sh` (запуск `slate.py`, лог
-   `logs/slate.out` с ротацией после 512 КБ).
+   `logs/slate.out` с ротацией после 512 КБ). В pinned Python ставится
+   `psutil` (best-effort через `pip`, с предупреждением при неудаче): без него
+   CPU/RAM панели нулевые, а вердикты каталога «влезает ли квант» всегда
+   «слишком велика». Вручную: `runtime/python/bin/python3 -m pip install psutil`
+   и перезапуск панели.
 4. Ставит `~/Library/LaunchAgents/org.slate.panel.plist` (`RunAtLoad=true`,
    `KeepAlive=false`) и загружает его. Логи launchd — `logs/launchd.out`/`.err`.
 5. С `--with-tray` (после проверки зависимостей) — `org.slate.tray.plist`

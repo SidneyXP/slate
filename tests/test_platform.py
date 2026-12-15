@@ -275,6 +275,56 @@ def test_creationflags_only_under_platform_guard():
                 "%s:%d: creationflags без guard'а платформы:\n%s" % (name, i + 1, window)
 
 
+def test_hardware_cpu_name_macos_and_linux():
+    """_cpu_name: sysctl на macOS и /proc/cpuinfo на Linux (без реестра Windows)."""
+    import builtins
+    import io
+    import types
+    orig_run = slate.subprocess.run
+    orig_cpu = slate.Hardware.__dict__["_cpu_name"]
+    try:
+        def mac_run(cmd, *a, **kw):
+            if cmd and cmd[0] == "sysctl":
+                return types.SimpleNamespace(stdout="Apple M2 Pro\n", stderr="", returncode=0)
+            raise FileNotFoundError("reg")
+        slate.subprocess.run = mac_run
+        assert slate.Hardware._cpu_name() == "Apple M2 Pro"
+
+        def fail_run(cmd, *a, **kw):
+            raise OSError("not found")
+        def fake_open(path, *a, **kw):
+            if str(path) == "/proc/cpuinfo":
+                return io.StringIO("processor\t: 0\nmodel name\t: Example CPU @ 3.00GHz\n")
+            return orig_open(path, *a, **kw)
+        slate.subprocess.run = fail_run
+        orig_open = builtins.open
+        builtins.open = fake_open
+        try:
+            assert slate.Hardware._cpu_name() == "Example CPU @ 3.00GHz"
+        finally:
+            builtins.open = orig_open
+    finally:
+        slate.subprocess.run = orig_run
+        slate.Hardware._cpu_name = orig_cpu
+
+
+def test_hardware_cpu_name_without_nvml():
+    """На mac/Linux без NVIDIA static.cpu_name всё равно заполняется (не только NVML-ветка)."""
+    hw = object.__new__(slate.Hardware)
+    hw.ps = object()                    # psutil доступен
+    hw.nv_ok = False
+    hw.nv = None
+    hw.static = {"gpus": [], "cpu_name": "", "driver": "", "cuda": ""}
+    hw.hist = []
+    orig_cpu = slate.Hardware.__dict__["_cpu_name"]
+    slate.Hardware._cpu_name = staticmethod(lambda: "Test CPU")
+    try:
+        hw._init_gpus()
+    finally:
+        slate.Hardware._cpu_name = orig_cpu
+    assert hw.static["cpu_name"] == "Test CPU", hw.static
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

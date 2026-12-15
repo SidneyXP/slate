@@ -36,6 +36,12 @@ def test_build_dmg_script_layout_and_checks():
     assert "install.command" in text and "uninstall.command" in text
     assert "README.md" in text
     assert "installer/pins-mac.json" in text and "scripts/fetch-runtime.py" in text
+    # шаблон LaunchAgent обязан попадать в DMG по пути, который читает install.command
+    # ($SRC/installer/mac/org.slate.panel.plist.tpl): без него шаг 5 падает.
+    assert "org.slate.panel.plist.tpl" in text
+    assert 'cp "$REPO/installer/mac/org.slate.panel.plist.tpl" ' \
+           '"$APP/installer/mac/org.slate.panel.plist.tpl"' in text
+    assert "installer/mac/org.slate.panel.plist.tpl" in text.split('for rel in', 1)[1].split("; do", 1)[0]
     assert "chmod +x" in text
     assert "shasum -a 256" in text
     assert "monitor/slate_platform.py" in text, "sanity: платформенный модуль в DMG"
