@@ -211,6 +211,7 @@ function Set-FilePorts([string]$Path, [int]$OldSlate, [int]$OldEngine, [int]$New
 
 function Write-AutostartVbs([string]$PythonPathFile, [string]$Script, [string]$Path) {
   function Quote-Vbs([string]$s) { return '"' + $s.Trim().Replace('"', '""') + '"' }
+  $runtimePyw = Join-Path (Split-Path $Script) 'runtime\python\pythonw.exe'
   $lines = New-Object System.Collections.Generic.List[string]
   $lines.Add('Set sh = CreateObject("WScript.Shell")')
   $lines.Add('Set fso = CreateObject("Scripting.FileSystemObject")')
@@ -222,8 +223,8 @@ function Write-AutostartVbs([string]$PythonPathFile, [string]$Script, [string]$P
   $lines.Add('    pyw = Trim(Replace(Replace(pyw, vbCr, ""), vbLf, ""))')
   $lines.Add('  End If')
   $lines.Add('End If')
-  $lines.Add('If pyw = "" Then')
-  $lines.Add('  pyw = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe")')
+  $lines.Add('If pyw = "" Or Not fso.FileExists(pyw) Then')
+  $lines.Add('  pyw = ' + (Quote-Vbs $runtimePyw))
   $lines.Add('End If')
   $lines.Add('If Not fso.FileExists(pyw) Then pyw = "pythonw.exe"')
   $lines.Add('cmd = """" & pyw & """ """ & ' + (Quote-Vbs $Script) + ' & """"')

@@ -349,6 +349,7 @@ function New-LaunchShortcut([string]$Path, [string]$PythonW, [string]$Script, [s
 # чтобы переустановка Python не оставляла мёртвый абсолютный путь в Startup
 function Write-AutostartVbs([string]$PythonPathFile, [string]$Script, [string]$Path) {
   function Quote-Vbs([string]$s) { return '"' + $s.Trim().Replace('"', '""') + '"' }
+  $runtimePyw = Join-Path (Split-Path $Script) 'runtime\python\pythonw.exe'
   $run = 'sh.Run {0} & pyw & {1} {1} & {2} & {0}, 0, False' -f ('"' * 4), ('"' * 3), (Quote-Vbs $Script)
   $lines = New-Object 'System.Collections.Generic.List[string]'
   $lines.Add("' llama-tray.vbs - автозапуск Slate (создан install.ps1)")
@@ -361,11 +362,11 @@ function Write-AutostartVbs([string]$PythonPathFile, [string]$Script, [string]$P
   $lines.Add("If pyw = """" Then")
   $lines.Add("  If fso.FileExists(" + (Quote-Vbs $PythonPathFile) + ") Then")
   $lines.Add("    pyw = fso.OpenTextFile(" + (Quote-Vbs $PythonPathFile) + ", 1).ReadAll")
-  $lines.Add("    pyw = Trim(pyw)")
+  $lines.Add("    pyw = Trim(Replace(Replace(pyw, vbCr, """"), vbLf, """"))")
   $lines.Add("  End If")
   $lines.Add("End If")
   $lines.Add("If pyw = """" Or Not fso.FileExists(pyw) Then")
-  $lines.Add("  pyw = sh.ExpandEnvironmentStrings(""%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe"")")
+  $lines.Add("  pyw = " + (Quote-Vbs $runtimePyw))
   $lines.Add("End If")
   $lines.Add("If Not fso.FileExists(pyw) Then WScript.Quit 0")
   $lines.Add($run)

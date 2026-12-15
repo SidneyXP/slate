@@ -14,8 +14,13 @@ If pyw = "%LLAMA_PYTHONW%" Then pyw = ""
 
 If pyw = "" Then
   If fso.FileExists(here & "\python.path") Then
-    pyw = Trim(fso.OpenTextFile(here & "\python.path", 1).ReadAll)
+    pyw = fso.OpenTextFile(here & "\python.path", 1).ReadAll
+    pyw = Trim(Replace(Replace(pyw, vbCr, ""), vbLf, ""))
   End If
+End If
+
+If pyw = "" Or Not fso.FileExists(pyw) Then
+  pyw = here & "\runtime\python\pythonw.exe"
 End If
 
 If pyw = "" Or Not fso.FileExists(pyw) Then

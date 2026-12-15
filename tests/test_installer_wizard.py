@@ -244,6 +244,31 @@ def test_stop_own_stack_before_runtime():
         "Get-OwnStackProcesses: относительный slate.py должен подтверждаться владельцем Slate-порта"
 
 
+def test_launcher_prefers_runtime_python():
+    """Регрессия: трей стартовал системным pythonw без pystray.
+
+    python.path пишется с переводом строки, а VBScript Trim() не удаляет
+    CR/LF: FileExists("...pythonw.exe\\r\\n") = False, и vbs уходил на
+    %LOCALAPPDATA%\\...\\Python313 или pythonw из PATH. Лаунчеры обязаны
+    снимать CR/LF и предпочитать runtime\\python\\pythonw.exe.
+    """
+    strip = 'Replace(Replace(pyw, vbCr, ""), vbLf, "")'
+    vbs = _text(PAY / "llama-tray.vbs")
+    assert strip in vbs, "payload/llama-tray.vbs: python.path не очищается от CR/LF"
+    assert "runtime\\python\\pythonw.exe" in vbs, \
+        "payload/llama-tray.vbs: нет fallback на runtime\\python\\pythonw.exe"
+    for rel in ("install-core.ps1", "install.ps1"):
+        ps = _text(INST / rel)
+        assert "Replace(Replace(pyw, vbCr," in ps and "vbLf" in ps, \
+            f"{rel}: autostart vbs не очищает python.path от CR/LF"
+        assert "runtime\\python\\pythonw.exe" in ps, \
+            f"{rel}: autostart vbs не предпочитает runtime\\python\\pythonw.exe"
+    for rel in ("install-core.ps1", "install.ps1", "payload\\llama-tray.vbs"):
+        text = _text(INST / rel)
+        assert "Python313\\pythonw.exe" not in text, \
+            f"{rel}: хардкод системного Python313\\pythonw.exe в лаунчере"
+
+
 if __name__ == "__main__":
     for _name, _fn in sorted(globals().items()):
         if _name.startswith("test_") and callable(_fn):
