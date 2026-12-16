@@ -83,15 +83,17 @@ def test_i18n_has_hide_label():
     assert '"Скрыть": "Hide"' in i18n, "кнопка «Скрыть» должна переводиться"
 
 
-def test_models_page_has_hf_catalog_tab_markup():
-    """models.js ждёт вкладки и #q/#sort/#pipeline/#gguf-only/#remote-list:
-    без разметки каталог Hugging Face из UI недоступен (скачать модель нельзя)."""
+def test_models_page_has_no_hf_catalog_tab_markup():
+    """Страница Models - только локальный список и мониторинг загрузок мастера:
+    вкладки и раздела Hugging Face в разметке нет, скачивание - в мастере «Установка»."""
     html = (WEB / "models.html").read_text(encoding="utf-8")
-    for token in ('class="tabs-seg"', 'data-tab="local"', 'data-tab="remote"',
-                  'id="pane-local"', 'id="pane-remote"', 'id="q"', 'id="sort"',
-                  'id="pipeline"', 'id="gguf-only"', 'id="remote-status"',
-                  'id="remote-list"', 'id="more"'):
-        assert token in html, token
+    for token in ('tabs-seg', 'data-tab="remote"', 'pane-remote', 'id="q"',
+                  'id="sort"', 'id="pipeline"', 'id="gguf-only"',
+                  'id="remote-status"', 'id="remote-list"', 'id="more"'):
+        assert token not in html, "HF-вкладка не должна оставаться в models.html: " + token
+    for token in ('id="pane-local"', 'id="local-q"', 'id="local-list"',
+                  'id="dl-card"', 'id="dl-list"'):
+        assert token in html, "локальный список/мониторинг загрузок должен остаться: " + token
 
 
 if __name__ == "__main__":

@@ -78,14 +78,12 @@ def test_detail_companion_only_repo_has_no_engine_but_companions():
 
 def test_models_js_renders_engine_badge_for_each_kind():
     js = (WEB / "models.js").read_text(encoding="utf-8")
-    for frag in ("function engineBadge(", "function groupEngineKind(",
-                 "function localEngineKind(", "function repoEngineKinds(",
+    for frag in ("function engineBadge(", "function localEngineKind(",
                  "engine-llama", "engine-strata", "engine-aux", '"компаньон"'):
         assert frag in js, frag
-    assert "engineBadge(groupEngineKind(g))" in js, "кванты/Strata-паки без бейджа движка"
     assert "engineBadge(localEngineKind(m)" in js, "локальные строки без бейджа движка"
-    assert "repoEngineKinds(m, d).map" in js, "карточка репозитория без бейджа движка"
-    assert "d.companions || []" in js, "компаньоны в детали не показываются"
+    assert "groupEngineKind" not in js and "repoEngineKinds" not in js, \
+        "remote-рендер каталога убран со страницы Models"
 
 
 def test_setup_js_engine_badges_on_cards_and_quants():
