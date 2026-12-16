@@ -267,10 +267,15 @@ async function loadWindow() {
   RW.loading = true; RW.done = 0; RW.total = 0; RW.ids = []; RW.meta.clear(); RW.annot.clear();
   text_page();
   try {
-    const p = new URLSearchParams({ q: RW.q, pipeline: "text-generation", limit: String(RW.size),
+    // Strata-паки бывают и image-text-to-text (Inkling/Hy4): жёсткий pipeline
+    // отрезал бы их. Для Strata пул ищем по тегу движка на сервере (engine=).
+    const p = new URLSearchParams({ q: RW.q,
+                                   pipeline: RW.engine === "strata" ? "" : "text-generation",
+                                   limit: String(RW.size),
                                    page: String(RW.page),
                                    sort: RW.sort === "trend" ? "trend"
                                        : RW.sort === "new" ? "createdAt" : "downloads" });
+    if (RW.engine) p.set("engine", RW.engine);
     // Фильтр памяти считает сервер: страница = size ПОДХОДЯЩИХ репозиториев, а не
     // первые size популярных, из которых потом отсеивается почти всё. Когда включены
     // все тиры, фильтровать нечего - лишний разбор HF не нужен.
@@ -317,7 +322,9 @@ $("#rengine").addEventListener("change", e => {
   RW.engine = e.target.value;
   const note = $("#rengine-note");
   if (note) note.hidden = !RW.engine;
-  renderRemote();
+  // движок меняет серверный пул (тег HF), а не только бейджи: перезагружаем окно
+  RW.page = 0;
+  loadWindow();
 });
 $("#rsort").value = RW.sort;
 $("#rsort").addEventListener("change", e => { RW.sort = e.target.value; RW.page = 0; loadWindow(); });

@@ -4943,6 +4943,10 @@ class Handler(BaseHTTPRequestHandler):
         выдача выглядит «пустой», хотя подходящих моделей много. Поэтому с fit
         страница = size ПОДХОДЯЩИХ репозиториев: смотрим глубже окна (до scan_cap
         кандидатов), разбор кэшируется и переиспользуется клиентским annotate.
+
+        engine=<id> - фильтр движка применяется к ПУЛУ, а не к странице: поиск HF
+        идёт с тегом движка (strata вместо gguf), иначе паки без тега gguf
+        (Inkling/Hy4/Ling) не попали бы в кандидаты вовсе.
         """
         def one(name, dflt):
             return (q.get(name) or [dflt])[0]
@@ -4954,6 +4958,11 @@ class Handler(BaseHTTPRequestHandler):
         need = size * (page + 1)
         items, cursor, guard = [], one("cursor", ""), 0
         sort = one("sort", "downloads")
+        # движок — серверный фильтр пула: клиентский фильтр по уже нарезанной
+        # странице видел бы только популярные GGUF и терял паки Strata без тега gguf
+        engine = one("engine", "")
+        if engine and not engine_registry.is_engine(engine):
+            return self._json({"error": {"message": "неизвестный движок: %s" % engine}}, 400)
         fits = {t for t in str(one("fit", "")).split(",") if t in ("vram", "fit", "mmap", "big")}
         gi = machine_info() if fits else {}
         if fits and not (gi.get("vram_bytes") or gi.get("ram_bytes")):
@@ -4997,7 +5006,8 @@ class Handler(BaseHTTPRequestHandler):
             for _ in range(4):
                 try:
                     res = catalog.search(q=one("q", ""), pipeline=one("pipeline", "text-generation"),
-                                         sort="createdAt", cursor=cursor, limit=1000, gguf_only=True)
+                                         sort="createdAt", cursor=cursor, limit=1000, gguf_only=True,
+                                         engine=engine)
                 except Exception as exc:
                     return self._json({"error": {"message": "Hugging Face: %s: %s"
                                                  % (exc.__class__.__name__, exc), "code": 502}}, 502)
@@ -5037,7 +5047,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 res = catalog.search(q=one("q", ""), pipeline=one("pipeline", "text-generation"),
                                      sort=one("sort", "downloads"), cursor=cursor,
-                                     limit=min(1000, want), gguf_only=True)
+                                     limit=min(1000, want), gguf_only=True, engine=engine)
             except Exception as exc:
                 return self._json({"error": {"message": "Hugging Face: %s: %s"
                                              % (exc.__class__.__name__, exc), "code": 502}}, 502)

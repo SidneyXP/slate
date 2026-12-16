@@ -114,12 +114,20 @@ def _row(m):
 
 def search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=True,
            engine=""):
+    want = str(engine or "").strip()
+    if want and not engine_registry.is_engine(want):
+        raise ValueError("неизвестный движок: %s (есть: %s)"
+                         % (want, ", ".join(engine_registry.ids())))
     params = {"limit": str(int(limit)), "sort": sort or "downloads", "direction": "-1", "full": "false"}
     if q:
         params["search"] = q
     if pipeline:
         params["pipeline_tag"] = pipeline
-    if gguf_only:
+    # Паки Strata не несут тега gguf (Inkling/Hy4/Ling): фильтр gguf отрезал бы их
+    # целиком. Для Strata просим у HF её тег strata — он есть у всех паков.
+    if want == "strata":
+        params["filter"] = "strata"
+    elif gguf_only:
         params["filter"] = "gguf"
     if cursor:
         params["cursor"] = cursor
@@ -132,11 +140,7 @@ def search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=T
         item["engine_hint"], item["engine_basis"] = engine_hint(raw)
         rows.append(item)
     items = filter_downloadable_search_items(rows)
-    want = str(engine or "").strip()
     if want:
-        if not engine_registry.is_engine(want):
-            raise ValueError("неизвестный движок: %s (есть: %s)"
-                             % (want, ", ".join(engine_registry.ids())))
         items = [x for x in items if x.get("engine_hint") == want]
     notice = ""
     if want and not items:

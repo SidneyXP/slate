@@ -47,7 +47,8 @@ def _detail(repo):
                         "total_size": size, "draft": False}]}
 
 
-def _fake_search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=True):
+def _fake_search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=True,
+                 engine=""):
     repos = _repos()
     start = int(cursor or 0)
     part = repos[start:start + max(1, int(limit))]
