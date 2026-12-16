@@ -241,18 +241,36 @@ def is_aux(name):
 # Архитектуры, которые llama.cpp не грузит вообще.
 FOREIGN_ARCH = {"strata-ple", "strata"}
 
+# Архитектура Strata dense-экспортов: qwen4exp GGUF без тензора
+# per_layer_token_embd.weight (Maximilian228/Qwen3.8-Flash-Next-NVFP4-GPTQ-Strata).
+STRATA_EXPORT_ARCH = "qwen4exp"
 
-def engine_of(name="", arch="", path=""):
+
+def is_strata_export(arch="", has_per_layer_token_embd=None):
+    """Strata dense-экспорт: qwen4exp GGUF без тензора per_layer_token_embd.weight.
+
+    llama.cpp открывает qwen4exp только с per_layer_token_embd.weight - без него
+    падает на check_tensor_dims (tensor not found), т.е. файл без этого тензора
+    llama.cpp не откроет в принципе: это артефакт движка Strata (полные GGUF
+    формата llama.cpp содержат его всегда). None - заголовок не разобран:
+    не судим, статус-кво.
+    """
+    return str(arch or "").lower() == STRATA_EXPORT_ARCH and has_per_layer_token_embd is False
+
+
+def engine_of(name="", arch="", path="", has_per_layer_token_embd=None):
     """Какой движок умеет открыть файл: llama.cpp, strata или unknown.
 
     AUX/companion артефакты (mmproj/vocab/tokenizer/projector/refusal/...) не являются
     runnable/downloadable target'ами — возвращаем unknown. Strata-артефакты
-    (.strata / strata-ple arch / PLE в имени) классифицируются как strata.
+    (.strata / strata-ple arch / PLE в имени / qwen4exp dense-экспорт без
+    per_layer_token_embd.weight) классифицируются как strata.
     """
     ref = str(name or path or "")
     low = ref.lower().replace("\\", "/").rsplit("/", 1)[-1]
     arch_low = str(arch or "").lower()
-    if low.endswith(".strata") or arch_low in FOREIGN_ARCH or "-ple-" in low:
+    if (low.endswith(".strata") or arch_low in FOREIGN_ARCH or "-ple-" in low
+            or is_strata_export(arch=arch_low, has_per_layer_token_embd=has_per_layer_token_embd)):
         return "strata"
     if is_aux(low):
         return "unknown"
@@ -642,18 +660,20 @@ def scan_local(models_dir, weights_cls=None, active_path=""):
                                              or (root_same(g["dir"], active_dir) and active_series
                                                  and g["series"].lower() == active_series.lower()))
         arch = ""
+        has_ple_embd = None
         if weights_cls is not None and g["first_path"].lower().endswith(".gguf"):
             try:
                 w = weights_cls(g["first_path"])
                 if w.ok:
                     arch = w.arch if w.arch not in ("quantize", "") else ""
+                    has_ple_embd = getattr(w, "has_per_layer_token_embd", None)
                     g["header"] = {"name": w.name, "arch": arch, "n_layer": w.n_layer,
                                    "expert_count": w.expert_count, "moe_layers": w.moe_layers,
                                    "has_mtp": bool(getattr(w, "has_mtp", False)),
                                    "reasoning_template": bool(getattr(w, "reasoning_template", False))}
             except Exception:
                 pass
-        g["engine"] = engine_of(g["first_path"], arch)
+        g["engine"] = engine_of(g["first_path"], arch, has_per_layer_token_embd=has_ple_embd)
         g["runnable"] = g["engine"] == "llama.cpp"
         g["reason"] = "" if g["runnable"] else (
             "Модель запускается движком Strata, llama.cpp её не открывает"

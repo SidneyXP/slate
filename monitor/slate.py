@@ -474,6 +474,7 @@ class Weights:
         self.name = ""
         self.arch = ""
         self.has_mtp = False
+        self.has_per_layer_token_embd = False
         self.reasoning_template = False
         self.chat_template = ""
         self.expert_count = 0
@@ -531,6 +532,9 @@ class Weights:
         # Возможности модели - по содержимому GGUF, без привязки к семействам:
         # MTP-тензоры (*.nextn.*) и reasoning-маркеры в chat-шаблоне из метаданных.
         self.has_mtp = any("nextn" in n.lower() for n in names)
+        # per_layer_token_embd.weight - тензор, который llama.cpp требует у qwen4exp;
+        # его отсутствие - признак dense-экспорта Strata (см. catalog.is_strata_export).
+        self.has_per_layer_token_embd = any(str(n).startswith("per_layer_token_embd") for n in names)
         self.chat_template = str(kv.get("tokenizer.chat_template") or "")
         _tt = self.chat_template.lower()
         self.reasoning_template = ("<think" in _tt or "</think" in _tt
@@ -2322,19 +2326,23 @@ def model_path_problem(path):
     if catalog.is_aux(name) and not name.lower().endswith(".strata"):
         return "это компаньон Strata (PLE/mmproj/токенизатор), llama.cpp его не открывает"
     arch = ""
+    has_ple_embd = None
     try:
-        arch = Weights(path).arch or ""
+        w = Weights(path)
+        arch = w.arch or ""
+        has_ple_embd = getattr(w, "has_per_layer_token_embd", None)
     except Exception:
         pass
-    if catalog.engine_of(name, arch) != "llama.cpp":
+    if catalog.engine_of(name, arch, has_per_layer_token_embd=has_ple_embd) != "llama.cpp":
         return STRATA_MODEL_PROBLEM
     return ""
 
 
 
-def engine_for_model(path="", arch=""):
+def engine_for_model(path="", arch="", has_per_layer_token_embd=None):
     """Engine that can run a model path/artifact: 'llama.cpp', 'strata' or 'unknown'."""
-    return catalog.engine_of(name=os.path.basename(str(path or "")), arch=arch, path=str(path or ""))
+    return catalog.engine_of(name=os.path.basename(str(path or "")), arch=arch, path=str(path or ""),
+                             has_per_layer_token_embd=has_per_layer_token_embd)
 
 
 # ------------------------------------- совместимость модели с движком (кванты)
@@ -2719,18 +2727,23 @@ def _model_load_problem(path, check_exists=False):
 def plan_model_load(path, arch=""):
     """Validate and describe a model-load action (no side effects)."""
     path = os.path.normpath(str(path or "").strip())
-    if not arch and os.path.isfile(path) and path.lower().endswith(".gguf"):
+    has_ple_embd = None
+    if os.path.isfile(path) and path.lower().endswith(".gguf"):
         # Архитектура Strata из имени файла не видна: .gguf со strata-архитектурой
         # по одному имени уходил бы в llama.cpp, а load_model переворачивал бы
-        # провайдера. Маршрут - по архитектуре из заголовка GGUF.
+        # провайдера. Маршрут - по архитектуре из заголовка GGUF; так же
+        # qwen4exp без per_layer_token_embd.weight - dense-экспорт Strata.
         try:
-            arch = Weights(path).arch or ""
+            w = Weights(path)
+            if not arch:
+                arch = w.arch or ""
+            has_ple_embd = getattr(w, "has_per_layer_token_embd", None)
         except Exception:
-            arch = ""
+            arch = arch or ""
     problem = _model_load_problem(path, check_exists=False)
     if problem:
         raise ValueError(problem)
-    eng = engine_for_model(path, arch=arch)
+    eng = engine_for_model(path, arch=arch, has_per_layer_token_embd=has_ple_embd)
     warnings = []
     if not os.path.exists(path) and (eng == "llama.cpp" or (eng == "strata" and path.lower().endswith(".strata"))):
         warnings.append("model file not found: %s" % path)
@@ -3248,7 +3261,8 @@ def reset_model_identity():
 
 
 def _is_strata_artifact(path):
-    """Strata-артефакт: .strata-пак или GGUF со strata-архитектурой.
+    """Strata-артефакт: .strata-пак или GGUF со strata-архитектурой
+    (в т.ч. qwen4exp dense-экспорт без per_layer_token_embd.weight).
 
     llama-server такие файлы не открывает. Отсутствующий файл - не артефакт:
     dead-file ветку restart_engine обрабатывает до этого вызова."""
@@ -3258,7 +3272,12 @@ def _is_strata_artifact(path):
     if path.lower().endswith(".strata"):
         return True
     try:
-        return (Weights(path).arch or "").lower() in catalog.FOREIGN_ARCH
+        w = Weights(path)
+        arch = (w.arch or "").lower()
+        if arch in catalog.FOREIGN_ARCH:
+            return True
+        return catalog.is_strata_export(arch=arch,
+                                        has_per_layer_token_embd=getattr(w, "has_per_layer_token_embd", None))
     except Exception:
         return False
 
