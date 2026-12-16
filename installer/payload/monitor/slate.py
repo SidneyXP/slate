@@ -3189,6 +3189,50 @@ def _terminate_pid(pid, platform=None, kill=None, alive=None):
     return _terminate_posix(pid, kill=kill, alive=alive)
 
 
+def reset_model_identity():
+    """Убрать мёртвую идентичность модели из draft и bat - дефолт «модель не выбрана».
+
+    Если файл модели удалён вручную, draft/bat остаётся с несуществующим путём:
+    движок с него никогда не стартует, а панель вечно показывает мёртвую модель.
+    Сброс очищает ключи идентичности (model/hf_repo/hf_file) в slate.settings.json
+    и перегенерирует start-engine.bat без модели. Остальные настройки (контекст,
+    GPU, логи) не зависят от файла модели и сохраняются. True - если что-то
+    перезаписано.
+    """
+    conf = APP["conf"]
+    keys = engine_settings._IDENTITY_KEYS
+    touched = False
+    # 1. draft (slate.settings.json): очищаем ключи идентичности.
+    try:
+        with open(conf["settings_file"], encoding="utf-8") as fh:
+            d = json.load(fh)
+        vals = d.get("values") if isinstance(d, dict) else None
+        if isinstance(vals, dict) and any(str(vals.get(k) or "").strip() for k in keys):
+            for k in keys:
+                vals[k] = ""
+            d["values"] = vals
+            with open(conf["settings_file"], "w", encoding="utf-8") as fh:
+                json.dump(d, fh, ensure_ascii=False, indent=1)
+            touched = True
+    except Exception:
+        pass
+    # 2. start-engine.bat: перегенерируем без модели (шапка и остальные флаги живут).
+    bat = conf["start_bat"]
+    try:
+        if os.path.exists(bat):
+            text, _codec = engine_settings.read_bat_text(bat)
+            vals, _unknown = engine_settings.parse_bat(text)
+            if any(str(vals.get(k) or "").strip() for k in keys):
+                for k in keys:
+                    vals[k] = ""
+                engine_settings.apply_bat(bat, vals, confirm=True,
+                                          exe=conf.get("engine_exe") or engine_settings.EXE_DEFAULT)
+                touched = True
+    except Exception:
+        pass
+    return touched
+
+
 def restart_engine(dry_run=False):
     """Запуск/перезапуск llama-server из сохранённых настроек Slate.
 
@@ -3223,7 +3267,23 @@ def restart_engine(dry_run=False):
         plan["error"] = "В настройках запуска не выбрана модель (--model/--hf-repo)"
         return plan
     if not hf_repo and model and not os.path.isfile(model):
-        plan["error"] = "Файл модели из настроек не найден: %s" % model
+        # Файл модели удалён вручную (или так и не доехал): не пишем и не
+        # запускаем мёртвый путь. Если файл сейчас грузится - ждём загрузку;
+        # иначе сбрасываем идентичность к дефолту «модель не выбрана».
+        pending = download_pending_for(model)
+        if pending:
+            plan["error"] = ("Файл модели не найден: %s - но его грузит задача %s; "
+                             "дождитесь окончания загрузки или отмените её" % (model, pending))
+            return plan
+        if dry_run:
+            plan["would_reset"] = True
+            plan["error"] = "Файл модели не найден: %s" % model
+            return plan
+        reset_model_identity()
+        plan["error"] = ("Файл модели не найден: %s - файл, видимо, удалён вручную. "
+                         "Настройки движка сброшены: выберите модель заново." % model)
+        plan["model_missing"] = model
+        plan["reset"] = True
         return plan
     if not os.path.isfile(exe):
         plan["error"] = "Не найден %s: %s" % (os.path.basename(exe), exe)
@@ -4450,6 +4510,16 @@ class Handler(BaseHTTPRequestHandler):
             if pending:
                 problem = ""
         if problem:
+            if problem == "файл модели не найден":
+                # Файл удалён вручную (или не доехал): не пишем черновик с мёртвым
+                # путём, а явно предлагаем выбрать модель - поведение как на старте
+                # движка (restart_engine сбрасывает идентичность к дефолту).
+                msg = ("файл модели не найден: %s - файл, видимо, удалён вручную; "
+                       "выберите модель заново или дождитесь загрузки "
+                       "(настройки не изменены)" % model_path)
+                return self._json({"error": {"message": msg}, "errors": [msg],
+                                   "model_missing": model_path,
+                                   "suggest": "choose_model"}, 400)
             return self._json({"error": {"message": problem}, "errors": [problem]}, 400)
         errors, warnings = engine_settings.validate(values, APP["conf"]["upstream_port"], gpu_count=machine_info().get("gpu_count") or None)
         if pending:
