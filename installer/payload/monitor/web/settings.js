@@ -333,12 +333,10 @@ async function init() {
     for (const g of schema.groups) for (const p of g.params) { paramsById[p.id] = p; paramGroup[p.id] = g.id; }
     modelMeta = d.model_meta || { common: {}, profiles: {} };
     setBasis(batInfo && batInfo.exists ? "bat" : "running", true);
-    let picked = "", preferModel = "", isRemote = false, setupVals = null;
+    let picked = "", preferModel = "", setupVals = null;
     try {
       const mp = sessionStorage.getItem("slate.modelPath");
-      const hr = sessionStorage.getItem("slate.hfRepo");
       if (mp) { preferModel = mp; picked = "Подставлен --model из каталога моделей"; sessionStorage.removeItem("slate.modelPath"); }
-      else if (hr) { values.hf_repo = hr; delete values.model; isRemote = true; picked = `Подставлен --hf-repo ${hr} из каталога (квант уточните в справке hf-repo)`; sessionStorage.removeItem("slate.hfRepo"); }
       const sv = sessionStorage.getItem("slate.setupValues");
       if (sv) {
         setupVals = JSON.parse(sv);
@@ -348,9 +346,8 @@ async function init() {
       }
     } catch (_) {}
     await loadModelOptions(preferModel || null);
-    if (!isRemote && selModelPath) applyModelSelection(selModelPath, true);
+    if (selModelPath) applyModelSelection(selModelPath, true);
     if (setupVals) values = Object.assign({}, values, setupVals);
-    if (isRemote) updateModelNote();
     $("#load-draft").hidden = !draftInfo;
     renderPresets();
     render();

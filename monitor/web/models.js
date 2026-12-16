@@ -1,7 +1,7 @@
 ﻿"use strict";
-/* models.js - страница Models: локальный скан + каталог Hugging Face (GGUF)
-   + серверные загрузки. «В настройки» кладёт slate.modelPath / slate.hfRepo
-   в sessionStorage; страница Settings подхватывает при загрузке. */
+/* models.js - страница Models: локальный скан моделей + серверные загрузки.
+   «В настройки» кладёт slate.modelPath в sessionStorage; страница Settings
+   подхватывает при загрузке. */
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -11,7 +11,6 @@ const num = n => typeof n === "number" && Number.isFinite(n);
 const day = iso => iso ? String(iso).slice(0, 10) : "—";
 
 let machine = null, localModels = [], activePath = "";
-let remoteCursor = "", remoteItems = [], detailCache = new Map(), openRepo = "";
 let dlTimer = null;
 let dlJobs = [];
 /* id ошибок, которые пользователь уже подтвердил кнопкой «Скрыть»: живут до перезагрузки
@@ -44,19 +43,6 @@ $("#confirm-form").addEventListener("submit", e => {
 });
 $("#confirm-no").onclick = () => { $("#confirm").close(); confirmResolve && confirmResolve(false); confirmResolve = null; };
 $("#confirm").onclick = e => { if (e.target === e.currentTarget) { e.currentTarget.close(); confirmResolve && confirmResolve(false); confirmResolve = null; } };
-
-/* ---- вкладки: на странице остались только локальные модели, переключателя нет;
-   обработчик оставлен на случай, если вкладку вернут ---- */
-const tabsSeg = document.querySelector(".tabs-seg");
-if (tabsSeg) tabsSeg.addEventListener("click", e => {
-  const b = e.target.closest("button[data-tab]"); if (!b) return;
-  document.querySelectorAll(".tabs-seg button").forEach(x => x.setAttribute("aria-selected", String(x === b)));
-  $("#pane-local").hidden = b.dataset.tab !== "local";
-  const remote = $("#pane-remote");
-  if (remote) remote.hidden = b.dataset.tab !== "remote";
-  if (b.dataset.tab === "remote" && !remoteItems.length) searchRemote(false);
-});
-function showTab(name) { document.querySelector(`button[data-tab="${name}"]`)?.click(); }
 
 /* ---- локальные модели ---- */
 async function loadLocal() {
@@ -107,14 +93,6 @@ function engineBadge(kind, title) {
   const label = kind === "aux" ? "компаньон" : kind === "strata" ? "Strata" : "llama.cpp";
   return `<span class="badge ${cls}" title="${esc(title || ENGINE_TITLE[kind] || "")}">${label}</span>`;
 }
-function groupEngineKind(g) {
-  if (!g) return "";
-  if (g.aux) return "aux";
-  const series = String(g.series || "").toLowerCase();
-  if (g.engine === "strata" || g.kind === "strata" || series.endsWith(".strata")) return "strata";
-  if (g.engine === "llama.cpp" || g.kind === "llama.cpp" || series.endsWith(".gguf")) return "llama.cpp";
-  return "llama.cpp";                  // группы каталога — только GGUF-кванты и Strata-паки
-}
 function localEngineKind(m) {
   const names = [m.series, m.first_path].concat((m.files || []).map(f => f.name || f.path || ""));
   if (names.some(n => /\.strata$/i.test(String(n || "")))) return "strata";
@@ -122,22 +100,6 @@ function localEngineKind(m) {
   if (m.engine === "strata") return "strata";
   if (m.engine === "llama.cpp") return "llama.cpp";
   return m.runnable === false ? "aux" : "llama.cpp";
-}
-function repoEngineKinds(m, d) {
-  let kinds = [];
-  if (d) {
-    kinds = (d.engines || []).slice();
-    if (!kinds.length) (d.groups || []).forEach(g => { const k = groupEngineKind(g); if (k) kinds.push(k); });
-  } else {
-    kinds = (m.engines || []).slice();
-    if (!kinds.length) {
-      if (m.gguf_packs || m.downloadable_kind === "llama.cpp") kinds.push("llama.cpp");
-      if (m.strata_packs || m.downloadable_kind === "strata") kinds.push("strata");
-    }
-  }
-  const order = ["llama.cpp", "strata", "aux"];
-  kinds = kinds.filter((k, i) => k && kinds.indexOf(k) === i).sort((a, b) => order.indexOf(a) - order.indexOf(b));
-  return kinds.length ? kinds : ["aux"];
 }
 
 function renderLocal() {
@@ -187,7 +149,7 @@ function renderLocal() {
         <button type="button" class="btn small danger" data-cancel="${esc(j.id)}">Отменить</button>
       </div>
     </div>`).join("");
-  $("#local-list").innerHTML = (synthHtml + localHtml) || `<p class="note">Моделей не найдено — скачайте из каталога Hugging Face или положите GGUF в папку моделей.</p>`;
+  $("#local-list").innerHTML = (synthHtml + localHtml) || `<p class="note">Моделей не найдено — скачайте в мастере «Установка» (шаг 2 «Модель») или положите GGUF в папку моделей.</p>`;
 }
 
 $("#local-q").addEventListener("input", renderLocal);
@@ -206,7 +168,7 @@ $("#local-list").addEventListener("click", async e => {
   const cp = e.target.closest("[data-copy]");
   const del = e.target.closest("[data-del]");
   if (use) {
-    try { sessionStorage.setItem("slate.modelPath", use.dataset.use); sessionStorage.removeItem("slate.hfRepo"); } catch (_) {}
+    try { sessionStorage.setItem("slate.modelPath", use.dataset.use); } catch (_) {}
     location.href = "settings";
     return;
   }
@@ -234,168 +196,6 @@ $("#local-list").addEventListener("click", async e => {
     }
   }
 });
-
-/* ---- удалённый каталог Hugging Face ---- */
-function remoteParams(cursor) {
-  const p = new URLSearchParams({
-    q: $("#q").value.trim(), sort: $("#sort").value, pipeline: $("#pipeline").value,
-    gguf: $("#gguf-only").checked ? "1" : "0", limit: "24",
-  });
-  if (cursor) p.set("cursor", cursor);
-  return p;
-}
-
-async function searchRemote(append) {
-  const status = $("#remote-status");
-  $("#more").hidden = true;
-  status.textContent = append ? "Загружаем ещё…" : "Спрашиваем Hugging Face…";
-  try {
-    const d = await apiJson("api/catalog/search?" + remoteParams(append ? remoteCursor : "").toString());
-    remoteItems = append ? remoteItems.concat(d.items || []) : (d.items || []);
-    remoteCursor = d.next_cursor || "";
-    status.textContent = remoteItems.length
-      ? `Найдено в выдаче: ${remoteItems.length} репозиториев${$("#gguf-only").checked ? " (только GGUF)" : ""}. Раскройте карточку, чтобы увидеть файлы и размеры квантов.`
-      : "Ничего не нашлось. Попробуйте другой запрос или отключите «Только GGUF».";
-    $("#more").hidden = !remoteCursor;
-    renderRemote();
-  } catch (e) {
-    status.innerHTML = `<span style="color:var(--err)">Каталог недоступен: ${esc(e.message)}. Проверьте сеть — локальная вкладка работает офлайн.</span>`;
-  }
-}
-
-function fitBadge(fit) {
-  if (!fit) return "";
-  const cls = fit[2] === "ok" ? "ok" : fit[2] === "warn" ? "warn" : "err";
-  return `<span class="badge ${cls}" title="${esc(fit[1])}">${esc(fit[1])}</span>`;
-}
-
-function renderRemote() {
-  $("#remote-list").innerHTML = remoteItems.map(m => {
-    const open = openRepo === m.id;
-    const d = detailCache.get(m.id);
-    let detailHtml = "";
-    if (open && d) {
-      const groups = (d.groups || []).map(g => {
-        const isDraft = /-mtp(\.|_)|eagle/i.test(g.series);
-        const isStrata = g.engine === "strata" || g.kind === "strata" || String(g.series || "").toLowerCase().endsWith(".strata");
-        const hfCmd = isStrata
-          ? String(g.files?.[0]?.name || g.series || "")
-          : (isDraft
-            ? `--hf-file ${g.files[0] ? g.files[0].name : ""}`
-            : `--hf-repo ${g.quant ? `${m.id}:${g.quant}` : m.id}`);
-        const kindBadge = engineBadge(groupEngineKind(g));
-        return `<div class="qrow">
-          <span class="qname">${esc(g.series)} <span class="dim">· ${g.files.length > 1 ? g.files.length + " шард" : "1 файл"}</span>
-            <span class="ebadges">${kindBadge}</span></span>
-          <span class="qsize">${gb(g.total_size)}</span>
-          ${fitBadge(g.fit)}
-          <span style="display:flex;gap:6px">
-            <button type="button" class="btn small" data-dl="${esc(m.id)}" data-series="${esc(g.series)}">Скачать</button>
-            ${isStrata
-              ? ""
-              : `<button type="button" class="btn small ghost" data-hf="${esc(hfCmd)}" title="Команда в батник: ${esc(hfCmd)}">${isDraft ? "--hf-file" : "--hf-repo"}</button>`}
-          </span>
-        </div>`;
-      }).join("");
-      const companions = (d.companions || []).map(f => `<div class="qrow qrow-aux">
-          <span class="qname">${esc(f.name)} <span class="ebadges">${engineBadge("aux")}</span></span>
-          <span class="qsize">${gb(f.size)}</span>
-        </div>`).join("");
-      detailHtml = `<div class="mdetail">
-        <div class="mmeta" style="margin-bottom:8px">
-          ${d.arch ? `<span>архитектура ${esc(d.arch)}</span>` : ""}
-          ${d.context_length ? `<span>контекст ${fmtN(d.context_length)}</span>` : ""}
-          ${d.license ? `<span>лицензия ${esc(d.license)}</span>` : ""}
-          ${d.gated ? `<span class="badge warn">доступ по токену HF</span>` : ""}
-          <a href="${esc(d.url)}" target="_blank" rel="noopener">страница на Hugging Face</a>
-        </div>
-        ${groups || `<p class="note">GGUF-файлов не найдено в репозитории.</p>`}
-        ${companions}
-        ${d.runnable === false ? `<p class="note" style="margin-top:8px;color:var(--warn)">${esc(d.reason || "Этот репозиторий нельзя запустить в llama.cpp.")}</p>` : ""}
-        ${(d.mmproj_files || []).length ? `<p class="note" style="margin-top:8px">mmproj: ${d.mmproj_files.map(f => `${esc(f.name)} (${gb(f.size)})`).join(", ")} — скачивается сам при --hf-repo или вместе с моделью при загрузке первого шарда vision-модели (здесь отдельно не качается).</p>` : ""}
-      </div>`;
-    } else if (open) {
-      detailHtml = `<div class="mdetail"><p class="note">Загружаем файлы и размеры…</p></div>`;
-    }
-    return `<div class="mrow">
-      <div>
-        <div class="mid">${esc(m.id)} <span class="ebadges">${repoEngineKinds(m, d).map(k => engineBadge(k)).join("")}${m.gated ? `<span class="badge warn">требует токен HF</span>` : ""}</span></div>
-        <div class="mmeta">
-          <span>↓ ${fmtN(m.downloads)} · ♥ ${fmtN(m.likes)}</span>
-          ${m.pipeline ? `<span>${esc(m.pipeline)}</span>` : ""}
-          ${m.license ? `<span>${esc(m.license)}</span>` : ""}
-          <span>обновлено ${day(m.last_modified)}</span>
-        </div>
-      </div>
-      <div class="mactions">
-        <button type="button" class="btn small ghost" data-open="${esc(m.id)}">${open ? "Свернуть" : "Файлы и кванты"}</button>
-        <button type="button" class="btn small" data-usehf="${esc(m.id)}" ${(d && d.runnable === false) || (!d && m.downloadable_kind === "strata") ? `disabled title="${esc((d && d.reason) || (m.downloadable_kind === "strata" ? "Strata-пакет: скачивание доступно, но в llama.cpp не запускается" : "Не запускается в llama.cpp"))}"` : `title="Поставить --hf-repo в настройки"`}>В настройки</button>
-      </div>
-      ${detailHtml}
-    </div>`;
-  }).join("");
-}
-
-async function toggleDetail(repo) {
-  openRepo = openRepo === repo ? "" : repo;
-  renderRemote();
-  if (!openRepo || detailCache.has(repo)) return;
-  try {
-    const d = await apiJson("api/catalog/model?repo=" + encodeURIComponent(repo));
-    detailCache.set(repo, d);
-  } catch (e) {
-    $("#remote-status").innerHTML = `<span style="color:var(--err)">Не удалось получить детали ${esc(repo)}: ${esc(e.message)}</span>`;
-  }
-  renderRemote();
-}
-const remoteList = document.getElementById("remote-list");
-if (remoteList) remoteList.addEventListener("click", async e => {
-  const open = e.target.closest("[data-open]");
-  const usehf = e.target.closest("[data-usehf]");
-  const hf = e.target.closest("[data-hf]");
-  const dl = e.target.closest("[data-dl]");
-  if (open) { toggleDetail(open.dataset.open); return; }
-  if (usehf) {
-    try { sessionStorage.setItem("slate.hfRepo", usehf.dataset.usehf); sessionStorage.removeItem("slate.modelPath"); } catch (_) {}
-    location.href = "settings";
-    return;
-  }
-  if (hf) {
-    const label = hf.textContent;
-    try { await navigator.clipboard.writeText(hf.dataset.hf); hf.textContent = "Скопировано"; }
-    catch (_) { hf.textContent = hf.dataset.hf; }
-    setTimeout(() => { hf.textContent = label; }, 1500);
-    return;
-  }
-  if (dl) {
-    const repo = dl.dataset.dl, series = dl.dataset.series;
-    const d = detailCache.get(repo);
-    const g = d && (d.groups || []).find(x => x.series === series);
-    if (!g) return;
-    const ok = await openConfirm("Скачать квант?",
-      `${series} — ${g.files.length} файл(ов), суммарно ${gb(g.total_size)}. Куда: models (подпапка репозитория). На машине свободно: ${gb(machine && machine.disk && machine.disk.free)}.`, "Скачать");
-    if (!ok) return;
-    try {
-      await apiJson("api/catalog/download", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repo, files: g.files }) });
-      showTab("local");
-      pollDownloads();
-    } catch (err) {
-      $("#foot").textContent = "Ошибка загрузки: " + err.message;
-    }
-  }
-});
-
-let remoteTimer = null;
-const debounceSearch = () => { clearTimeout(remoteTimer); remoteTimer = setTimeout(() => searchRemote(false), 420); };
-if (document.getElementById("q")) {
-  $("#q").addEventListener("input", debounceSearch);
-  $("#sort").addEventListener("change", () => searchRemote(false));
-  $("#pipeline").addEventListener("change", () => searchRemote(false));
-  $("#gguf-only").addEventListener("change", () => searchRemote(false));
-  $("#more").onclick = () => searchRemote(true);
-}
 
 /* ---- загрузки: опрос и рендер ----
    Карточка показывает только то, что требует действия: активные задачи и ошибки,
