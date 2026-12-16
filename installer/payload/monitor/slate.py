@@ -2280,6 +2280,31 @@ def model_meta_remote(repo, series="", quant=""):
     return meta, d
 
 
+def local_model_for_remote(repo, meta, d, models_dir):
+    """Путь к локальному GGUF выбранной серии, если она уже скачана ('' если нет).
+
+    Серия считается скачанной только когда все её файлы лежат в каталоге
+    репозитория models/<dir> (недокачанная серия - не модель). Возвращает путь
+    первого файла серии (шард 00001): мастер настраивает --model на него,
+    остальные шарды движок найдёт сам по имени.
+    """
+    if not repo or not models_dir:
+        return ""
+    series = str(meta.get("series") or "")
+    files = []
+    for g in d.get("groups") or []:
+        if series and g.get("series") == series:
+            files = g.get("files") or []
+            break
+    if not files:
+        return ""
+    dest = catalog._dest_dir(models_dir, repo)
+    paths = [os.path.join(dest, str(f.get("name") or "")) for f in files]
+    if any(not p or not os.path.isfile(p) for p in paths):
+        return ""
+    return paths[0]
+
+
 def model_path_problem(path):
     """Почему файл нельзя запустить в llama.cpp ('' — можно)."""
     path = str(path or "")
@@ -4409,7 +4434,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": {"message": "bad json"}}, 400)
         values = obj.get("values") or {}
         model_path = values.get("model") or ""
-        problem = model_path_problem(model_path)
+        # --hf-repo - самостоятельный режим: движок сам скачает GGUF в кэш HF при
+        # старте (README), локальный путь не требуется. Пустой --model здесь -
+        # норма, а не «файл модели не найден».
+        hf_mode = bool(str(values.get("hf_repo") or "").strip())
+        problem = "" if hf_mode else model_path_problem(model_path)
         pending = ""
         if (problem == "файл модели не найден"
                 and catalog.engine_of(os.path.basename(model_path)) == "llama.cpp"):
@@ -4426,6 +4455,10 @@ class Handler(BaseHTTPRequestHandler):
         if pending:
             warnings = list(warnings) + [
                 "файл модели ещё скачивается (задача %s): запускайте движок после завершения загрузки" % pending]
+        if hf_mode:
+            warnings = list(warnings) + [
+                "модель не локальная: движок скачает GGUF с Hugging Face при старте "
+                "(--hf-repo), первая загрузка может занять продолжительное время"]
         if errors:
             return self._json({"error": {"message": "; ".join(errors)}, "errors": errors,
                                "warnings": warnings}, 400)
@@ -4871,7 +4904,12 @@ class Handler(BaseHTTPRequestHandler):
                         % repo}}, 400)
                 label = repo + (" · " + meta["series"] if meta.get("series") else "")
                 hf = repo + (":" + meta["quant"] if meta.get("quant") else "")
-                source = {"model": "", "hf_repo": hf}
+                # Серия уже скачана целиком - настраиваем локальный путь: --hf-repo
+                # заставил бы движок качать то же самое заново, а применение настроек
+                # требует путь к файлу (model_path_problem). Недокачанная серия
+                # остаётся на hf-repo: мастер подставит путь после загрузки.
+                local = local_model_for_remote(repo, meta, _d, APP["conf"].get("models_dir"))
+                source = {"model": local, "hf_repo": ""} if local else {"model": "", "hf_repo": hf}
             else:
                 path = APP["state"].active_path()
                 if not path or not os.path.isfile(path):

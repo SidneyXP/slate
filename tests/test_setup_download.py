@@ -1,5 +1,9 @@
 """Мастер /setup: Strata-паки не модель llama.cpp, настройки применяются во время загрузки.
 
+Ещё две ветки «Модель и применение»: уже скачанная серия настраивается локальным
+путём (а не --hf-repo, который apply отвергал без файла), и hf-repo-only -
+самостоятельный режим, который apply принимает с предупреждением.
+
 Запуск: python tests\test_setup_download.py
 """
 import json
@@ -197,6 +201,107 @@ def test_recommend_mixed_repo_picks_gguf_only():
             slate.catalog.detail = orig_detail
             slate.hardware_profile = orig_profile
             slate.APP["conf"] = orig_conf
+
+
+SPLIT_DETAIL = {
+    "id": "org/split",
+    "groups": [{"series": "Split-Q4_K_M", "quant": "Q4_K_M", "engine": "llama.cpp",
+                "kind": "llama.cpp", "runnable": True,
+                "files": [{"name": "Split-00001-of-00002.gguf", "size": 2 * 1024 ** 3},
+                          {"name": "Split-00002-of-00002.gguf", "size": 2 * 1024 ** 3}],
+                "total_size": 4 * 1024 ** 3}],
+    "gguf_groups": [{"series": "Split-Q4_K_M", "quant": "Q4_K_M", "engine": "llama.cpp",
+                     "kind": "llama.cpp", "runnable": True,
+                     "files": [{"name": "Split-00001-of-00002.gguf", "size": 2 * 1024 ** 3},
+                               {"name": "Split-00002-of-00002.gguf", "size": 2 * 1024 ** 3}],
+                     "total_size": 4 * 1024 ** 3}],
+    "tags": ["gguf"], "arch": "qwen", "context_length": 32768, "gguf_total": 4 * 1024 ** 3,
+}
+
+
+def _stub_remote(detail, conf):
+    """catalog.detail/hardware_profile/APP[conf] -> (orig_detail, orig_profile, orig_conf)."""
+    orig_detail = slate.catalog.detail
+    orig_profile = slate.hardware_profile
+    orig_conf = slate.APP.get("conf")
+    slate.catalog.detail = lambda repo: dict(detail)
+    slate.hardware_profile = lambda: dict(PROFILE)
+    slate.APP["conf"] = conf
+    return orig_detail, orig_profile, orig_conf
+
+
+def _restore(stubs):
+    slate.catalog.detail, slate.hardware_profile, slate.APP["conf"] = stubs
+
+
+def test_recommend_local_series_uses_local_file():
+    """Серия, уже скачанная целиком, настраивается локальным путём: --hf-repo
+    заставил бы движок качать то же самое заново, а apply отвергает значения
+    без пути к файлу («файл модели не найден»)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = _conf(tmp)
+        repo_dir = slate.catalog._dest_dir(tmp, "org/m")
+        os.makedirs(repo_dir, exist_ok=True)
+        local = os.path.join(repo_dir, "Mix-Q4_K_M.gguf")
+        with open(local, "wb") as fh:
+            fh.write(b"GGUF")
+        stubs = _stub_remote(MIXED_DETAIL, conf)
+        try:
+            code, res = _recommend(MIXED_DETAIL, "Mix-Q4_K_M")
+        finally:
+            _restore(stubs)
+        assert code == 200, (code, res)
+        assert res["values"]["model"] == local, res["values"]
+        assert res["values"]["hf_repo"] == "", res["values"]
+
+
+def test_recommend_partial_series_stays_hf_repo():
+    """Недокачанная серия (нет второго шарда) - не локальная модель: остаёмся
+    на --hf-repo, мастер сам заменит путь после завершения загрузки."""
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = _conf(tmp)
+        repo_dir = slate.catalog._dest_dir(tmp, "org/m")
+        os.makedirs(repo_dir, exist_ok=True)
+        first = os.path.join(repo_dir, "Split-00001-of-00002.gguf")
+        second = os.path.join(repo_dir, "Split-00002-of-00002.gguf")
+        with open(first, "wb") as fh:
+            fh.write(b"GGUF")
+        stubs = _stub_remote(SPLIT_DETAIL, conf)
+        try:
+            code, res = _recommend(SPLIT_DETAIL, "Split-Q4_K_M")
+            assert code == 200, (code, res)
+            assert res["values"]["hf_repo"] == "org/m:Q4_K_M", res["values"]
+            assert res["values"]["model"] == "", res["values"]
+
+            with open(second, "wb") as fh:   # доехал второй шард - серия локальна
+                fh.write(b"GGUF")
+            code, res = _recommend(SPLIT_DETAIL, "Split-Q4_K_M")
+            assert code == 200, (code, res)
+            assert res["values"]["model"] == first, res["values"]
+            assert res["values"]["hf_repo"] == "", res["values"]
+        finally:
+            _restore(stubs)
+
+
+def test_apply_hf_repo_only_accepted_with_warning():
+    """--hf-repo user/model:QUANT - самостоятельный режим (README: движок сам
+    скачает GGUF в кэш HF при старте); apply не должен требовать локальный файл."""
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = _conf(tmp)
+        code, res = _apply({"model": "", "hf_repo": "org/m:Q4_K_M"}, conf)
+        assert code == 200, (code, res)
+        assert res.get("ok") is True, res
+        assert any("Hugging Face" in w for w in res.get("warnings") or []), res
+        assert not os.path.exists(conf["settings_file"]), "confirm=False не должен писать файлы"
+
+
+def test_apply_model_and_hf_repo_rejected():
+    """Оба заданы - по-прежнему ошибка validate,hf-режим её не обходит."""
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = _conf(tmp)
+        code, res = _apply({"model": os.path.join(tmp, "m.gguf"), "hf_repo": "org/m:Q4_K_M"}, conf)
+        assert code == 400, (code, res)
+        assert "--hf-repo" in res["error"]["message"], res
 
 
 if __name__ == "__main__":
