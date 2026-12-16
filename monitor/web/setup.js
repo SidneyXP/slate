@@ -414,18 +414,21 @@ function quantBlockHtml(d) {
   const tierOf = f => f === "vram" ? "vram" : f === "ram" ? "fit" : f;
   const onFits = new Set([...document.querySelectorAll("#rfilters input[data-fit]:checked")].map(i => i.dataset.fit));
   const all = (d.groups || []).filter(g => !isDraftSeries(g));
-  const selectable = all.filter(g => !isStrataGroup(g));
+  // Фильтр движка Strata (шаг 2) делает Strata-пак выбираемым: его запустит
+  // провайдер Strata. При других фильтрах пак остаётся заблокированным.
+  const strataOn = RW.engine === "strata";
+  const selectable = all.filter(g => strataOn || !isStrataGroup(g));
   const vis = all.filter(g => !g.fit || onFits.has(tierOf(g.fit[0])));
   const recSeries = recommendedSeries();
   const rows = vis.map(g => {
     const draft = isDraftSeries(g);
     const strata = isStrataGroup(g);
     const isRec = !draft && !strata && g.series === recSeries;
-    const checked = !draft && !strata && selection.kind === "remote" && selection.repo === d.id && selection.series === g.series;
+    const checked = !draft && (strataOn || !strata) && selection.kind === "remote" && selection.repo === d.id && selection.series === g.series;
     const off = draft
       ? 'data-draft="1" aria-disabled="true" style="opacity:.55" title="Draft-модель для speculative decoding — не основная модель"'
-      : strata
-        ? 'data-strata="1" aria-disabled="true" style="opacity:.55" title="Strata-пакет: скачивается на странице Models и запускается провайдером Strata, не llama.cpp"'
+      : strata && !strataOn
+        ? 'data-strata="1" aria-disabled="true" style="opacity:.55" title="Strata-пакет: выберите фильтр движка «Strata» (шаг 2), чтобы выбрать его здесь; для llama.cpp он скачивается на странице Models и запускается провайдером Strata"'
         : "";
     return `<div class="pick-row qrow" role="radio" tabindex="0" aria-checked="${checked}"
         ${off}
@@ -447,7 +450,7 @@ function quantBlockHtml(d) {
     ${rows || (selectable.length
       ? '<p class="note">Нет квантов под включённые фильтры памяти — включите нужные тиры выше.</p>'
       : all.length
-        ? '<p class="note">В репозитории нет GGUF-квантов для llama.cpp — только Strata-паки. Скачайте их на странице Models: такие пакеты запускает провайдер Strata.</p>'
+        ? '<p class="note">В репозитории нет GGUF-квантов для llama.cpp — только Strata-паки. Выберите фильтр движка «Strata» (шаг 2), чтобы выбрать пак здесь, или скачайте его на странице Models: такие пакеты запускает провайдер Strata.</p>'
         : '<p class="note">GGUF-файлов нет.</p>')}
   </div>`;
 }
@@ -471,8 +474,14 @@ async function openRepo(id) {
     const rec = recommendedSeries();
     const tierOf2 = f => f === "vram" ? "vram" : f === "ram" ? "fit" : f;
     const onFits2 = new Set([...document.querySelectorAll("#rfilters input[data-fit]:checked")].map(i => i.dataset.fit));
-    const vis = groups.filter(x => !isDraftSeries(x) && !isStrataGroup(x) && (!x.fit || onFits2.has(tierOf2(x.fit[0]))));
-    const g = vis.find(x => x.series === rec) || vis[0];
+    // При фильтре движка Strata пак выбираем и авто-подставляем (самый крупный),
+    // при остальных - как раньше: только GGUF-кванты.
+    const strataOn = RW.engine === "strata";
+    const vis = groups.filter(x => !isDraftSeries(x) && (strataOn || !isStrataGroup(x)) && (!x.fit || onFits2.has(tierOf2(x.fit[0]))));
+    const strataVis = vis.filter(isStrataGroup);
+    const g = strataOn && strataVis.length
+      ? strataVis.reduce((a, b) => (b.total_size > a.total_size ? b : a))
+      : vis.find(x => x.series === rec) || vis[0];
     if (g) selection = { kind: "remote", repo: id, series: g.series, label: id + " · " + g.series };
   }
   renderRemote();
@@ -487,7 +496,7 @@ $("#remote-repos").addEventListener("click", e => {
       return;
     }
     if (q.dataset.strata) {
-      foot("Это Strata-пакет: он запускается провайдером Strata, а мастер настраивает llama.cpp. Скачайте пакет на странице Models.", false);
+      foot("Это Strata-пакет: его запускает провайдер Strata. Выберите фильтр движка «Strata» (шаг 2), чтобы выбрать его здесь, или скачайте пакет на странице Models.", false);
       return;
     }
     selection = { kind: "remote", repo: q.dataset.repo, series: q.dataset.series,

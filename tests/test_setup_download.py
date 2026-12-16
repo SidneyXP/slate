@@ -117,18 +117,17 @@ def test_apply_tolerates_pending_download():
         assert code == 400, (code, res)
         assert "файл модели не найден" in res["error"]["message"], res
 
-        # Strata-пак остаётся запрещённым даже при активной задаче загрузки
+        # Strata-пак во время загрузки тоже терпится (фильтр движка Strata делает
+        # его выбираемым): 200 + «скачивается», как у обычного GGUF
         pack = os.path.join(tmp, "m.strata")
-        with open(pack, "wb") as fh:
-            fh.write(b"pack")
         slate.APP["downloads"] = DlStub([
             {"id": "dl_002", "status": "running", "dest_dir": tmp, "files": ["m.strata"]}])
         try:
             code, res = _apply({"model": pack, "hf_repo": ""}, conf)
         finally:
             slate.APP["downloads"] = orig_dl
-        assert code == 400, (code, res)
-        assert "Strata" in res["error"]["message"], res
+        assert code == 200, (code, res)
+        assert any("скачивается" in w for w in res.get("warnings") or []), res
 
 
 STRATA_DETAIL = {
@@ -168,15 +167,19 @@ def _recommend(detail, series):
     return slate.Handler.api_setup_recommend(Fake(), body)
 
 
-def test_recommend_rejects_strata_pack():
-    orig_detail = slate.catalog.detail
-    slate.catalog.detail = lambda repo: dict(STRATA_DETAIL)
-    try:
-        code, res = _recommend(STRATA_DETAIL, "M-Compact.strata")
-    finally:
-        slate.catalog.detail = orig_detail
-    assert code == 400, (code, res)
-    assert "Strata" in res["error"]["message"], res
+def test_recommend_accepts_strata_pack():
+    """Strata-пак выбираем при фильтре движка Strata: recommend отдаёт 200
+    с предупреждением про провайдер Strata (детали - test_setup_strata_select)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = _conf(tmp)
+        stubs = _stub_remote(STRATA_DETAIL, conf)
+        try:
+            code, res = _recommend(STRATA_DETAIL, "M-Compact.strata")
+        finally:
+            _restore(stubs)
+        assert code == 200, (code, res)
+        assert res.get("errors") == [], res.get("errors")
+        assert any("Strata" in w for w in res.get("warnings") or []), res.get("warnings")
 
 
 def test_recommend_mixed_repo_picks_gguf_only():
@@ -190,8 +193,9 @@ def test_recommend_mixed_repo_picks_gguf_only():
         slate.APP["conf"] = conf
         try:
             code, res = _recommend(MIXED_DETAIL, "Mix-Compact.strata")
-            assert code == 400, (code, res)
-            assert "Strata" in res["error"]["message"], res
+            assert code == 200, (code, res)
+            assert res.get("errors") == [], res.get("errors")
+            assert any("Strata" in w for w in res.get("warnings") or []), res.get("warnings")
 
             code, res = _recommend(MIXED_DETAIL, "Mix-Q4_K_M")
             assert code == 200, (code, res)

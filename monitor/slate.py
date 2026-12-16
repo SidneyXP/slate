@@ -2305,6 +2305,12 @@ def local_model_for_remote(repo, meta, d, models_dir):
     return paths[0]
 
 
+# Точная строка проблемы Strata-артефакта: apply/recommend принимают её как
+# «принято с предупреждением» - фильтр движка Strata в мастере делает пак
+# выбираемым, а запуск идёт через провайдер Strata (страница Models).
+STRATA_MODEL_PROBLEM = "Модель запускается движком Strata, llama.cpp её не открывает"
+
+
 def model_path_problem(path):
     """Почему файл нельзя запустить в llama.cpp ('' — можно)."""
     path = str(path or "")
@@ -2321,7 +2327,7 @@ def model_path_problem(path):
     except Exception:
         pass
     if catalog.engine_of(name, arch) != "llama.cpp":
-        return "Модель запускается движком Strata, llama.cpp её не открывает"
+        return STRATA_MODEL_PROBLEM
     return ""
 
 
@@ -2713,6 +2719,14 @@ def _model_load_problem(path, check_exists=False):
 def plan_model_load(path, arch=""):
     """Validate and describe a model-load action (no side effects)."""
     path = os.path.normpath(str(path or "").strip())
+    if not arch and os.path.isfile(path) and path.lower().endswith(".gguf"):
+        # Архитектура Strata из имени файла не видна: .gguf со strata-архитектурой
+        # по одному имени уходил бы в llama.cpp, а load_model переворачивал бы
+        # провайдера. Маршрут - по архитектуре из заголовка GGUF.
+        try:
+            arch = Weights(path).arch or ""
+        except Exception:
+            arch = ""
     problem = _model_load_problem(path, check_exists=False)
     if problem:
         raise ValueError(problem)
@@ -3233,6 +3247,22 @@ def reset_model_identity():
     return touched
 
 
+def _is_strata_artifact(path):
+    """Strata-артефакт: .strata-пак или GGUF со strata-архитектурой.
+
+    llama-server такие файлы не открывает. Отсутствующий файл - не артефакт:
+    dead-file ветку restart_engine обрабатывает до этого вызова."""
+    path = str(path or "").strip()
+    if not path or not os.path.isfile(path):
+        return False
+    if path.lower().endswith(".strata"):
+        return True
+    try:
+        return (Weights(path).arch or "").lower() in catalog.FOREIGN_ARCH
+    except Exception:
+        return False
+
+
 def restart_engine(dry_run=False):
     """Запуск/перезапуск llama-server из сохранённых настроек Slate.
 
@@ -3284,6 +3314,13 @@ def restart_engine(dry_run=False):
                          "Настройки движка сброшены: выберите модель заново." % model)
         plan["model_missing"] = model
         plan["reset"] = True
+        return plan
+    if not hf_repo and model and _is_strata_artifact(model):
+        # llama-server не открывает Strata-артефакты: честная ошибка вместо
+        # 90-секундного таймаута. Запуск - через провайдер Strata (стр. Models);
+        # draft/bat не трогаем: они пригодятся после перехода на Strata-провайдер.
+        plan["error"] = ("Модель %s — артефакт Strata: llama-server её не открывает. "
+                         "Загрузите её на странице Models — её запустит провайдер Strata" % model)
         return plan
     if not os.path.isfile(exe):
         plan["error"] = "Не найден %s: %s" % (os.path.basename(exe), exe)
@@ -4499,9 +4536,14 @@ class Handler(BaseHTTPRequestHandler):
         # норма, а не «файл модели не найден».
         hf_mode = bool(str(values.get("hf_repo") or "").strip())
         problem = "" if hf_mode else model_path_problem(model_path)
+        # Фильтр движка Strata в мастере делает Strata-пак выбираемым: существующий
+        # артефакт принимается с предупреждением - его запустит провайдер Strata.
+        strata_accept = problem == STRATA_MODEL_PROBLEM
+        if strata_accept:
+            problem = ""
         pending = ""
         if (problem == "файл модели не найден"
-                and catalog.engine_of(os.path.basename(model_path)) == "llama.cpp"):
+                and catalog.engine_of(os.path.basename(model_path)) in ("llama.cpp", "strata")):
             # Мастер применяет настройки сразу после старта загрузки: воркер пишет
             # <name>.part-slate и переименовывает файл только на финише, поэтому путь
             # ещё не существует. Настоящая проверка - при запуске движка
@@ -4529,9 +4571,20 @@ class Handler(BaseHTTPRequestHandler):
             warnings = list(warnings) + [
                 "модель не локальная: движок скачает GGUF с Hugging Face при старте "
                 "(--hf-repo), первая загрузка может занять продолжительное время"]
+        if strata_accept:
+            warnings = list(warnings) + [
+                "Модель запускается движком Strata: llama.cpp её не откроет. "
+                "Загрузите модель на странице Models — её запустит провайдер Strata"]
         if errors:
             return self._json({"error": {"message": "; ".join(errors)}, "errors": errors,
                                "warnings": warnings}, 400)
+        if strata_accept and not pending and os.path.isfile(model_path):
+            # Провайдер Strata берёт файл из своего конфига (strata_model): пре-настраиваем,
+            # чтобы запуск со страницы Models не требовал ручного выбора файла.
+            try:
+                _set_provider_cfg("strata", {"strata_model": model_path})
+            except Exception:
+                pass
         res = self._settings_result(values, confirm=bool(obj.get("confirm")))
         if obj.get("confirm") and (res.get("backup") or res.get("missing_bat") or res.get("changed") is False):
             # Сохраняем draft как источник правды для запуска (даже если bat не менялся/отсутствует).
@@ -4944,12 +4997,19 @@ class Handler(BaseHTTPRequestHandler):
         mode = obj.get("mode") or "balanced"
         spec = obj.get("model") or {"kind": "current"}
         kind = spec.get("kind") or "current"
+        strata_warn = ""
         try:
             if kind == "local":
                 path = spec.get("path") or ""
                 if not path or not os.path.isfile(path):
                     return self._json({"error": {"message": "локальный файл не найден: " + path}}, 400)
                 problem = model_path_problem(path)
+                if problem == STRATA_MODEL_PROBLEM:
+                    # Фильтр движка Strata в мастере делает strata-артефакт выбираемым:
+                    # принимаем с предупреждением (запуск - через провайдер Strata).
+                    strata_warn = ("Модель %s — артефакт Strata: llama.cpp её не откроет. "
+                                   "Загрузите её на странице Models — её запустит провайдер Strata" % path)
+                    problem = ""
                 if problem:
                     return self._json({"error": {"message": problem}}, 400)
                 meta = model_meta_local(path)
@@ -4958,16 +5018,16 @@ class Handler(BaseHTTPRequestHandler):
             elif kind == "remote":
                 repo = spec.get("repo") or ""
                 meta, _d = model_meta_remote(repo, spec.get("series") or "", spec.get("quant") or "")
-                # Мастер настраивает start-engine.bat для llama.cpp: Strata-паки и
-                # репозитории без GGUF-квантов здесь не модель - честно отказываем.
+                # Мастер настраивает start-engine.bat для llama.cpp, но при фильтре
+                # движка Strata Strata-пак - это и есть нужная модель: принимаем с
+                # предупреждением (запуск через провайдер Strata), а не отказом.
                 groups = _d.get("groups") or []
                 g = next((x for x in groups if x.get("series") == meta.get("series")), None)
                 if g is not None and (g.get("engine") or "llama.cpp") != "llama.cpp":
-                    return self._json({"error": {"message":
-                        "%s запускается движком Strata, а мастер настраивает llama.cpp. "
-                        "Скачайте Strata-пакет на странице Models и загрузите его через провайдер Strata."
-                        % (g.get("series") or repo)}}, 400)
-                if not (_d.get("gguf_groups") or []):
+                    strata_warn = ("Модель %s запускается движком Strata: llama.cpp её не откроет. "
+                                   "Загрузите её на странице Models — её запустит провайдер Strata"
+                                   % (g.get("series") or repo))
+                elif not (_d.get("gguf_groups") or []):
                     return self._json({"error": {"message":
                         "В репозитории %s нет GGUF-квантов для llama.cpp (только Strata-паки/компаньоны). "
                         "Скачайте Strata-пакет на странице Models и загрузите его через провайдер Strata."
@@ -5008,7 +5068,8 @@ class Handler(BaseHTTPRequestHandler):
         res = self._settings_result(merged)
         return self._json({"mode": rec["mode"], "label": rec["label"], "auto": rec["values"],
                            "values": merged, "notes": rec["notes"],
-                           "warnings": list(rec["warnings"]) + warnings, "errors": errors,
+                           "warnings": ([strata_warn] if strata_warn else [])
+                                       + list(rec["warnings"]) + warnings, "errors": errors,
                            "estimates": rec["estimates"], "model_label": label, "meta": meta,
                            "command": res["command"], "diff": res["diff"], "bat_text": res["bat_text"],
                            "changed": res["changed"], "profile": profile})
