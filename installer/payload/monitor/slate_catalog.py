@@ -104,7 +104,11 @@ def _row(m):
            "tags": tags[:12]}
     # Классифицируем по ПОЛНОМУ списку тегов до обрезки для UI: иначе gguf/strata
     # на 13-й позиции теряются и репозиторий исчезает из поиска (filter=gguf).
-    row["downloadable_kind"] = downloadable_kind(dict(row, tags=tags))
+    # Siblings передаём в классификацию, но не в саму строку (payload): по
+    # именам файлов видно чистый control-vector-репозиторий (все GGUF - cvec,
+    # весов модели нет) - такие репозитории не цель скачивания.
+    row["downloadable_kind"] = downloadable_kind(dict(row, tags=tags,
+                                                      siblings=m.get("siblings") or []))
     # Бейджи движка на карточке: сколько в репозитории GGUF-квантов и .strata-паков.
     # Только экспозиция сигналов — downloadable_kind выше считается как раньше.
     row["gguf_packs"], row["strata_packs"] = pack_counts(m)
@@ -214,7 +218,7 @@ def is_draft(name):
     return bool(DRAFT_RE.search(low))
 
 
-AUX_RE = re.compile(r"(mmproj|vocab|refusal|tokenizer|projector|imatrix|[-_.]ple[-_.]|\.strata$)")
+AUX_RE = re.compile(r"(mmproj|vocab|refusal|tokenizer|projector|imatrix|[-_.]ple[-_.]|cvec|control-vector|\.strata$)")
 LORA_RE = re.compile(r"(?:^|[-_.])lora(?:[-_.]|$)")
 # Strata Vision-пак - проектор изображений (аналог mmproj), а не модель: доли ГиБ.
 STRATA_COMPANION_RE = re.compile(r"[-_.]vision[-_.]")
@@ -267,6 +271,25 @@ def is_runnable_local(path="", arch=""):
     return engine_of(name=name, arch=arch, path=path) == "llama.cpp"
 
 
+CVEC_RE = re.compile(r"(^|[-_.])(cvec|control-vector|control[-_.]vector)($|[-_.0-9])")
+
+
+def _is_pure_cvec_repo(siblings):
+    """Все GGUF-файлы репозитория - control-vector (cvec), весов модели нет.
+
+    Такие репозитории (cjxzdzh/*-cvec и т.п.) нечего скачивать и запускать:
+    cvec - служебный steer-файл движка Strata (сотни КБ), а не квант модели.
+    Обычные «векторные» дообучения (Vector/12G/262K) под фильтр не попадают:
+    в их именах нет явного токена cvec/control-vector.
+    """
+    names = [str((s or {}).get("rfilename") or (s or {}).get("name") or "")
+             for s in (siblings or [])]
+    gguf = [n for n in names if n.lower().endswith(".gguf")]
+    if not gguf:
+        return False
+    return all(CVEC_RE.search(n.lower()) for n in gguf)
+
+
 def downloadable_kind(meta):
     """Классифицирует метаданные каталога: llama.cpp, strata или '' (не цель скачивания/запуска)."""
     meta = meta or {}
@@ -294,6 +317,12 @@ def downloadable_kind(meta):
     ident = str(meta.get("name") or meta.get("id") or meta.get("repo") or "")
     ident_low = ident.lower()
     ident_base = os.path.basename(ident_low)
+
+    # Чистый control-vector-репозиторий: все GGUF - cvec-стэиринги, весов нет.
+    # Раньше тег strata на such-репозиториях давал kind=strata и они попадали
+    # в выдачу как скачиваемые, хотя качать/запускать нечего.
+    if not has_strata_pack and _is_pure_cvec_repo(siblings):
+        return ""
 
     if file_low.endswith(".strata") or ident_low.endswith(".strata") or arch in FOREIGN_ARCH or engine == "strata" or kind == "strata" or has_strata_pack or ("-ple-" in ident_low) or ("strata" in tags):
         return "strata"
@@ -436,10 +465,21 @@ def detail(repo):
     row = _row(m)
     arch = str(gg.get("architecture") or "").lower()
     gguf_groups = sorted(groups.values(), key=lambda g: -g["total_size"])
+    # Репозиторий объявил Strata-архитектуру (strata-ple/strata): все его GGUF -
+    # артефакты движка Strata (ple-fp8, nvfp4-gptq, token-embd...), а не
+    # кванты llama.cpp. Таблица «квант -> движки» (NVFP4/BF16 -> upstream)
+    # здесь неприменима: она давала бы метку «llama.cpp upstream» на файлах,
+    # которые llama.cpp не грузит, и «рекомендуемый» мог выбрать такой файл.
+    strata_arch = arch in FOREIGN_ARCH
     for g in gguf_groups:
-        g["engine"] = "llama.cpp"
-        g["kind"] = "llama.cpp"
-        g["runnable"] = True
+        if strata_arch:
+            g["engine"] = "strata"
+            g["kind"] = "strata"
+            g["runnable"] = False
+        else:
+            g["engine"] = "llama.cpp"
+            g["kind"] = "llama.cpp"
+            g["runnable"] = True
     strata_groups = []
     draft_packs = []
     for p in packs:
@@ -453,7 +493,7 @@ def detail(repo):
             "engine": "strata", "kind": "strata", "runnable": False,
         })
     downloadable_groups = list(gguf_groups) + strata_groups
-    has_runnable_gguf = bool(gguf_groups)
+    has_runnable_gguf = any(g["runnable"] for g in gguf_groups)
     has_strata = bool(packs) or arch in FOREIGN_ARCH
     if has_runnable_gguf:
         engine = "llama.cpp"
