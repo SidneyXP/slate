@@ -5059,7 +5059,15 @@ class Handler(BaseHTTPRequestHandler):
                 scanned += len(part)
             else:
                 items += part
-            if not part or not cursor:
+            if not part:
+                # Пустая страница: без фильтра движка это конец выдачи (как раньше).
+                # С фильтром пост-фильтр engine_hint в catalog.search мог съесть
+                # всю страницу (все позиции чужого движка) — при оставшемся курсоре
+                # продолжаем скан; guard<20 и scan_cap держат бюджет запросов HF.
+                if not cursor or not engine:
+                    break
+                continue
+            if not cursor:
                 break
         window = items[page * size:(page + 1) * size]
         out = {"page": page, "size": size,

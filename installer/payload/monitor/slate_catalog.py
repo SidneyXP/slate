@@ -127,6 +127,12 @@ def search(q="", pipeline="", sort="downloads", cursor="", limit=24, gguf_only=T
     # целиком. Для Strata просим у HF её тег strata — он есть у всех паков.
     if want == "strata":
         params["filter"] = "strata"
+    elif want == "prism":
+        # Паки PrismML — длинный хвост по загрузкам: в топ-100 популярных GGUF их
+        # единицы, и окно скана видело бы один-два. Тег prismml есть у всех
+        # репозиториев PrismML; пост-фильтр engine_hint=="prism" ниже отбросит
+        # паки со стандартными квантами (движок по таблице квантов — upstream).
+        params["filter"] = "prismml"
     elif gguf_only:
         params["filter"] = "gguf"
     if cursor:
