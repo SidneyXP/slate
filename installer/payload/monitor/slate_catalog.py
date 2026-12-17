@@ -184,8 +184,24 @@ def engine_hint(meta):
     kind = str(meta.get("downloadable_kind") or meta.get("kind") or "")
     if not kind and any(str(n).lower().endswith(".strata") for n in names):
         kind = "strata"
-    return engine_registry.meta_engine(tags=meta.get("tags") or (), quants=quants,
+    low_names = [str(n or "").lower().replace("\\", "/") for n in names]
+    tags_low = {str(t).lower() for t in (meta.get("tags") or ())}
+    components, normal = pack_file_evidence(names)
+    # Пак по составу (только компоненты) или тег самого движка (trellis TQ2_T):
+    # движок Strata, даже если HF отдал gguf.architecture=qwen4exp.
+    if (STRATA_TAGS & tags_low) or (components and not normal):
+        return ("strata", "exact")
+    hint = engine_registry.meta_engine(tags=meta.get("tags") or (), quants=quants,
                                        names=names, kind=kind)
+    has_pack = any(n.endswith(".strata") and not STRATA_COMPANION_RE.search(n.rsplit("/", 1)[-1])
+                   for n in low_names)
+    if hint[0] == "strata" and normal and not has_pack:
+        # Тег strata у обычной GGUF-модели (автор пометил репозиторий из-за
+        # strata/output-head, expert-profile или драфта): бейдж detail() скажет
+        # llama.cpp, значит и пул движка считает её upstream - фильтр и
+        # карточка не спорят.
+        return ("upstream", "metadata")
+    return hint
 
 
 # Кванты форка PrismML: PQ2_0 (ggml type 142) — своё имя, иначе общий QUANT_RE
@@ -244,6 +260,50 @@ FOREIGN_ARCH = {"strata-ple", "strata"}
 # Архитектура Strata dense-экспортов: qwen4exp GGUF без тензора
 # per_layer_token_embd.weight (Maximilian228/Qwen3.8-Flash-Next-NVFP4-GPTQ-Strata).
 STRATA_EXPORT_ARCH = "qwen4exp"
+
+# GGUF-компоненты Strata-пака: PLE-таблица, таблица эмбеддингов, trunk пака,
+# эксперты, собранные iq_pack/assemble из пака и файлы с "strata" в имени.
+PACK_PART_RE = re.compile(r"(?:^|[-_./])(?:ple[-_]|token[-_]?embd|trunk\d*|experts?(?:[-_.]|$))", re.I)
+PACK_DENSE_RE = re.compile(r"(?:^|[-_.])dense\.gguf$", re.I)
+PACK_ASSEMBLED_RE = re.compile(r"[-_.]assembled\.gguf$", re.I)
+
+# Теги HF, которые ставит сам движок (trellis TQ2_T читает только Strata/agention).
+STRATA_TAGS = {"trellis"}
+
+
+def _pack_component(name):
+    """GGUF-компонент Strata-пака (ple/token-embd/trunk/experts/dense/assembled/strata)."""
+    low = str(name or "").replace("\\", "/").lower()
+    base = low.rsplit("/", 1)[-1]
+    if not (low.endswith(".gguf") or low.endswith(".bin")):
+        return False
+    if is_aux(low) or is_draft(low):
+        return False
+    return bool(PACK_PART_RE.search(low) or PACK_DENSE_RE.search(low)
+                or PACK_ASSEMBLED_RE.search(low) or "strata" in base)
+
+
+def pack_file_evidence(names):
+    """Состав файлов репозитория: (components, normal).
+
+    components - GGUF-компоненты Strata-пака: ple-*.gguf, token-embd-*.gguf,
+    *dense.gguf, trunk40*.gguf, experts-*.gguf, *-assembled.gguf и файлы с
+    "strata" в имени (kennuardo/lethalbeats). Это не самостоятельные модели:
+    llama.cpp их либо не открывает, либо они собраны инструментами Strata.
+    normal - GGUF-файлы обычной модели (кандидаты llama.cpp).
+
+    HF в gguf.architecture показывает только ОДИН файл, и у паков он бывает
+    qwen4exp: по arch нельзя решать, чей это репозиторий (OrcaRouter-пак так и
+    получал бейдж llama.cpp). Состав файлов сильнее тега и arch, но и он не
+    всесилен: у Strata-ready моделей рядом с обычными квантами лежат
+    expert-profile.bin/PLE для Strata - такие остаются llama.cpp, пока нет
+    самостоятельной Strata-модели.
+    """
+    low = [str(n or "").replace("\\", "/").lower() for n in (names or ())]
+    components = [n for n in low if _pack_component(n)]
+    normal = [n for n in low if n.endswith(".gguf") and not is_aux(n)
+              and not is_draft(n) and n not in components]
+    return components, normal
 
 
 def is_strata_export(arch="", has_per_layer_token_embd=None):
@@ -483,14 +543,28 @@ def detail(repo):
     row = _row(m)
     arch = str(gg.get("architecture") or "").lower()
     gguf_groups = sorted(groups.values(), key=lambda g: -g["total_size"])
-    # Репозиторий объявил Strata-архитектуру (strata-ple/strata): все его GGUF -
-    # артефакты движка Strata (ple-fp8, nvfp4-gptq, token-embd...), а не
-    # кванты llama.cpp. Таблица «квант -> движки» (NVFP4/BF16 -> upstream)
-    # здесь неприменима: она давала бы метку «llama.cpp upstream» на файлах,
-    # которые llama.cpp не грузит, и «рекомендуемый» мог выбрать такой файл.
+    # Репозиторий — Strata-пак: объявил Strata-архитектуру (strata-ple/strata),
+    # собран из компонентов пака (только ple/token-embd/trunk/dense/assembled,
+    # без самостоятельных моделей) или помечен тегом самого движка (trellis).
+    # Признак состава нужен потому, что HF в gguf.architecture отдаёт один файл:
+    # у OrcaRouter-пака там qwen4exp, и все GGUF-компоненты получали бейдж
+    # llama.cpp, споря с фильтром движка (item 37). Компоненты пака - не кванты
+    # llama.cpp; таблица «квант -> движки» здесь неприменима - она давала бы
+    # «upstream» на файлах, которые llama.cpp не грузит, и «рекомендуемый» мог
+    # выбрать такой файл.
+    pack_components, normal_gguf = pack_file_evidence(
+        [str(s.get("rfilename") or "") for s in (m.get("siblings") or [])])
+    tags_low = {str(t).lower() for t in (m.get("tags") or ())}
+    # Пак: самостоятельных моделей нет, только компоненты (ple/trunk/dense/...),
+    # или на репозитории тег самого движка (trellis - TQ2_T читает только Strata).
+    pack_repo = bool(STRATA_TAGS & tags_low) or (bool(pack_components) and not normal_gguf)
     strata_arch = arch in FOREIGN_ARCH
     for g in gguf_groups:
-        if strata_arch:
+        # отдельная группа-компонент (PLE/trunk) внутри Strata-ready репозитория:
+        # обычные кванты рядом остаются llama.cpp
+        component_group = bool(pack_components) and all(
+            _pack_component(f["name"]) for f in g["files"])
+        if strata_arch or pack_repo or component_group:
             g["engine"] = "strata"
             g["kind"] = "strata"
             g["runnable"] = False
@@ -512,7 +586,7 @@ def detail(repo):
         })
     downloadable_groups = list(gguf_groups) + strata_groups
     has_runnable_gguf = any(g["runnable"] for g in gguf_groups)
-    has_strata = bool(packs) or arch in FOREIGN_ARCH
+    has_strata = bool(packs) or arch in FOREIGN_ARCH or pack_repo
     if has_runnable_gguf:
         engine = "llama.cpp"
     elif has_strata:
