@@ -4098,12 +4098,25 @@ def _annot_cached(repo, now=None):
     return None
 
 
-def _fit_verdict(groups, vram, ram):
+def _fit_verdict(groups, vram, ram, pack_size=0):
     """Вердикт «влезает» по группам квантов: (vram|fit|mmap|big|none, лучшая группа).
 
     Один критерий на бейджи /api/catalog/annotate, топ /api/catalog/candidates и
     фильтр окна каталога: иначе фильтр и бейдж на карточке говорят разное.
+
+    pack_size - полный размер Strata-пака (strata_pack_total из detail(): сумма всех
+    файлов репозитория). Strata-репозиторий - это пак (experts + PLE + MTP + dense +
+    embd), а его GGUF лишь компонент: один dense-GGUF «влезает» куда угодно, пак
+    целиком - нет. При pack_size вердикт считается по паку, «лучшая группа» -
+    синтетическая группа пака; обычные репозитории (pack_size=0) считаются по группам.
     """
+    if pack_size:
+        kind, text, tone = catalog.fit_hint(pack_size, vram, ram, catalog.kv_estimate(pack_size))
+        best = {"series": "Пакет Strata", "quant": "STRATA", "total_size": pack_size,
+                "fit": [kind, text, tone]}
+        return ("vram" if tone == "ok" else
+                "fit" if kind == "ram" else
+                "mmap" if kind == "mmap" else "big"), best
     in_vram, in_ram = None, None
     for g in groups or []:                 # группы идут от крупной к мелкой
         total = g.get("total_size") or 0
@@ -4140,7 +4153,8 @@ def _annotate_rows(repos, gi):
             row["error"] = "%s: %s" % (exc.__class__.__name__, exc)
             return row
         groups = d.get("groups") or []
-        verdict, best = _fit_verdict(groups, gi["vram_bytes"], gi["ram_bytes"])
+        verdict, best = _fit_verdict(groups, gi["vram_bytes"], gi["ram_bytes"],
+                                     d.get("strata_pack_total") or 0)
         if best is not None:
             row["best"] = {"series": best["series"], "quant": best["quant"],
                            "size": best["total_size"], "fit": best["fit"]}
@@ -5341,7 +5355,8 @@ class Handler(BaseHTTPRequestHandler):
             groups = d.get("groups") or []
             # приоритет: самый крупный, что целиком в VRAM; иначе самый крупный, что влезает
             # в VRAM+RAM; иначе самый маленький с пометкой «только mmap»
-            verdict, best = _fit_verdict(groups, gi["vram_bytes"], gi["ram_bytes"])
+            verdict, best = _fit_verdict(groups, gi["vram_bytes"], gi["ram_bytes"],
+                                         d.get("strata_pack_total") or 0)
             if best is not None:
                 row["best"] = {"series": best["series"], "quant": best["quant"],
                                "size": best["total_size"], "fit": best["fit"]}
@@ -5365,10 +5380,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": {"message": "Hugging Face: %s: %s"
                                          % (exc.__class__.__name__, exc), "code": 502}}, 502)
         gi = machine_info()
+        # Strata-пак: бейджи влезания считаем по полному составу пака, а не по одному
+        # dense-GGUF (иначе пак «влезает в VRAM» на машине, которая его не потянет)
+        pack_total = d.get("strata_pack_total") or 0
         for g in d["groups"]:
-            kv_est = catalog.kv_estimate(g["total_size"])
+            size = pack_total or g["total_size"]
+            kv_est = catalog.kv_estimate(size)
             g["kv_est"] = kv_est
-            g["fit"] = list(catalog.fit_hint(g["total_size"], gi["vram_bytes"], gi["ram_bytes"], kv_est))
+            g["fit"] = list(catalog.fit_hint(size, gi["vram_bytes"], gi["ram_bytes"], kv_est))
         d["machine"] = gi
         return self._json(d)
 

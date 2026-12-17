@@ -542,6 +542,14 @@ def detail(repo):
                                + strata_companions),
                 "other_files": sorted(other, key=lambda f: f["name"]),
                 "url": HF_WEB + "/" + repo})
+    # Оценка влезания по всему репозиторию: Strata-репозиторий - это пак (experts + PLE +
+    # MTP + dense + embd + tokenizer), а его GGUF лишь компонент пака: один dense-GGUF
+    # (6 ГиБ) «влезает» куда угодно, а пак целиком - десятки-сотни ГиБ и требует 12+ ГиБ
+    # VRAM. Фильтр влезания и бейджи должны считать по полному составу пака (сумма всех
+    # файлов репозитория). Только у Strata-репозиториев без запускаемого llama.cpp GGUF;
+    # обычные квант-репозитории и смешанные (есть runnable GGUF) не затрагиваются.
+    row["strata_pack_total"] = (sum((s.get("size") or 0) for s in m.get("siblings") or [])
+                                if engine == "strata" else 0)
     # какие движки реально есть в репозитории: список для бейджей на карточке
     engines = []
     for g in downloadable_groups:
